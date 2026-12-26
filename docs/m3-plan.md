@@ -298,6 +298,9 @@ deferred (`docs/linux-status.md`).
 - **M3.4e shader loops + local arrays + casts (DONE, 0.55.0)**: for loops (init/cond/step),
   local float/vecN arrays with indexed read/write, float()/int() casts; HLSL emitter + CPU
   reference; fixture we-shaderloop (-277..-280) and GPU compare (-79..-83).
+- **M3.4f shader control flow (DONE, 0.56.0)**: while loops, break/continue, discard
+  (cleared pass targets + CPU zero output), gl_FragCoord; fixture we-shaderflow
+  (-281..-284) and GPU compare (-84..-88).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

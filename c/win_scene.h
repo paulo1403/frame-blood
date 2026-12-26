@@ -113,6 +113,8 @@
  *     (split/toUpperCase/substring/...), JSON.stringify/parse with plain objects.
  *   - M3.4e shader loops/arrays: for loops, local fixed-size arrays, indexed reads/writes
  *     and float()/int() scalar casts in the custom shader subset (HLSL + CPU reference).
+ *   - M3.4f shader control flow: while loops, break/continue, discard and gl_FragCoord in
+ *     the custom shader subset (cleared pass targets make discard transparent on GPU/CPU).
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes

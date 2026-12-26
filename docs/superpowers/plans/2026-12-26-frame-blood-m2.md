@@ -210,6 +210,12 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 57: M3.4f shader control flow: while/break/continue/discard/gl_FragCoord (0.56.0)
+
+- [x] Parser/AST/HLSL emitter/CPU evaluator for while, break, continue, discard, gl_FragCoord; clear pass targets on GPU.
+- [x] Fixture tools/make_shaderflow_fixture.ps1 + tests/fixtures/we-shaderflow selftest -281..-284; GPU-vs-CPU selftest -84..-88.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smokes; docs+version 0.56.0; commit+push+CI.
+
 ### Task 56: M3.4e shader loops + local arrays + casts (0.55.0)
 
 - [x] GLSL AST/parser/HLSL emitter/CPU evaluator for for loops, local arrays, indexed assignment, ++/--/compound steps, float()/int() casts.

@@ -6492,7 +6492,7 @@ struct GlslExpr {
     std::vector<GlslExprP> args;
 };
 struct GlslStmt {
-    enum Kind { Decl, Assign, If, Return, Block, For } kind = Block;
+    enum Kind { Decl, Assign, If, Return, Block, For, While, Break, Continue, Discard } kind = Block;
     std::string type, name, op;
     GlslExprP expr;
     GlslExprP index; /* Assign to array[name][index] */
@@ -6908,6 +6908,24 @@ struct GlslParser {
             if (err.empty()) st->a.push_back(parse_stmt());
             return st;
         }
+        if (is_id("while")) {
+            /* M3.4f: while (cond) body, break/continue/discard statements. */
+            pos++;
+            auto st = std::make_shared<GlslStmt>();
+            st->kind = GlslStmt::While;
+            if (!expect("(")) return st;
+            st->expr = parse_ternary();
+            if (!expect(")")) return st;
+            if (err.empty()) st->a.push_back(parse_stmt());
+            return st;
+        }
+        if (is_id("break") || is_id("continue") || is_id("discard")) {
+            auto st = std::make_shared<GlslStmt>();
+            st->kind = is_id("break") ? GlslStmt::Break : is_id("continue") ? GlslStmt::Continue : GlslStmt::Discard;
+            pos++;
+            if (!expect(";")) return st;
+            return st;
+        }
         if (is_id("if")) {
             pos++;
             auto st = std::make_shared<GlslStmt>();
@@ -7268,6 +7286,24 @@ static void glsl_emit_stmt(const GlslStmt &st, std::string &out, const std::stri
         out += "\n";
         break;
     }
+    case GlslStmt::While: {
+        out += ind + "while (";
+        glsl_emit_expr(*st.expr, out, prog);
+        out += ") {\n";
+        if (!st.a.empty()) {
+            const GlslStmt &body = *st.a[0];
+            if (body.kind == GlslStmt::Block) {
+                for (const auto &s : body.a) glsl_emit_stmt(*s, out, ind + "    ", prog);
+            } else {
+                glsl_emit_stmt(body, out, ind + "    ", prog);
+            }
+        }
+        out += ind + "}\n";
+        break;
+    }
+    case GlslStmt::Break: out += ind + "break;\n"; break;
+    case GlslStmt::Continue: out += ind + "continue;\n"; break;
+    case GlslStmt::Discard: out += ind + "discard;\n"; break;
     case GlslStmt::Block:
         out += ind + "{\n";
         for (const auto &s : st.a) glsl_emit_stmt(*s, out, ind + "    ", prog);
@@ -7313,6 +7349,7 @@ static bool glsl_compile_shaderfx(const std::string &src, ShaderFx &fx, std::str
         const std::string type = u.comps == 1 ? "float" : u.comps == 2 ? "float2" : u.comps == 3 ? "float3" : "float4";
         h += "    " + type + " " + u.name + " = shu" + std::to_string(i) + sw + ";\n";
     }
+    h += "    float4 gl_FragCoord = float4(i.pos.xy, 0.0, 1.0);\n";
     h += "    float4 fb_out = float4(0.0, 0.0, 0.0, 0.0);\n";
     for (const auto &st : prog.body) glsl_emit_stmt(*st, h, "    ", &prog);
     h += "    return fb_out;\n}\n";
@@ -7398,6 +7435,10 @@ struct GlslEvalEnv {
     std::map<std::string, GlslVal> vars;
     std::map<std::string, std::vector<GlslVal>> arrays; /* M3.4e: local fixed-size arrays */
     std::map<std::string, GlslSampler> samplers;        /* M3.4c: sampler2D name -> bound texture */
+    /* M3.4f control flow state. */
+    bool brk = false;
+    bool cont = false;
+    bool discarded = false;
 };
 static GlslVal glsl_sample_sampler(const GlslSampler &s, float u, float v) {
     GlslVal r;
@@ -7488,13 +7529,41 @@ static bool glsl_eval_stmts(const std::vector<GlslStmtP> &stmts, GlslEvalEnv &en
                     if (!glsl_truthy(c)) break;
                 }
                 if (!glsl_eval_stmts(st.a, env, returned, ret)) return false;
-                if (returned) return true;
+                if (returned || env.discarded) return true;
+                if (env.brk) {
+                    env.brk = false;
+                    break;
+                }
+                if (env.cont) env.cont = false;
                 if (st.step) {
                     one.assign(1, st.step);
                     if (!glsl_eval_stmts(one, env, returned, ret)) return false;
                     if (returned) return true;
                 }
             }
+        } else if (st.kind == GlslStmt::While) {
+            int guard = 0;
+            while (guard++ < 1024) {
+                GlslVal c;
+                if (!glsl_eval_expr(*st.expr, env, c)) return false;
+                if (!glsl_truthy(c)) break;
+                if (!glsl_eval_stmts(st.a, env, returned, ret)) return false;
+                if (returned || env.discarded) return true;
+                if (env.brk) {
+                    env.brk = false;
+                    break;
+                }
+                if (env.cont) env.cont = false;
+            }
+        } else if (st.kind == GlslStmt::Break) {
+            env.brk = true;
+            return true;
+        } else if (st.kind == GlslStmt::Continue) {
+            env.cont = true;
+            return true;
+        } else if (st.kind == GlslStmt::Discard) {
+            env.discarded = true;
+            return true;
         } else if (st.kind == GlslStmt::If) {
             GlslVal c;
             if (!glsl_eval_expr(*st.expr, env, c)) return false;
@@ -7516,6 +7585,7 @@ static bool glsl_eval_stmts(const std::vector<GlslStmtP> &stmts, GlslEvalEnv &en
             if (!glsl_eval_stmts(st.a, env, returned, ret)) return false;
         }
         if (returned) return true;
+        if (env.brk || env.cont || env.discarded) return true;
     }
     return true;
 }
@@ -7729,6 +7799,7 @@ static void fb_shaderfx_apply_cpu(const float *src, float *dst, int w, int h, co
     for (int y = 0; y < h; y++) {
         for (int x = 0; x < w; x++) {
             env.vars.clear();
+            env.brk = env.cont = env.discarded = false;
             for (size_t ui = 0; ui < uvals.size(); ui++) {
                 const ShaderUniform &u = uvals[ui];
                 GlslVal v;
@@ -7744,6 +7815,13 @@ static void fb_shaderfx_apply_cpu(const float *src, float *dst, int w, int h, co
                 uv.v[1] = pv;
                 env.vars[vr.second] = uv;
             }
+            GlslVal frag;
+            frag.n = 4;
+            frag.v[0] = (float)x + 0.5f;
+            frag.v[1] = (float)y + 0.5f;
+            frag.v[2] = 0.0f;
+            frag.v[3] = 1.0f;
+            env.vars["gl_FragCoord"] = frag;
             GlslVal outval;
             outval.n = 4;
             env.vars["gl_FragColor"] = outval;
@@ -7752,6 +7830,12 @@ static void fb_shaderfx_apply_cpu(const float *src, float *dst, int w, int h, co
             if (!glsl_eval_stmts(fx.prog->body, env, returned, ret)) {
                 /* unsupported construct at runtime: leave the source pixel unchanged */
                 for (int c = 0; c < 4; c++) dst[((size_t)y * (size_t)w + (size_t)x) * 4 + c] = src[((size_t)y * (size_t)w + (size_t)x) * 4 + c];
+                continue;
+            }
+            if (env.discarded) {
+                /* discard: the GPU pass target is cleared before drawing, so the pixel is zero. */
+                float *d = dst + ((size_t)y * (size_t)w + (size_t)x) * 4;
+                d[0] = d[1] = d[2] = d[3] = 0.0f;
                 continue;
             }
             if (!returned && env.vars.count("gl_FragColor")) outval = env.vars["gl_FragColor"];
@@ -15083,6 +15167,49 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -277;
             }
         }
+        /* M3.4f shader control flow: discard, while, break/continue and gl_FragCoord. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-shaderflow";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "ignored") != nullptr || strstr(diag, "unsupported") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -281;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                    return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                           std::abs(at(x, y, 0) - B) <= tol;
+                };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -281;
+                }
+                /* (48,18): kept, while loop with continue/break yields k=0.75 -> (153,76,38). */
+                if (!near3(48, 18, 153, 76, 38, 5)) {
+                    fb_win_scene_close(fx);
+                    return -282;
+                }
+                /* (16,18): gl_FragCoord.x=16.5 < 32 -> discard -> background clear. */
+                if (!near3(16, 18, 25, 51, 76, 4)) {
+                    fb_win_scene_close(fx);
+                    return -283;
+                }
+                /* boundary: pixel 31 (centre 31.5) discarded, pixel 32 (centre 32.5) kept. */
+                if (!near3(31, 18, 25, 51, 76, 4) || !near3(32, 18, 153, 76, 38, 5)) {
+                    fb_win_scene_close(fx);
+                    return -284;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -281;
+            }
+        }
         return 0;
     }
     return 0;
@@ -16425,6 +16552,12 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                             }
                         }
                         ctx->PSSetShaderResources(0, (UINT)std::max(1, nsamp), tsrvs);
+                        {
+                            /* M3.4f: clear the destination before each pass so `discard` leaves
+                             * transparent pixels (matching the CPU reference evaluator). */
+                            const float cz[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                            ctx->ClearRenderTargetView(dstv, cz);
+                        }
                         ctx->Draw(6, it.comp);
                         ID3D11ShaderResourceView *nulls[4] = {nullptr, nullptr, nullptr, nullptr};
                         ctx->PSSetShaderResources(0, 4, nulls);
@@ -17230,6 +17363,61 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(ls);
                 fb_win_scene_close(ls);
+            }
+        }
+        /* M3.4f: shader discard/while/break/continue + gl_FragCoord GPU vs CPU at 256x144. */
+        if (result == 0) {
+            const char *fdir = "tests/fixtures/we-shaderflow";
+            FbScene *fs = nullptr;
+            if (fb_win_scene_open((const uint8_t *)fdir, strlen(fdir), &fs, nullptr, 0) != 0 || !fs) {
+                result = -84;
+            } else {
+                if (fb_win_scene_gpu_prepare(fs, dev, ctx, nullptr, 0) != 0) {
+                    result = -84;
+                } else {
+                    fb_win_scene_set_time(fs, 0.0);
+                    if (fb_win_scene_gpu_draw(fs, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -85;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mB = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mB);
+                        if (FAILED(hr) || !mB.pData) {
+                            result = -85;
+                        } else {
+                            if (fb_win_scene_compose(fs, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -86;
+                            } else {
+                                size_t badB = 0;
+                                int mdB = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mB.pData), mB.RowPitch,
+                                                    cpu.data(), W, H, &badB, &mdB)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-shaderflow: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badB, W * H, mdB);
+                                    result = -87;
+                                } else {
+                                    /* 256x144: layer px 8..248; cutoff x<32 discarded.
+                                     * (192,72) kept -> (153,76,38); (16,72) discarded -> (25,51,76). */
+                                    const uint8_t *gr =
+                                        reinterpret_cast<const uint8_t *>(mB.pData) + (size_t)72 * mB.RowPitch;
+                                    const uint8_t *crr = cpu.data() + (size_t)72 * (size_t)W * 4;
+                                    auto close_to = [](int v, int e) { return v >= e - 8 && v <= e + 8; };
+                                    auto ok = [&](int px, int R, int G, int B) {
+                                        return close_to(gr[px * 4 + 0], R) && close_to(gr[px * 4 + 1], G) &&
+                                               close_to(gr[px * 4 + 2], B) && close_to(crr[px * 4 + 2], R) &&
+                                               close_to(crr[px * 4 + 1], G) && close_to(crr[px * 4 + 0], B);
+                                    };
+                                    if (!ok(192, 153, 76, 38) || !ok(16, 25, 51, 76)) result = -88;
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(fs);
+                fb_win_scene_close(fs);
             }
         }
     } while (0);
