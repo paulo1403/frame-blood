@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "fader", "image": "models/fade.json", "origin": "14 18 0", "visible": true,
+      "animationlayers": [
+        { "animation": 1, "rate": 1.0, "blend": 1.0, "visible": true, "additive": false,
+          "blendin": true, "blendout": true, "blendtime": 0.25, "name": "fade" }
+      ] },
+    { "id": 2, "name": "ramper", "image": "models/fade.json", "origin": "48 18 0", "visible": true,
+      "animationlayers": [
+        { "animation": 2, "visible": true, "additive": false, "name": "ramp",
+          "rate": { "value": 1.0, "animation": {
+            "options": { "fps": 10, "length": 20, "mode": "single" },
+            "c0": [
+              { "frame": 0, "value": 1.0, "front": { "enabled": false } },
+              { "frame": 20, "value": 2.0, "back": { "enabled": false } }
+            ] } },
+          "blend": { "value": 0.5, "animation": {
+            "options": { "fps": 10, "length": 20, "mode": "single" },
+            "c0": [
+              { "frame": 0, "value": 0.5, "front": { "enabled": false } },
+              { "frame": 20, "value": 1.0, "back": { "enabled": false } }
+            ] } } }
+      ] }
+  ]
+}

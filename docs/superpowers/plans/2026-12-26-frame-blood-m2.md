@@ -210,6 +210,12 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 32: M3.2q animation-layer fades + rate/blend timelines (0.31.0)
+
+- [x] animationlayers blendin/blendout/blendtime parsing + fade weight in fb_puppet_eval_pose; runtime fade clock for script-controlled layers; rate/blend timelines evaluated per frame.
+- [x] Fixture tools/make_fade_fixture.ps1 + tests/fixtures/we-fade (fader fades, ramper rate/blend timelines) selftest -138..-144; we-scene scripted puppet blendin + blend timeline for GPU compare.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smoke; docs+version 0.31.0; commit+push+CI.
+
 ### Task 31: M3.2p SceneScript animation-layer control (0.30.0)
 
 - [x] thisLayer.getAnimationLayer(i) handles + play/pause/stop/setFrame/getFrame/isPlaying + rate/blend/visible get/set + frameCount/fps/duration/name; member assignment; fixed JS if/else skipping.

@@ -54,6 +54,8 @@
  *     override/additive), MDAT attachments on child layers, per-frame CPU/GPU poses.
  *   - M3.2p SceneScript animation control: thisLayer.getAnimationLayer(i) play/pause/stop/
  *     setFrame/getFrame/isPlaying + rate/blend/visible, member assignment, JS if/else fix.
+ *   - M3.2q animation-layer fades: blendin/blendout/blendtime weights and rate/blend
+ *     timeline bindings evaluated per frame (stateless and script-controlled layers).
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes

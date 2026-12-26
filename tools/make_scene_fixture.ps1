@@ -254,8 +254,9 @@ $sceneJson = @'
       "effects": [ { "file": "effects/tint/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_color": { "value": "1 1 1", "script": "export function update(value) { const p = userProperties.accent; const a = 0.6 + 0.4 * audio.level; return [p[0] / 255 * a, p[1] / 255 * a, p[2] / 255 * a]; }" } } } ] } ] },
     { "id": 21, "name": "puppet", "image": "models/twist.json", "origin": "50 10 0", "visible": true,
       "animationlayers": [
-        { "animation": 1, "rate": 1.0, "blend": 1.0, "visible": true, "additive": false, "name": "wave" },
-        { "animation": 2, "rate": 1.0, "blend": 0.5, "visible": true, "additive": true, "name": "kick" }
+        { "animation": 1, "rate": 1.0, "blend": 1.0, "visible": true, "additive": false, "blendin": true, "blendtime": 0.25, "name": "wave" },
+        { "animation": 2, "rate": 1.0, "visible": true, "additive": true, "name": "kick",
+          "blend": { "value": 0.5, "animation": { "options": { "fps": 10, "length": 20, "mode": "single" }, "c0": [ { "frame": 0, "value": 0.25, "front": { "enabled": false } }, { "frame": 20, "value": 0.5, "back": { "enabled": false } } ] } } }
       ],
       "color": { "value": "1 1 1", "script": "export function update(value) { const a = thisLayer.getAnimationLayer(0); if (engine.runtime < 0.3) { a.pause(); a.setFrame(1); } else if (engine.runtime < 1.0) { a.play(); } else { a.setFrame(3); a.play(); } return value; }" } },
     { "id": 22, "name": "puppet-tip", "parent": 21, "attachment": "handtip", "solid": true, "origin": "0 0 0", "size": "2 2", "color": "1 1 0", "alpha": 1.0, "visible": true }

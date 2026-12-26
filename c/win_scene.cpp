@@ -1617,6 +1617,8 @@ struct PuppetAnimRuntime {
     bool has_rate = false, has_blend = false, has_visible = false;
     double rate = 1.0, blend = 1.0;
     bool visible = true;
+    double fade_elapsed = 0.0; /* M3.2q: accumulated playback seconds for blendin/blendout */
+    double fade_t = 0.0;       /* scene time at which fade_elapsed was last updated */
 };
 struct PuppetAnimLayer;
 /* M3.2l/m/p: runtime context for builtins (userProperties, thisLayer, thisScene, audio, anim layers). */
@@ -1804,6 +1806,9 @@ struct PuppetAnimLayer {
     bool additive = false, visible = true;
     bool rate_anim = false, blend_anim = false;
     Timeline tl_rate, tl_blend;
+    /* M3.2q: automatic smooth blend-in / blend-out fades (seconds, measured in scene/playback time). */
+    bool blendin = false, blendout = false;
+    double blendtime = 0.5;
     std::string name;
 };
 
@@ -1851,6 +1856,32 @@ static bool fb_anim_visible_at(const PuppetAnimLayer &def, const PuppetAnimRunti
     if (rt && rt->controlled && rt->has_visible) return rt->visible;
     return def.visible;
 }
+/* M3.2q: accumulated fade clock. Stateless layers use scene time since start; script-controlled
+ * layers accumulate wall time only while playing (paused layers hold their fade progress). */
+static double fb_anim_elapsed_at(const PuppetAnimLayer &def, const PuppetAnimRuntime *rt, double t) {
+    (void)def;
+    if (rt && rt->controlled)
+        return rt->playing ? rt->fade_elapsed + std::max(0.0, t - rt->fade_t) : rt->fade_elapsed;
+    return t;
+}
+/* Effective layer weight: blend clamped [0,1] times linear blend-in (elapsed / blendtime) and,
+ * for single-mode clips with blendout, linear blend-out over the last blendtime seconds. */
+static double fb_anim_fade_weight(const PuppetAnimLayer &def, const MdlClip &clip, const PuppetAnimRuntime *rt,
+                                  double t, double blend) {
+    double w = std::clamp(blend, 0.0, 1.0);
+    if (!(w > 0.0)) return 0.0;
+    const double bt = def.blendtime;
+    if (bt > 0.0 && (def.blendin || def.blendout)) {
+        const double el = fb_anim_elapsed_at(def, rt, t);
+        if (def.blendin) w *= std::clamp(el / bt, 0.0, 1.0);
+        if (def.blendout && clip.mode == "single") {
+            const double fps = (double)clip.fps;
+            const double dur = fps > 0.0 ? (double)clip.frame_count / fps : 0.0;
+            w *= std::clamp((dur - el) / bt, 0.0, 1.0);
+        }
+    }
+    return std::clamp(w, 0.0, 1.0);
+}
 /* Current clip frame of an animation layer: script-controlled layers integrate from the
  * held frame / play_t with the effective rate; others stay stateless (t * rate * fps). */
 static double fb_anim_layer_frame(const PuppetMesh &mesh, const PuppetAnimLayer &def, const PuppetAnimRuntime *rt,
@@ -1872,6 +1903,8 @@ static void fb_anim_runtime_init(const PuppetMesh &mesh, const PuppetAnimLayer &
     rt.controlled = true;
     rt.playing = true;
     rt.play_t = t;
+    rt.fade_elapsed = 0.0;
+    rt.fade_t = t;
     rt.held_frame = fb_anim_layer_frame(mesh, def, nullptr, t);
 }
 
@@ -1928,7 +1961,7 @@ static std::shared_ptr<PuppetPose> fb_puppet_eval_pose(const PuppetMesh &mesh,
         const double blend = fb_anim_blend_at(al, rt, t);
         (void)rate; /* frame already incorporates rate */
         if (!std::isfinite(blend)) continue;
-        const double w = std::clamp(blend, 0.0, 1.0);
+        const double w = fb_anim_fade_weight(al, *clip, rt, t, blend);
         if (w <= 0.0) continue;
         const double f = fb_anim_layer_frame(mesh, al, rt, t);
         const int f0 = (int)std::floor(f);
@@ -2664,6 +2697,7 @@ struct JsInterp {
                     if (clip && clip->mode == "single" && rt.held_frame >= fc - 1e-9) rt.held_frame = 0.0;
                     rt.playing = true;
                     rt.play_t = now;
+                    rt.fade_t = now;
                 }
                 return ScriptValue();
             }
@@ -2671,6 +2705,8 @@ struct JsInterp {
                 fb_anim_runtime_init(mesh, def, rt, now);
                 if (rt.playing) {
                     rt.held_frame = fb_anim_layer_frame(mesh, def, &rt, now);
+                    rt.fade_elapsed += std::max(0.0, now - rt.fade_t);
+                    rt.fade_t = now;
                     rt.playing = false;
                 }
                 return ScriptValue();
@@ -2680,6 +2716,8 @@ struct JsInterp {
                 rt.playing = false;
                 rt.held_frame = 0.0;
                 rt.play_t = now;
+                rt.fade_elapsed = 0.0;
+                rt.fade_t = now;
                 return ScriptValue();
             }
             if (fn == "setFrame") {
@@ -5913,6 +5951,19 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                             bool b = false;
                             if (fb_json_bool(aj.get("additive"), b)) pl.additive = b;
                         }
+                        if (aj.get("blendin")) {
+                            bool b = false;
+                            if (fb_json_bool(aj.get("blendin"), b)) pl.blendin = b;
+                        }
+                        if (aj.get("blendout")) {
+                            bool b = false;
+                            if (fb_json_bool(aj.get("blendout"), b)) pl.blendout = b;
+                        }
+                        if (aj.get("blendtime")) {
+                            double bt = 0.5;
+                            if (fb_json_num(aj.get("blendtime"), bt) && std::isfinite(bt))
+                                pl.blendtime = std::clamp(bt, 0.0, 10.0);
+                        }
                         auto parse_anim_field = [&](const char *key, double &outv, bool &has_anim, Timeline &tl) {
                             const Json *f = aj.get(key);
                             if (!f) return;
@@ -8629,6 +8680,134 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 fb_win_scene_close(fx);
             } else {
                 return -129;
+            }
+        }
+        /* M3.2q: blendin/blendout fades and rate/blend timeline bindings (we-fade fixture). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-fade";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "ignored") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -138;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto green = [&](int x, int y) { return at(x, y, 1) > 200 && at(x, y, 2) < 60 && at(x, y, 0) < 60; };
+                auto compose = [&](double t) {
+                    fb_win_scene_set_time(fx, t);
+                    return fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H);
+                };
+                auto hand_x = [&](size_t li, double want, int code) {
+                    if (!fx->animated || fx->eval_layers.size() < li + 1 || !fx->eval_layers[li].pose ||
+                        fx->eval_layers[li].pose->bone_world.size() < 2) {
+                        fb_win_scene_close(fx);
+                        return code;
+                    }
+                    const double got = fx->eval_layers[li].pose->bone_world[1].m[12];
+                    return std::fabs(got - want) <= 1e-3 ? 0 : code;
+                };
+                /* fader: fadein+fadeout blendtime 0.25, single clip (fps 2, 4 frames, kf x 6,9,9,6,6). */
+                /* t=0: fade-in weight 0 -> base hand x=3 -> right half 17..23: (20,16) green, (25,16) clear. */
+                if (compose(0.0) != 0) {
+                    fb_win_scene_close(fx);
+                    return -138;
+                }
+                if (!green(20, 16) || green(25, 16)) {
+                    fb_win_scene_close(fx);
+                    return -139;
+                }
+                if (int rc = hand_x(0, 3.0, -139)) {
+                    fb_win_scene_close(fx);
+                    return rc;
+                }
+                /* t=0.125: fade-in 0.5; frame 0.25 -> kf 6.75 -> hand = 3 + 3.75*0.5 = 4.875. */
+                if (compose(0.125) != 0) {
+                    fb_win_scene_close(fx);
+                    return -138;
+                }
+                if (int rc = hand_x(0, 4.875, -140)) {
+                    fb_win_scene_close(fx);
+                    return rc;
+                }
+                /* t=0.25: fade-in 1; frame 0.5 -> kf 7.5 -> hand 7.5; right half 21.5..27.5. */
+                if (compose(0.25) != 0) {
+                    fb_win_scene_close(fx);
+                    return -138;
+                }
+                if (!green(24, 16) || green(20, 16)) {
+                    fb_win_scene_close(fx);
+                    return -141;
+                }
+                if (int rc = hand_x(0, 7.5, -141)) {
+                    fb_win_scene_close(fx);
+                    return rc;
+                }
+                /* t=1.0: frame 2 -> kf 9, no fade -> hand 9; right half 23..29: (28,16) green, (21,16) clear. */
+                if (compose(1.0) != 0) {
+                    fb_win_scene_close(fx);
+                    return -138;
+                }
+                if (!green(28, 16) || green(21, 16)) {
+                    fb_win_scene_close(fx);
+                    return -142;
+                }
+                if (int rc = hand_x(0, 9.0, -142)) {
+                    fb_win_scene_close(fx);
+                    return rc;
+                }
+                /* t=1.875: fade-out 0.5; kf 6 -> hand = 3 + 3*0.5 = 4.5; t=2.0 and later: weight 0 -> 3.0. */
+                if (compose(1.875) != 0) {
+                    fb_win_scene_close(fx);
+                    return -138;
+                }
+                if (int rc = hand_x(0, 4.5, -143)) {
+                    fb_win_scene_close(fx);
+                    return rc;
+                }
+                if (compose(2.0) != 0 || compose(2.5) != 0) {
+                    fb_win_scene_close(fx);
+                    return -138;
+                }
+                if (int rc = hand_x(0, 3.0, -143)) {
+                    fb_win_scene_close(fx);
+                    return rc;
+                }
+                /* ramper: rate timeline 1->2, blend timeline 0.5->1.0 over 2 s (fps 10, length 20). */
+                /* t=0.5: rate 1.25, blend 0.625, raw frame 1.25 -> kf 6.75 -> hand = 3 + 3.75*0.625 = 5.34375;
+                 * right half 53.34375..59.34375: (57,16) green, (52,16) clear. */
+                if (compose(0.5) != 0) {
+                    fb_win_scene_close(fx);
+                    return -138;
+                }
+                if (!green(57, 16) || green(52, 16)) {
+                    fb_win_scene_close(fx);
+                    return -144;
+                }
+                if (int rc = hand_x(1, 5.34375, -144)) {
+                    fb_win_scene_close(fx);
+                    return rc;
+                }
+                /* t=1.0: rate 1.5, blend 0.75, raw frame 3.0 -> kf 12 -> hand = 3 + 9*0.75 = 9.75;
+                 * right half 57.75..63.75: (60,16) green, (55,16) clear. */
+                if (compose(1.0) != 0) {
+                    fb_win_scene_close(fx);
+                    return -138;
+                }
+                if (!green(60, 16) || green(55, 16)) {
+                    fb_win_scene_close(fx);
+                    return -144;
+                }
+                if (int rc = hand_x(1, 9.75, -144)) {
+                    fb_win_scene_close(fx);
+                    return rc;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -138;
             }
         }
         return 0;

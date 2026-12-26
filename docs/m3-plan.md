@@ -206,6 +206,11 @@ deferred (`docs/linux-status.md`).
   duration/name; JS member assignment + fixed if/else skipping; FbScene::anim_runtime state
   used by pose eval CPU/GPU; fixtures we-anim (-129..-137) and we-scene scripted puppet
   (GPU compare). No state machines / blend parameters / callback events yet.
+- **M3.2q animation-layer fades + rate/blend timelines (DONE, 0.31.0)**: blendin/blendout/
+  blendtime fields, effective weight = blend * fade_in * fade_out (single-mode fadeout),
+  fade clock per runtime (stateless t, controlled accumulated playback), rate/blend
+  timelines evaluated per frame. Fixtures we-fade (-138..-144) and we-scene scripted
+  puppet fade+timeline (GPU compare).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
   user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
   SceneScript (embedded QuickJS; property scripts, mouse/time/audio input); puppet `.mdl`
