@@ -247,7 +247,8 @@ $sceneJson = @'
     { "id": 16, "name": "fx-blur-gpu", "solid": true, "origin": "52 30 0", "size": "4 4", "color": "1 0 0", "alpha": 1.0, "visible": true,
       "effects": [ { "file": "effects/blur/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_scale": "0.5 0.5" } } ] } ] },
     { "id": 17, "name": "swirl", "particle": "particles/swirl.json", "visible": true },
-    { "id": 18, "name": "script-dot", "solid": true, "origin": { "value": "24 6 0", "script": "export function update(value) { return [value[0] + (engine.runtime - Math.floor(engine.runtime)) * 2.0, value[1], 0]; }" }, "size": "2 2", "color": "1 0.8 0.2", "alpha": 1.0, "visible": true }
+    { "id": 18, "name": "script-dot", "solid": true, "origin": { "value": "24 6 0", "script": "export function update(value) { return [value[0] + (engine.runtime - Math.floor(engine.runtime)) * 2.0, value[1], 0]; }" }, "size": "2 2", "color": "1 0.8 0.2", "alpha": 1.0, "visible": true },
+    { "id": 19, "name": "comet", "particle": "particles/comet.json", "visible": true }
   ]
 }
 '@
@@ -363,6 +364,29 @@ $swirlJson = @'
 }
 '@
 
+$cometJson = @'
+{
+  "material": "materials/dust.json",
+  "maxcount": 24,
+  "starttime": 0.3,
+  "flags": 0,
+  "emitter": [
+    { "name": "boxrandom", "rate": 5, "origin": "58 20 0", "distancemin": "0 0 0", "distancemax": "0.3 0.3 0", "directions": "1 1 0" }
+  ],
+  "initializer": [
+    { "name": "lifetimerandom", "min": 0.8, "max": 1.2 },
+    { "name": "sizerandom", "min": 1.6, "max": 2.2 },
+    { "name": "colorrandom", "min": "200 235 255", "max": "255 255 255" },
+    { "name": "velocityrandom", "min": "-7 -0.5 0", "max": "-4 1.5 0" }
+  ],
+  "operator": [
+    { "name": "movement", "gravity": "0 0 0", "drag": 0.1 },
+    { "name": "alphafade", "fadeintime": 0.05, "fadeouttime": 0.2 }
+  ],
+  "renderer": [ { "name": "ropetrail", "length": 0.5 } ]
+}
+'@
+
 $projectJson = @'
 {
   "type": "scene",
@@ -393,7 +417,8 @@ $entries = @(
     @{ Path = "particles/sparks.json"; Data = (JsonBytes $sparksJson) },
     @{ Path = "materials/sparks.json"; Data = (JsonBytes $sparksMat) },
     @{ Path = "materials/sparks.tex"; Data = $sparksTex },
-    @{ Path = "particles/swirl.json"; Data = (JsonBytes $swirlJson) }
+    @{ Path = "particles/swirl.json"; Data = (JsonBytes $swirlJson) },
+    @{ Path = "particles/comet.json"; Data = (JsonBytes $cometJson) }
 )
 $pkg = New-Pkg $entries
 

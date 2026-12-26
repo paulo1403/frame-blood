@@ -165,6 +165,11 @@ deferred (`docs/linux-status.md`).
   timelines in fb_build_eval for origin/scale/angles/color/alpha/brightness/visible; visible
   false skips layer (children follow); scripts mark scene animated+dynamic. Fixture we-script
   (-90..-93) and we-scene script-dot (GPU compare).
+- **M3.2i ropetrail renderer (DONE, 0.23.0)**: renderer_kind 2 (`ropetrail`, length 0..60 s
+  default 1); per-particle history (32 samples, spawn + interval max(1/60, length/31) after
+  each step), rendered as ribbon of stretched quads along segments within the trail window
+  in both CPU raster_particles and GPU (emit_quad, 32 quads capacity per particle); fixture
+  we-scene `comet` + checks -95/-96, unit history check -97; GPU-vs-CPU selftest green.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
   user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
   SceneScript (embedded QuickJS; property scripts, mouse/time/audio input); puppet `.mdl`

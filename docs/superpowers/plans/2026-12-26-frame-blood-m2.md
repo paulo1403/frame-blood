@@ -197,6 +197,12 @@
 - [x] Fixtures: tests/fixtures/we-script loose (wave origin sin, fader alpha, blink visible, loop let/for/if/value[0], badscript compile diag); we-scene adds script-dot layer; selftest checks pixels at t=0/0.5 and diag (-90..-93); GPU-vs-CPU passes.
 - [x] Verification: probe scene rc=0 / gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.22.0; commit+push+CI.
 
+### Task 24: M3.2i ropetrail renderer (0.23.0)
+
+- [x] History: ParticleHistSample hist[32]/hist_count in ParticleAlive; spawn init; fb_p_step sampling with adaptive interval; parser ropetrail; renderer_kind==2 draw path CPU/GPU via segment quads; VB capacity *32; unit check -97.
+- [x] Fixture: comet.json in we-scene at 58,20 moving left with ropetrail 0.5; selftest exclusion + presence/motion checks -95/-96; we-script loop script returns array (fixes -93).
+- [x] Verification: probe scene rc=0 / gpu rc=0 (repeated runs), blood check/lint/test(55)/build, live smoke, docs+version 0.23.0, commit+push+CI.
+
 ### Task 4: Verify + docs + push
 
 - [x] Local: two-screen screenshot — secondary DISPLAY2 shows `01-horizon`, primary DISPLAY1 shows `02-peak`, icons visible; rotation confirmed with 2s interval.
