@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "sepia", "solid": true, "origin": "8 26 0", "size": "8 8", "color": "0.8 0.6 0.4", "alpha": 1.0, "visible": true,
+      "effects": [ { "file": "effects/sepia/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_amount": 1.0 } } ] } ] },
+    { "id": 2, "name": "temperature", "solid": true, "origin": "24 26 0", "size": "8 8", "color": "0.5 0.5 0.5", "alpha": 1.0, "visible": true,
+      "effects": [ { "file": "effects/temperature/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_temperature": 0.4 } } ] } ] },
+    { "id": 3, "name": "posterize", "solid": true, "origin": "40 26 0", "size": "8 8", "color": "0.37 0.62 0.88", "alpha": 1.0, "visible": true,
+      "effects": [ { "file": "effects/posterize/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_levels": 4.0 } } ] } ] },
+    { "id": 4, "name": "thr-dark", "solid": true, "origin": "56 26 0", "size": "8 8", "color": "0.7 0.2 0.2", "alpha": 1.0, "visible": true,
+      "effects": [ { "file": "effects/threshold/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_threshold": 0.5 } } ] } ] },
+    { "id": 5, "name": "thr-light", "solid": true, "origin": "56 18 0", "size": "8 8", "color": "0.9 0.9 0.9", "alpha": 1.0, "visible": true,
+      "effects": [ { "file": "effects/threshold/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_threshold": 0.5 } } ] } ] },
+    { "id": 6, "name": "combo", "solid": true, "origin": "40 18 0", "size": "8 8", "color": "0.5 0.5 0.5", "alpha": 1.0, "visible": true,
+      "effects": [
+        { "file": "effects/sepia/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_amount": 1.0 } } ] },
+        { "file": "effects/posterize/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_levels": 4.0 } } ] }
+      ] }
+  ]
+}

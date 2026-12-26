@@ -227,6 +227,9 @@ deferred (`docs/linux-status.md`).
 - **M3.2u more native effects Invert/Vibrance/Levels (DONE, 0.35.0)**: invert/levels affine
   matrices, vibrance post-matrix scalar (CPU + GPU cpad.x), timelines/scripts for invert and
   vibrance; fixture we-fx2 (-168..-174); we-scene fx-color chain extended (GPU compare).
+- **M3.2v Sepia/Temperature/Posterize/Threshold (DONE, 0.36.0)**: sepia/temperature affine
+  matrices; ColorPost posterize/threshold stages in CPU and GPU cpad.y/z/w; fixture we-fx3
+  (-175..-180); we-scene fx-color chain extended (GPU compare).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
   user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
   SceneScript (embedded QuickJS; property scripts, mouse/time/audio input); puppet `.mdl`

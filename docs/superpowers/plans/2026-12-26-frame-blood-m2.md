@@ -210,6 +210,13 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 37: M3.2v Sepia, Temperature, Posterize, Threshold (0.36.0)
+
+- [x] EffectKind/token/parse constants; ColorPost struct (vibrance/posterize/threshold) replacing LayerLook vibrance; fb_xf_apply_d/fb_xf_premul post stages; fb_layer_look cases.
+- [x] GPU shader cpad.y/z/w posterize/threshold + DrawItem.post + set_color_cb(xf, post); CPU call sites pass look.post.
+- [x] Fixture tools/make_fx3_fixture.ps1 + tests/fixtures/we-fx3 selftest -175..-180; we-scene fx-color chain extended for GPU compare.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smoke; docs+version 0.36.0; commit+push+CI.
+
 ### Task 36: M3.2u Invert, Vibrance, Levels (0.35.0)
 
 - [x] EffectKind/token/parse entries with timelines/scripts; ColorXf + vibrance in fb_xf_apply_d/fb_xf_premul; LayerLook.vibrance; fb_layer_look cases.
