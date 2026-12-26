@@ -512,6 +512,16 @@ extern "C" int32_t fb_win_desktop_present(uint64_t handle, uint32_t monitor_inde
     if (!d || !path || monitor_index >= (uint32_t)d->count) return -1;
     FbMonitor *h = d->mon[monitor_index];
 
+    /* Switching from video to an image stops the decoder on this monitor. */
+    if (h->video) {
+        fb_video_close(h->video);
+        h->video = NULL;
+    }
+    if (h->frame) {
+        free(h->frame);
+        h->frame = NULL;
+    }
+
     char *cpath = (char *)malloc(path_len + 1);
     if (!cpath) return -1;
     memcpy(cpath, path, path_len);
@@ -635,7 +645,6 @@ extern "C" int32_t fb_win_desktop_tick(uint64_t handle, uint32_t timeout_ms) {
         double due = m->next_due_ms - now;
         if (due < wait) wait = due;
     }
-    if (!any_video) return 1;
     if (wait < 0) wait = 0;
     if (wait > (double)timeout_ms) wait = (double)timeout_ms;
     if (wait > 0) {
@@ -646,6 +655,7 @@ extern "C" int32_t fb_win_desktop_tick(uint64_t handle, uint32_t timeout_ms) {
             DispatchMessageW(&msg);
         }
     }
+    if (!any_video) return 1;
     for (int i = 0; i < d->count; i++) {
         FbMonitor *m = d->mon[i];
         if (!m->video) continue;

@@ -69,6 +69,15 @@
 - [x] CLI `video <file>`; tests for parse/help; version 0.5.0; link `mfplat`, `mfreadwrite`, `mfuuid`.
 - [x] Local verification with sample MP4 on two monitors (motion + loop + color order); docs; push; CI green.
 
+### Task 7: Mixed image+video playlists (Windows)
+
+**Files:** `playlist.blood`, `c/win_desktop.cpp`, `main.blood`, `cli.blood` (0.6.0), `package.blood`
+
+- [x] `playlist`: `is_video_name`, `fill_media` (images+videos, visible files), `media_in_folder`; tests for video extensions and mixed filtering.
+- [x] Host: `live_present` stops active video on the monitor; `tick` waits when no video / paces frames when video is active.
+- [x] `live_host_windows`: per-monitor choose `video_open` vs `live_present`, `tick` step (16ms with video, 200ms images); Linux live stays image-only and rejects video files with a clear message.
+- [x] Verified two-monitor rotation image↔video; 25 VM tests; check/lint/build; push + CI.
+
 ### Task 4: Verify + docs + push
 
 - [x] Local: two-screen screenshot — secondary DISPLAY2 shows `01-horizon`, primary DISPLAY1 shows `02-peak`, icons visible; rotation confirmed with 2s interval.

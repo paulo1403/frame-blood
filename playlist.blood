@@ -22,6 +22,12 @@ pub fn is_image_name(name: str) -> bool {
         ends_with_ci(name, ".bmp") || ends_with_ci(name, ".gif")
 }
 
+/// True for video containers/extensions the Windows Media Foundation path can open.
+pub fn is_video_name(name: str) -> bool {
+    ends_with_ci(name, ".mp4") || ends_with_ci(name, ".m4v") || ends_with_ci(name, ".mov") ||
+        ends_with_ci(name, ".wmv") || ends_with_ci(name, ".avi")
+}
+
 /// Next playlist position, wrapping around.
 pub fn next_index(current: u64, count: u64) -> u64 {
     if count == 0 { 0 } else { (current + 1) % count }
@@ -49,6 +55,28 @@ pub fn fill_images(dir: str, entries: Vec<std.sys.DirEntry>, shuffle: bool, seed
     out
 }
 
+/// Filters directory entries to visible media files (images and videos), joins them
+/// to `dir`, and optionally shuffles with a deterministic seed. Pure.
+pub fn fill_media(dir: str, entries: Vec<std.sys.DirEntry>, shuffle: bool, seed: u64) -> Vec<str> {
+    let out = Vec.new()
+    for entry in entries {
+        if entry.kind is .File && !entry.hidden && (is_image_name(entry.name) || is_video_name(entry.name)) {
+            out.push(std.path.join(dir, entry.name))
+        }
+    }
+    if shuffle && out.len() > 1 {
+        let rng = std.rand.seeded(seed)
+        rng.shuffle(mut out)
+    }
+    out
+}
+
+/// Media paths in `dir` (images + videos in Fs.list order), optionally shuffled.
+pub fn media_in_folder(dir: str, shuffle: bool, seed: u64) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    fill_media(dir, entries, shuffle, seed)
+}
+
 /// Image paths in `dir` (Fs.list order, which is sorted by name), optionally shuffled.
 pub fn images_in_folder(dir: str, shuffle: bool, seed: u64) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let entries = std.sys.Fs.list(dir)?
@@ -68,6 +96,17 @@ test "is_image_name is case-insensitive and extension based" {
     assert !is_image_name("readme.txt")
     assert !is_image_name("png")
     assert !is_image_name("archive.png.zip")
+}
+
+test "is_video_name is case-insensitive and extension based" {
+    assert is_video_name("clip.mp4")
+    assert is_video_name("CLIP.MP4")
+    assert is_video_name("movie.mov")
+    assert is_video_name("old.wmv")
+    assert is_video_name("cap.AVI")
+    assert !is_video_name("wall.png")
+    assert !is_video_name("mp4")
+    assert !is_video_name("video.mp4.txt")
 }
 
 test "next_index wraps around" {
@@ -97,6 +136,22 @@ test "fill_images keeps only visible image files in order" {
     assert imgs.len() == 2
     assert imgs[0].ends_with("b.jpg")
     assert imgs[1].ends_with("a.png")
+}
+
+test "fill_media keeps images and videos, skips the rest" {
+    let entries = Vec.new()
+    entries.push(test_entry("b.jpg", .File))
+    entries.push(test_entry("clip.mp4", .File))
+    entries.push(test_entry("a.png", .File))
+    entries.push(test_entry("notes.txt", .File))
+    entries.push(test_entry("sub", .Dir))
+    entries.push(test_entry("hidden.mp4", .File))
+    entries[5].hidden = true
+    let media = fill_media("mix", entries, false, 0)
+    assert media.len() == 3
+    assert media[0].ends_with("b.jpg")
+    assert media[1].ends_with("clip.mp4")
+    assert media[2].ends_with("a.png")
 }
 
 test "shuffle keeps every image and is deterministic" {
