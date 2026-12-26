@@ -176,6 +176,12 @@ deferred (`docs/linux-status.md`).
   scripted (base ov_* stored, sc_ov_* compiled, fb_p_eval_ov per spawn/step applies
   count/rate/lifetime/size/alpha/speed/colorn); fixtures we-fx fx-script (brightness 128->159)
   and we-scene comet size script; unit checks -99/-100; GPU compare green.
+- **M3.2k particle child systems (DONE, 0.25.0)**: children[] static/eventspawn/eventdeath/
+  eventfollow (origin/scale/angles, maxcount, recursive depth<=2); static render in transformed
+  frames, event children suppress own emitters and receive bursts/follow emission from parent
+  (death/spawn events, follow accumulator over alive parents); family reset/step/advance and
+  recursive CPU/GPU rendering + texture/VB budget. Fixtures we-kids (-101..-105) and swirl
+  static child (GPU compare). GPU-vs-CPU selftest green.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
   user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
   SceneScript (embedded QuickJS; property scripts, mouse/time/audio input); puppet `.mdl`

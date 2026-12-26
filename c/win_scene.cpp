@@ -1206,6 +1206,14 @@ struct ParticleAlive {
     int hist_count = 0;
     bool alive = false;
 };
+struct ParticleSystem;
+struct ParticleChild {
+    int tie = 0; /* 0 static, 1 eventfollow, 2 eventspawn, 3 eventdeath */
+    double origin[3] = {0.0, 0.0, 0.0};
+    double scale[3] = {1.0, 1.0, 1.0};
+    double angles[3] = {0.0, 0.0, 0.0};
+    std::shared_ptr<ParticleSystem> sys;
+};
 struct ParticleSystem {
     std::shared_ptr<Texture> tex;
     int max = 100;
@@ -1222,6 +1230,8 @@ struct ParticleSystem {
     std::vector<ParticleEmitter> emitters;
     ParticleSpawn spawn;
     std::vector<ParticleOp> ops;
+    std::vector<ParticleChild> children; /* M3.2k child systems (static / event ties) */
+    bool suppress_emission = false;      /* event-tied child: only parent events emit */
     std::array<ParticleControl, 8> controls;
     uint64_t noise_seed = 0x243f6a8885a308d3ull; /* noise for turbulence and turbulent spawns */
     /* M3.2j instanceoverride base factors + SceneScript bindings (evaluated per spawn/step) */
@@ -3102,13 +3112,18 @@ static double fb_prange(uint64_t &s, double lo, double hi, double exponent) {
 }
 
 static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const std::string &label,
-                       std::shared_ptr<ParticleSystem> &out, Diag &diag) {
+                       std::shared_ptr<ParticleSystem> &out, Diag &diag, const std::string *direct_file = nullptr,
+                       int depth = 0) {
     auto refuse = [&](const std::string &why) {
         diag.add("%s: particle layer skipped (%s)", label.c_str(), why.c_str());
         return false;
     };
     std::string pfile;
-    if (obj && obj->get("particle")) fb_json_str(obj->get("particle"), pfile);
+    if (direct_file) {
+        pfile = *direct_file;
+    } else if (obj && obj->get("particle")) {
+        fb_json_str(obj->get("particle"), pfile);
+    }
     if (pfile.empty()) return refuse("no particle file");
     std::vector<uint8_t> bytes;
     std::string rerr;
@@ -3133,8 +3148,46 @@ static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const s
     else if (amode == "randomframe") ps->animation_random = true;
     else return refuse("unsupported particle sprite animation mode '" + amode + "'");
     ps->sequence_mult = std::clamp(fb_pj_num(&root, "sequencemultiplier", 1.0), 0.001, 1000.0);
-    if (const Json *ch = root.get("children"); ch && ch->type == Json::Arr && !ch->a.empty())
-        return refuse("child particle systems unsupported");
+    if (const Json *ch = root.get("children"); ch && ch->type == Json::Arr && !ch->a.empty()) {
+        if (ch->a.size() > 8) return refuse("more than 8 child particle systems");
+        if (depth >= 2) return refuse("child particle systems nested too deep");
+        for (const Json &cj : ch->a) {
+            if (cj.type != Json::Obj) return refuse("bad child particle system entry");
+            std::string ctype = "static";
+            if (cj.get("type")) fb_json_str(cj.get("type"), ctype);
+            int tie = 0;
+            if (ctype.empty() || ctype == "static") tie = 0;
+            else if (ctype == "eventfollow") tie = 1;
+            else if (ctype == "eventspawn") tie = 2;
+            else if (ctype == "eventdeath") tie = 3;
+            else return refuse("child particle system type '" + ctype + "' unsupported");
+            if (fb_pj_num(&cj, "probability", 1.0) < 1.0) return refuse("child particle systems let out by chance unsupported");
+            if (fb_pj_num(&cj, "flags", 0.0) != 0.0 || fb_pj_num(&cj, "controlpointstartindex", 0.0) != 0.0)
+                return refuse("child particle system flags/control points unsupported");
+            std::string cfile;
+            if (!cj.get("name") || !fb_json_str(cj.get("name"), cfile) || cfile.empty())
+                return refuse("child particle system without a file");
+            double d_one[3] = {1.0, 1.0, 1.0}, d_zero[3] = {0.0, 0.0, 0.0};
+            ParticleChild pc;
+            pc.tie = tie;
+            fb_pj_vec(&cj, "origin", pc.origin, 3, d_zero);
+            fb_pj_vec(&cj, "scale", pc.scale, 3, d_one);
+            fb_pj_vec(&cj, "angles", pc.angles, 3, d_zero);
+            if (tie != 0) {
+                if (std::fabs(pc.scale[0] - 1.0) > 1e-9 || std::fabs(pc.scale[1] - 1.0) > 1e-9 ||
+                    std::fabs(pc.angles[0]) > 1e-9 || std::fabs(pc.angles[1]) > 1e-9 || std::fabs(pc.angles[2]) > 1e-9)
+                    return refuse("a scaled or turned child following particles is unsupported");
+            }
+            std::string clabel = label + " child (" + cfile + ")";
+            if (!fb_p_parse(vfs, cache, nullptr, clabel, pc.sys, diag, &cfile, depth + 1))
+                return refuse("child particle system '" + cfile + "' could not be loaded");
+            if (cj.get("maxcount")) {
+                pc.sys->max = (int)std::clamp(fb_pj_num(&cj, "maxcount", (double)pc.sys->max), 0.0, 2000.0);
+            }
+            if (tie != 0) pc.sys->suppress_emission = true;
+            ps->children.push_back(std::move(pc));
+        }
+    }
     if (const Json *cps = root.get("controlpoint"); cps && cps->type == Json::Arr) {
         for (const Json &cj : cps->a) {
             if (cj.type != Json::Obj) continue;
@@ -3567,7 +3620,9 @@ static ParticleOv fb_p_eval_ov(const ParticleSystem &ps, double now) {
     return o;
 }
 
-static bool fb_p_spawn_one(ParticleSystem &ps, int ei) {
+static void fb_p_event_burst(ParticleSystem &child, double px, double py);
+
+static bool fb_p_spawn_one(ParticleSystem &ps, int ei, bool at_pos = false, double ax = 0.0, double ay = 0.0) {
     const ParticleOv ov = fb_p_eval_ov(ps, ps.script_now);
     const int eff_max = (int)std::clamp((double)std::llround((double)ps.max * std::clamp(ov.count, 0.0, 100.0)), 0.0,
                                         (double)ps.parts.size());
@@ -3582,7 +3637,10 @@ static bool fb_p_spawn_one(ParticleSystem &ps, int ei) {
     const ParticleEmitter &em = ps.emitters[(size_t)ei];
     ParticleAlive pt;
     pt.alive = true;
-    if (em.shape == 0) {
+    if (at_pos) {
+        pt.px = ax;
+        pt.py = ay;
+    } else if (em.shape == 0) {
         double r1 = fb_prange(ps.rng, em.min[0], em.max[0], 1.0);
         double r2 = fb_prange(ps.rng, em.min[1], em.max[1], 1.0);
         if (fb_prng(ps.rng) < 0.5) r1 = -r1;
@@ -3638,7 +3696,19 @@ static bool fb_p_spawn_one(ParticleSystem &ps, int ei) {
         pt.hist[0].t = 0.0;
     }
     ps.parts[(size_t)slot] = pt;
+    /* M3.2k eventspawn children: one burst at every freshly born particle. */
+    for (ParticleChild &c : ps.children)
+        if (c.tie == 2 && c.sys) fb_p_event_burst(*c.sys, pt.px, pt.py);
     return true;
+}
+
+static void fb_p_event_burst(ParticleSystem &child, double px, double py) {
+    for (size_t e = 0; e < child.emitters.size(); e++) {
+        const int n = child.emitters[e].burst;
+        for (int k = 0; k < n; k++) {
+            if (!fb_p_spawn_one(child, (int)e, true, px, py)) break;
+        }
+    }
 }
 
 /* Splitmix64 hash pick (0..1) used by oscillators and turbulence picks. */
@@ -3670,26 +3740,30 @@ static void fb_p_reset(ParticleSystem &ps) {
 
 static void fb_p_step(ParticleSystem &ps, double dt) {
     if (!ps.burst_done) {
-        for (size_t e = 0; e < ps.emitters.size(); e++) {
-            for (int k = 0; k < ps.emitters[e].burst; k++) {
-                if (!fb_p_spawn_one(ps, (int)e)) break;
+        if (!ps.suppress_emission) {
+            for (size_t e = 0; e < ps.emitters.size(); e++) {
+                for (int k = 0; k < ps.emitters[e].burst; k++) {
+                    if (!fb_p_spawn_one(ps, (int)e)) break;
+                }
             }
         }
         ps.burst_done = true;
     }
     if (dt > 0.0) {
         const ParticleOv ov_step = fb_p_eval_ov(ps, ps.script_now);
-        for (size_t e = 0; e < ps.emitters.size(); e++) {
-            const double rate = ps.emitters[e].rate * ov_step.rate;
-            if (rate <= 0.0) continue;
-            ps.emit_acc[e] += rate * dt;
-            int guard = 0;
-            while (ps.emit_acc[e] >= 1.0 && guard < 256) {
-                ps.emit_acc[e] -= 1.0;
-                guard++;
-                if (!fb_p_spawn_one(ps, (int)e)) break;
+        if (!ps.suppress_emission) {
+            for (size_t e = 0; e < ps.emitters.size(); e++) {
+                const double rate = ps.emitters[e].rate * ov_step.rate;
+                if (rate <= 0.0) continue;
+                ps.emit_acc[e] += rate * dt;
+                int guard = 0;
+                while (ps.emit_acc[e] >= 1.0 && guard < 256) {
+                    ps.emit_acc[e] -= 1.0;
+                    guard++;
+                    if (!fb_p_spawn_one(ps, (int)e)) break;
+                }
+                if (ps.emit_acc[e] >= 1.0) ps.emit_acc[e] = 0.0;
             }
-            if (ps.emit_acc[e] >= 1.0) ps.emit_acc[e] = 0.0;
         }
         bool has_movement = false;
         for (const ParticleOp &op : ps.ops)
@@ -3698,6 +3772,9 @@ static void fb_p_step(ParticleSystem &ps, double dt) {
             if (!pt.alive) continue;
             pt.age += dt;
             if (pt.age >= pt.life) {
+                /* M3.2k eventdeath children: burst where the particle died. */
+                for (ParticleChild &c : ps.children)
+                    if (c.tie == 3 && c.sys) fb_p_event_burst(*c.sys, pt.px, pt.py);
                 pt.alive = false;
                 continue;
             }
@@ -3764,20 +3841,63 @@ static void fb_p_step(ParticleSystem &ps, double dt) {
                 }
             }
         }
+        /* M3.2k eventfollow children: emit their emitter rate at random living parent particles. */
+        for (ParticleChild &c : ps.children) {
+            if (c.tie != 1 || !c.sys) continue;
+            ParticleSystem &cs = *c.sys;
+            std::vector<int> alive;
+            for (int i = 0; i < (int)ps.parts.size(); i++)
+                if (ps.parts[(size_t)i].alive) alive.push_back(i);
+            if (alive.empty()) continue;
+            if (cs.emit_acc.size() != cs.emitters.size()) cs.emit_acc.assign(cs.emitters.size(), 0.0);
+            for (size_t e = 0; e < cs.emitters.size(); e++) {
+                const double rate = cs.emitters[e].rate;
+                if (rate <= 0.0) continue;
+                cs.emit_acc[e] += rate * dt * (double)alive.size();
+                int guard = 0;
+                while (cs.emit_acc[e] >= 1.0 && guard < 256) {
+                    cs.emit_acc[e] -= 1.0;
+                    guard++;
+                    size_t pick = (size_t)(fb_prng(cs.rng) * (double)alive.size());
+                    if (pick >= alive.size()) pick = alive.size() - 1;
+                    const ParticleAlive &pp = ps.parts[(size_t)alive[pick]];
+                    if (!fb_p_spawn_one(cs, (int)e, true, pp.px, pp.py)) break;
+                }
+                if (cs.emit_acc[e] >= 1.0) cs.emit_acc[e] = 0.0;
+            }
+        }
         ps.sim_clock += dt;
     }
 }
 
+static void fb_p_family_reset(ParticleSystem &ps) {
+    fb_p_reset(ps);
+    for (ParticleChild &c : ps.children)
+        if (c.sys) fb_p_family_reset(*c.sys);
+}
+
+static void fb_p_family_step(ParticleSystem &ps, double dt) {
+    fb_p_step(ps, dt);
+    for (ParticleChild &c : ps.children)
+        if (c.sys) fb_p_family_step(*c.sys, dt);
+}
+
+static void fb_p_set_script_now(ParticleSystem &ps, double target) {
+    ps.script_now = target;
+    for (ParticleChild &c : ps.children)
+        if (c.sys) fb_p_set_script_now(*c.sys, target);
+}
+
 /* Advances the deterministic simulation to scene time `target` (seconds). Steps are 1/60 s;
- * time going backwards resets and replays. */
+ * time going backwards resets and replays. Child systems step with their parent. */
 static void fb_p_advance_to(ParticleSystem &ps, double target) {
     if (!std::isfinite(target) || target < 0.0) target = 0.0;
-    ps.script_now = target;
+    fb_p_set_script_now(ps, target);
     const double step = 1.0 / 60.0;
     if (!ps.started || target < ps.sim_time - 1e-9) {
-        fb_p_reset(ps);
+        fb_p_family_reset(ps);
         int warm = (int)std::ceil(ps.warmup / step);
-        for (int i = 0; i < warm; i++) fb_p_step(ps, step);
+        for (int i = 0; i < warm; i++) fb_p_family_step(ps, step);
         ps.started = true;
         ps.sim_time = 0.0;
     }
@@ -3785,17 +3905,37 @@ static void fb_p_advance_to(ParticleSystem &ps, double target) {
     if (todo <= 1e-9) return;
     /* ponytail: a jump longer than 4 s resyncs with 2 s of history instead of replaying it. */
     if (todo > 4.0) {
-        fb_p_reset(ps);
+        fb_p_family_reset(ps);
         int warm = (int)std::ceil(ps.warmup / step);
-        for (int i = 0; i < warm; i++) fb_p_step(ps, step);
+        for (int i = 0; i < warm; i++) fb_p_family_step(ps, step);
         ps.started = true;
         ps.sim_time = target - 2.0;
         todo = 2.0;
     }
     int steps = std::clamp((int)std::ceil(todo / step), 1, 480);
     const double dt = todo / steps;
-    for (int i = 0; i < steps; i++) fb_p_step(ps, dt);
+    for (int i = 0; i < steps; i++) fb_p_family_step(ps, dt);
     ps.sim_time = target;
+}
+
+/* M3.2k: child frame relative to its parent's local frame (static: origin/scale/angles.z;
+ * event-tied children: translation only). */
+static Mat2 fb_p_child_xf(const ParticleChild &c, const Mat2 &parent_xf) {
+    if (c.tie == 0) {
+        Mat2 L;
+        const double cs = std::cos(c.angles[2]), sn = std::sin(c.angles[2]);
+        L.a = cs * c.scale[0];
+        L.b = -sn * c.scale[1];
+        L.c = sn * c.scale[0];
+        L.d = cs * c.scale[1];
+        L.tx = c.origin[0];
+        L.ty = c.origin[1];
+        return fb_mat_mul(parent_xf, L);
+    }
+    Mat2 X = parent_xf;
+    X.tx += c.origin[0];
+    X.ty += c.origin[1];
+    return X;
 }
 
 struct ParticleLook {
@@ -5190,158 +5330,163 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
         }
     };
 
-    /* Renders a particle layer's alive particles (premultiplied sprites/ropes) over canvas. */
+    /* Renders a particle layer's alive particles and child systems (premultiplied sprites). */
     auto raster_particles = [&](const Layer &L, ParticleSystem &ps, const LayerLook &look) {
-        if (!ps.tex || !ps.tex->w) return;
         fb_p_advance_to(ps, sc.anim_time);
         double off_x = 0.0, off_y = 0.0;
         fb_parallax_offset(sc, L, cx, cy, off_x, off_y);
-        Mat2 W = L.world;
-        W.tx += off_x;
-        W.ty += off_y;
-        if (ps.world_space) W = Mat2();
-        if (!fb_mat_finite(W)) return;
-        const double det = W.a * W.d - W.b * W.c;
-        if (!std::isfinite(det) || std::fabs(det) < 1e-12) return;
-        const double inv_det = 1.0 / det;
-        const double ia = W.d * inv_det, ib = -W.b * inv_det;
-        const double ic = -W.c * inv_det, id = W.a * inv_det;
-        const double itx = -(ia * W.tx + ib * W.ty);
-        const double ity = -(ic * W.tx + id * W.ty);
+        Mat2 Wroot = L.world;
+        Wroot.tx += off_x;
+        Wroot.ty += off_y;
+        if (ps.world_space) Wroot = Mat2();
+        if (!fb_mat_finite(Wroot)) return;
         const double lbr = std::clamp(L.brightness, 0.0, 1.0);
         const double lr = std::clamp(L.cr * lbr * look.tint_r, 0.0, 1.0);
         const double lg = std::clamp(L.cg * lbr * look.tint_g, 0.0, 1.0);
         const double lb = std::clamp(L.cb * lbr * look.tint_b, 0.0, 1.0);
         const double la = std::clamp(std::clamp(L.alpha, 0.0, 1.0) * look.alpha_mul, 0.0, 1.0);
-        for (const ParticleAlive &pt : ps.parts) {
-            if (!pt.alive) continue;
-            ParticleLook pl;
-            fb_p_look(ps, pt, pl);
-            const double alpha = pl.alpha * la;
-            if (alpha <= 0.0 || pl.size <= 0.0) continue;
-            const double r = pl.r * lr, g = pl.g * lg, b = pl.b * lb;
-            int img_idx = 0;
-            double fu0 = 0, fv0 = 0, fax = 1, fay = 0, fbx = 0, fby = 1;
-            if (!ps.tex->frames.empty()) {
-                const TexFrame &fr = ps.tex->frames[(size_t)pl.frame];
-                if (!ps.tex->valid_image(fr.image)) continue;
-                img_idx = fr.image;
-                fu0 = fr.u0;
-                fv0 = fr.v0;
-                fax = fr.ax;
-                fay = fr.ay;
-                fbx = fr.bx;
-                fby = fr.by;
-            }
-            const int tw = ps.tex->image_w(img_idx), th = ps.tex->image_h(img_idx);
-            const uint8_t *trgba = ps.tex->image_rgba(img_idx);
-            if (!trgba || tw <= 0 || th <= 0) continue;
-            const bool nearest = ps.tex->nearest;
-            /* Draws one textured particle quad centered at (qx, qy) with width qw, length ql
-             * and rotation qrot (its local +v axis follows qrot). */
-            auto draw_quad = [&](double qx, double qy, double qw, double ql, double qrot) {
-                if (qw <= 0.0 || ql <= 0.0) return;
-                const double half_w = qw * 0.5, half_h = ql * 0.5;
-                const double ca = std::cos(qrot), sa = std::sin(qrot);
-                double minx = 1e300, maxx = -1e300, miny = 1e300, maxy = -1e300;
-                for (int k = 0; k < 4; k++) {
-                    double ddx = ((k == 0 || k == 3) ? -half_w : half_w);
-                    double ddy = (k < 2) ? half_h : -half_h;
-                    double lx = qx + ca * ddx - sa * ddy;
-                    double ly = qy + sa * ddx + ca * ddy;
-                    double sx = W.a * lx + W.b * ly + W.tx;
-                    double sy = W.c * lx + W.d * ly + W.ty;
-                    double pxf = (sx - scene_left) * cover, pyf = (scene_top - sy) * cover;
-                    minx = std::min(minx, pxf);
-                    maxx = std::max(maxx, pxf);
-                    miny = std::min(miny, pyf);
-                    maxy = std::max(maxy, pyf);
-                }
-                int px0 = std::max(0, (int)std::floor(minx) - 1), px1 = std::min(ow, (int)std::ceil(maxx) + 1);
-                int py0 = std::max(0, (int)std::floor(miny) - 1), py1 = std::min(oh, (int)std::ceil(maxy) + 1);
-                if (px0 >= px1 || py0 >= py1) return;
-                for (int y = py0; y < py1; y++) {
-                    const double sy_s = scene_top - (y + 0.5) / cover;
-                    float *row = canvas.data() + ((size_t)y * (size_t)ow) * 4;
-                    for (int x = px0; x < px1; x++) {
-                        const double sx_s = scene_left + (x + 0.5) / cover;
-                        const double lx = ia * sx_s + ib * sy_s + itx;
-                        const double ly = ic * sx_s + id * sy_s + ity;
-                        const double dxl = lx - qx, dyl = ly - qy;
-                        const double rx = ca * dxl + sa * dyl;
-                        const double ry = -sa * dxl + ca * dyl;
-                        const double u = rx / qw + 0.5;
-                        const double v = 0.5 - ry / ql;
-                        if (u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0) continue;
-                        const double su = fu0 + fax * u + fbx * v;
-                        const double sv = fv0 + fay * u + fby * v;
-                        double pr, pg, pb, pa;
-                        if (nearest) {
-                            int tx = std::clamp((int)std::floor(su * tw), 0, tw - 1);
-                            int ty = std::clamp((int)std::floor(sv * th), 0, th - 1);
-                            const uint8_t *p = trgba + ((size_t)ty * (size_t)tw + (size_t)tx) * 4;
-                            pa = p[3] / 255.0;
-                            pr = (p[0] / 255.0) * pa;
-                            pg = (p[1] / 255.0) * pa;
-                            pb = (p[2] / 255.0) * pa;
-                        } else {
-                            const double fx = su * tw - 0.5, fy = sv * th - 0.5;
-                            const double flx = std::floor(fx), fly = std::floor(fy);
-                            const double wx = fx - flx, wy = fy - fly;
-                            int ix0 = (int)flx, iy0 = (int)fly, ix1 = ix0 + 1, iy1 = iy0 + 1;
-                            ix0 = std::clamp(ix0, 0, tw - 1);
-                            ix1 = std::clamp(ix1, 0, tw - 1);
-                            iy0 = std::clamp(iy0, 0, th - 1);
-                            iy1 = std::clamp(iy1, 0, th - 1);
-                            const uint8_t *p00 = trgba + ((size_t)iy0 * (size_t)tw + (size_t)ix0) * 4;
-                            const uint8_t *p10 = trgba + ((size_t)iy0 * (size_t)tw + (size_t)ix1) * 4;
-                            const uint8_t *p01 = trgba + ((size_t)iy1 * (size_t)tw + (size_t)ix0) * 4;
-                            const uint8_t *p11 = trgba + ((size_t)iy1 * (size_t)tw + (size_t)ix1) * 4;
-                            const double w00 = (1 - wx) * (1 - wy), w10 = wx * (1 - wy);
-                            const double w01 = (1 - wx) * wy, w11 = wx * wy;
-                            const double a00 = p00[3] / 255.0, a10 = p10[3] / 255.0;
-                            const double a01 = p01[3] / 255.0, a11 = p11[3] / 255.0;
-                            pr = (p00[0] * a00 * w00 + p10[0] * a10 * w10 + p01[0] * a01 * w01 + p11[0] * a11 * w11) / 255.0;
-                            pg = (p00[1] * a00 * w00 + p10[1] * a10 * w10 + p01[1] * a01 * w01 + p11[1] * a11 * w11) / 255.0;
-                            pb = (p00[2] * a00 * w00 + p10[2] * a10 * w10 + p01[2] * a01 * w01 + p11[2] * a11 * w11) / 255.0;
-                            pa = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
+        auto render_sys = [&](auto &&self, ParticleSystem &sys, const Mat2 &X) -> void {
+            Mat2 W = fb_mat_mul(Wroot, X);
+            if (fb_mat_finite(W) && sys.tex && sys.tex->w > 0) {
+                const double det = W.a * W.d - W.b * W.c;
+                if (std::isfinite(det) && std::fabs(det) >= 1e-12) {
+                    const double inv_det = 1.0 / det;
+                    const double ia = W.d * inv_det, ib = -W.b * inv_det;
+                    const double ic = -W.c * inv_det, id = W.a * inv_det;
+                    const double itx = -(ia * W.tx + ib * W.ty);
+                    const double ity = -(ic * W.tx + id * W.ty);
+                    for (const ParticleAlive &pt : sys.parts) {
+                        if (!pt.alive) continue;
+                        ParticleLook pl;
+                        fb_p_look(sys, pt, pl);
+                        const double alpha = pl.alpha * la;
+                        if (alpha <= 0.0 || pl.size <= 0.0) continue;
+                        const double r = pl.r * lr, g = pl.g * lg, b = pl.b * lb;
+                        int img_idx = 0;
+                        double fu0 = 0, fv0 = 0, fax = 1, fay = 0, fbx = 0, fby = 1;
+                        if (!sys.tex->frames.empty()) {
+                            const TexFrame &fr = sys.tex->frames[(size_t)pl.frame];
+                            if (!sys.tex->valid_image(fr.image)) continue;
+                            img_idx = fr.image;
+                            fu0 = fr.u0;
+                            fv0 = fr.v0;
+                            fax = fr.ax;
+                            fay = fr.ay;
+                            fbx = fr.bx;
+                            fby = fr.by;
                         }
-                        const double sr = pr * r * alpha, sg = pg * g * alpha, sb = pb * b * alpha, sa2 = pa * alpha;
-                        if (sa2 <= 0.0) continue;
-                        float *dst = row + (size_t)x * 4;
-                        if (ps.additive) {
-                            dst[0] += (float)sr;
-                            dst[1] += (float)sg;
-                            dst[2] += (float)sb;
+                        const int tw = sys.tex->image_w(img_idx), th = sys.tex->image_h(img_idx);
+                        const uint8_t *trgba = sys.tex->image_rgba(img_idx);
+                        if (!trgba || tw <= 0 || th <= 0) continue;
+                        const bool nearest = sys.tex->nearest;
+                        auto draw_quad = [&](double qx, double qy, double qw, double ql, double qrot) {
+                            if (qw <= 0.0 || ql <= 0.0) return;
+                            const double half_w = qw * 0.5, half_h = ql * 0.5;
+                            const double ca = std::cos(qrot), sa = std::sin(qrot);
+                            double minx = 1e300, maxx = -1e300, miny = 1e300, maxy = -1e300;
+                            for (int k = 0; k < 4; k++) {
+                                double ddx = ((k == 0 || k == 3) ? -half_w : half_w);
+                                double ddy = (k < 2) ? half_h : -half_h;
+                                double lx = qx + ca * ddx - sa * ddy;
+                                double ly = qy + sa * ddx + ca * ddy;
+                                double sx = W.a * lx + W.b * ly + W.tx;
+                                double sy = W.c * lx + W.d * ly + W.ty;
+                                double pxf = (sx - scene_left) * cover, pyf = (scene_top - sy) * cover;
+                                minx = std::min(minx, pxf);
+                                maxx = std::max(maxx, pxf);
+                                miny = std::min(miny, pyf);
+                                maxy = std::max(maxy, pyf);
+                            }
+                            int px0 = std::max(0, (int)std::floor(minx) - 1), px1 = std::min(ow, (int)std::ceil(maxx) + 1);
+                            int py0 = std::max(0, (int)std::floor(miny) - 1), py1 = std::min(oh, (int)std::ceil(maxy) + 1);
+                            if (px0 >= px1 || py0 >= py1) return;
+                            for (int y = py0; y < py1; y++) {
+                                const double sy_s = scene_top - (y + 0.5) / cover;
+                                float *row = canvas.data() + ((size_t)y * (size_t)ow) * 4;
+                                for (int x = px0; x < px1; x++) {
+                                    const double sx_s = scene_left + (x + 0.5) / cover;
+                                    const double lx = ia * sx_s + ib * sy_s + itx;
+                                    const double ly = ic * sx_s + id * sy_s + ity;
+                                    const double dxl = lx - qx, dyl = ly - qy;
+                                    const double rx = ca * dxl + sa * dyl;
+                                    const double ry = -sa * dxl + ca * dyl;
+                                    const double u = rx / qw + 0.5;
+                                    const double v = 0.5 - ry / ql;
+                                    if (u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0) continue;
+                                    const double su = fu0 + fax * u + fbx * v;
+                                    const double sv = fv0 + fay * u + fby * v;
+                                    double pr, pg, pb, pa;
+                                    if (nearest) {
+                                        int tx = std::clamp((int)std::floor(su * tw), 0, tw - 1);
+                                        int ty = std::clamp((int)std::floor(sv * th), 0, th - 1);
+                                        const uint8_t *p = trgba + ((size_t)ty * (size_t)tw + (size_t)tx) * 4;
+                                        pa = p[3] / 255.0;
+                                        pr = (p[0] / 255.0) * pa;
+                                        pg = (p[1] / 255.0) * pa;
+                                        pb = (p[2] / 255.0) * pa;
+                                    } else {
+                                        const double fx = su * tw - 0.5, fy = sv * th - 0.5;
+                                        const double flx = std::floor(fx), fly = std::floor(fy);
+                                        const double wx = fx - flx, wy = fy - fly;
+                                        int ix0 = (int)flx, iy0 = (int)fly, ix1 = ix0 + 1, iy1 = iy0 + 1;
+                                        ix0 = std::clamp(ix0, 0, tw - 1);
+                                        ix1 = std::clamp(ix1, 0, tw - 1);
+                                        iy0 = std::clamp(iy0, 0, th - 1);
+                                        iy1 = std::clamp(iy1, 0, th - 1);
+                                        const uint8_t *p00 = trgba + ((size_t)iy0 * (size_t)tw + (size_t)ix0) * 4;
+                                        const uint8_t *p10 = trgba + ((size_t)iy0 * (size_t)tw + (size_t)ix1) * 4;
+                                        const uint8_t *p01 = trgba + ((size_t)iy1 * (size_t)tw + (size_t)ix0) * 4;
+                                        const uint8_t *p11 = trgba + ((size_t)iy1 * (size_t)tw + (size_t)ix1) * 4;
+                                        const double w00 = (1 - wx) * (1 - wy), w10 = wx * (1 - wy);
+                                        const double w01 = (1 - wx) * wy, w11 = wx * wy;
+                                        const double a00 = p00[3] / 255.0, a10 = p10[3] / 255.0;
+                                        const double a01 = p01[3] / 255.0, a11 = p11[3] / 255.0;
+                                        pr = (p00[0] * a00 * w00 + p10[0] * a10 * w10 + p01[0] * a01 * w01 + p11[0] * a11 * w11) / 255.0;
+                                        pg = (p00[1] * a00 * w00 + p10[1] * a10 * w10 + p01[1] * a01 * w01 + p11[1] * a11 * w11) / 255.0;
+                                        pb = (p00[2] * a00 * w00 + p10[2] * a10 * w10 + p01[2] * a01 * w01 + p11[2] * a11 * w11) / 255.0;
+                                        pa = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
+                                    }
+                                    const double sr = pr * r * alpha, sg = pg * g * alpha, sb = pb * b * alpha, sa2 = pa * alpha;
+                                    if (sa2 <= 0.0) continue;
+                                    float *dst = row + (size_t)x * 4;
+                                    if (sys.additive) {
+                                        dst[0] += (float)sr;
+                                        dst[1] += (float)sg;
+                                        dst[2] += (float)sb;
+                                    } else {
+                                        const float inv = (float)(1.0 - sa2);
+                                        dst[0] = (float)(sr + dst[0] * inv);
+                                        dst[1] = (float)(sg + dst[1] * inv);
+                                        dst[2] = (float)(sb + dst[2] * inv);
+                                        dst[3] = (float)(sa2 + dst[3] * inv);
+                                    }
+                                }
+                            }
+                        };
+                        if (sys.renderer_kind == 2) {
+                            const double cutoff = pt.age - sys.trail_length;
+                            int first = 0;
+                            while (first + 1 < pt.hist_count && pt.hist[first].t < cutoff) first++;
+                            for (int hi = first + 1; hi < pt.hist_count; hi++) {
+                                const double x0 = pt.hist[hi - 1].x, y0 = pt.hist[hi - 1].y;
+                                const double x1 = pt.hist[hi].x, y1 = pt.hist[hi].y;
+                                const double dx = x1 - x0, dy = y1 - y0;
+                                const double len = std::hypot(dx, dy);
+                                if (len < 1e-9) continue;
+                                draw_quad((x0 + x1) * 0.5 + pl.dx, (y0 + y1) * 0.5 + pl.dy, pl.size, len,
+                                          std::atan2(-dx, dy));
+                            }
                         } else {
-                            const float inv = (float)(1.0 - sa2);
-                            dst[0] = (float)(sr + dst[0] * inv);
-                            dst[1] = (float)(sg + dst[1] * inv);
-                            dst[2] = (float)(sb + dst[2] * inv);
-                            dst[3] = (float)(sa2 + dst[3] * inv);
+                            draw_quad(pt.px + pl.dx, pt.py + pl.dy, pl.size, pl.len, pl.rot);
                         }
                     }
                 }
-            };
-            if (ps.renderer_kind == 2) {
-                /* ropetrail: ribbon segments behind the particle over the last trail_length
-                 * seconds of recorded positions (each segment a stretched quad along it). */
-                const double cutoff = pt.age - ps.trail_length;
-                int first = 0;
-                while (first + 1 < pt.hist_count && pt.hist[first].t < cutoff) first++;
-                for (int hi = first + 1; hi < pt.hist_count; hi++) {
-                    const double x0 = pt.hist[hi - 1].x, y0 = pt.hist[hi - 1].y;
-                    const double x1 = pt.hist[hi].x, y1 = pt.hist[hi].y;
-                    const double dx = x1 - x0, dy = y1 - y0;
-                    const double len = std::hypot(dx, dy);
-                    if (len < 1e-9) continue;
-                    draw_quad((x0 + x1) * 0.5 + pl.dx, (y0 + y1) * 0.5 + pl.dy, pl.size, len,
-                              std::atan2(-dx, dy));
-                }
-            } else {
-                draw_quad(pt.px + pl.dx, pt.py + pl.dy, pl.size, pl.len, pl.rot);
             }
-        }
+            for (const ParticleChild &c : sys.children) {
+                if (c.sys) self(self, *c.sys, fb_p_child_xf(c, X));
+            }
+        };
+        render_sys(render_sys, ps, Mat2());
     };
 
     for (const Layer &L : layers_now) {
@@ -6403,6 +6548,72 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 fb_win_scene_close(fx);
             }
         }
+        /* M3.2k particle child systems: static (red at 10,18), eventspawn (green),
+         * eventfollow (yellow), eventdeath (blue) around the root at (32,18). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-kids";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "child particle system") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -101;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> a((size_t)W * H * 4), b((size_t)W * H * 4);
+                auto at = [&](const std::vector<uint8_t> &img, int x, int y, int ch) {
+                    return (int)img[((size_t)y * W + x) * 4 + ch];
+                };
+                fb_win_scene_set_time(fx, 0.6);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, a.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -101;
+                }
+                fb_win_scene_set_time(fx, 1.5);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, b.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -101;
+                }
+                if (!(at(a, 10, 18, 2) > 170 && at(a, 10, 18, 1) < 110 && at(a, 10, 18, 0) < 110) ||
+                    !(at(b, 10, 18, 2) > 170 && at(b, 10, 18, 1) < 110 && at(b, 10, 18, 0) < 110)) {
+                    fb_win_scene_close(fx);
+                    return -102;
+                }
+                /* world positions: spawn green at (22,10), death blue at (42,10), follow
+                 * yellow at (22,26); root white at (32,18); static red at (10,18). */
+                int green = 0, yellow = 0, blue = 0;
+                for (int py = 20; py < 32; py++) {
+                    for (int px = 16; px < 28; px++) {
+                        int B = at(a, px, py, 0), G = at(a, px, py, 1), R = at(a, px, py, 2);
+                        if (G > 160 && R < 120 && B < 140) green++;
+                    }
+                    for (int px = 36; px < 48; px++) {
+                        int B = at(b, px, py, 0), G = at(b, px, py, 1), R = at(b, px, py, 2);
+                        if (B > 160 && R < 120 && G < 140) blue++;
+                    }
+                }
+                for (int py = 6; py < 14; py++) {
+                    for (int px = 16; px < 28; px++) {
+                        int B = at(a, px, py, 0), G = at(a, px, py, 1), R = at(a, px, py, 2);
+                        if (R > 180 && G > 180 && B < 130) yellow++;
+                    }
+                }
+                if (green < 2) {
+                    fb_win_scene_close(fx);
+                    return -103;
+                }
+                if (yellow < 2) {
+                    fb_win_scene_close(fx);
+                    return -104;
+                }
+                if (blue < 2) {
+                    fb_win_scene_close(fx);
+                    return -105;
+                }
+                fb_win_scene_close(fx);
+            }
+        }
         return 0;
     }
     return 0;
@@ -6566,6 +6777,21 @@ static bool fb_gpu_upload_texture(ID3D11Device *dev, const uint8_t *rgba, int w,
 }
 
 /* Creates or resizes the blur ping-pong targets (RGBA8 render target + SRV, one mip). */
+/* M3.2k: recursive texture collection + GPU vertex budget for particle child families. */
+static void fb_p_collect_textures(const ParticleSystem &ps, std::vector<const Texture *> &out) {
+    if (ps.tex) out.push_back(ps.tex.get());
+    for (const ParticleChild &c : ps.children)
+        if (c.sys) fb_p_collect_textures(*c.sys, out);
+}
+
+static UINT fb_p_family_quads(const ParticleSystem &ps) {
+    const UINT per = (ps.renderer_kind == 2 ? 32u : 1u) * 6u;
+    UINT total = (UINT)std::clamp(ps.max, 0, 2000) * per;
+    for (const ParticleChild &c : ps.children)
+        if (c.sys) total += fb_p_family_quads(*c.sys);
+    return total;
+}
+
 static bool fb_gpu_blur_ensure(FbGpu *g, int w, int h) {
     if (!g || !g->device || w <= 0 || h <= 0) return false;
     if (g->blur_w == w && g->blur_h == h && g->blur_rtv_a && g->blur_rtv_b) return true;
@@ -6838,14 +7064,27 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
                     }
                 }
             }
-            const Texture *t = nullptr;
-            if (L.kind == LayerKind::Image) {
-                t = L.tex.get();
-            } else if (L.kind == LayerKind::Particle && L.particle) {
-                t = L.particle->tex.get();
-                UINT pquads = L.particle->renderer_kind == 2 ? 32 : 1; /* rope: up to 31 segments + head */
-                particle_verts += (UINT)std::clamp(L.particle->max, 0, 2000) * 6 * pquads;
+            if (L.kind == LayerKind::Particle && L.particle) {
+                std::vector<const Texture *> pts;
+                fb_p_collect_textures(*L.particle, pts);
+                for (const Texture *t : pts) {
+                    if (!t) continue;
+                    for (int img = 0; img < t->image_count(); img++) {
+                        if (!t->valid_image(img)) continue;
+                        auto key = std::make_pair(t, img);
+                        if (g->srvs.find(key) != g->srvs.end()) continue;
+                        ID3D11ShaderResourceView *srv = nullptr;
+                        if (!fb_gpu_upload_texture(dev, t->image_rgba(img), t->image_w(img), t->image_h(img), &srv,
+                                                   L.label.c_str(), d))
+                            return fail(-4);
+                        g->srvs[key] = srv;
+                    }
+                }
+                particle_verts += fb_p_family_quads(*L.particle);
+                continue;
             }
+            const Texture *t = nullptr;
+            if (L.kind == LayerKind::Image) t = L.tex.get();
             if (!t) continue;
             for (int img = 0; img < t->image_count(); img++) {
                 if (!t->valid_image(img)) continue;
@@ -6933,18 +7172,15 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 if (!L.particle || !L.particle->tex) continue;
                 ParticleSystem &ps = *L.particle;
                 fb_p_advance_to(ps, scene->anim_time);
-                const Texture *ptex = ps.tex.get();
                 LayerLook plook;
                 fb_layer_look(L, scene->anim_time, plook);
                 double poff_x = 0.0, poff_y = 0.0;
                 fb_parallax_offset(*scene, L, nx, ny, poff_x, poff_y);
-                Mat2 PW = L.world;
-                PW.tx += poff_x;
-                PW.ty += poff_y;
-                if (ps.world_space) PW = Mat2();
-                if (!fb_mat_finite(PW)) continue;
-                const double pdet = PW.a * PW.d - PW.b * PW.c;
-                if (!std::isfinite(pdet) || std::fabs(pdet) < 1e-12) continue;
+                Mat2 PWroot = L.world;
+                PWroot.tx += poff_x;
+                PWroot.ty += poff_y;
+                if (ps.world_space) PWroot = Mat2();
+                if (!fb_mat_finite(PWroot)) continue;
                 const double lbr = std::clamp(L.brightness, 0.0, 1.0);
                 const double lr = std::clamp(L.cr * lbr * plook.tint_r, 0.0, 1.0);
                 const double lg = std::clamp(L.cg * lbr * plook.tint_g, 0.0, 1.0);
@@ -6955,81 +7191,96 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 const float uu[4] = {0.0f, 1.0f, 1.0f, 0.0f};
                 const float vv[4] = {0.0f, 0.0f, 1.0f, 1.0f};
                 const int order[6] = {0, 1, 2, 0, 2, 3};
-                for (const ParticleAlive &pt : ps.parts) {
-                    if (!pt.alive) continue;
-                    ParticleLook pl;
-                    fb_p_look(ps, pt, pl);
-                    const double alpha = pl.alpha * pla;
-                    if (alpha <= 0.0 || pl.size <= 0.0) continue;
-                    if (cursor + 6 > g->vb_verts) {
-                        overflow = true;
-                        break;
-                    }
-                    int img_idx = 0;
-                    double fu0 = 0, fv0 = 0, fax = 1, fay = 0, fbx = 0, fby = 1;
-                    if (!ptex->frames.empty()) {
-                        const TexFrame &fr = ptex->frames[(size_t)pl.frame];
-                        if (!ptex->valid_image(fr.image)) continue;
-                        img_idx = fr.image;
-                        fu0 = fr.u0;
-                        fv0 = fr.v0;
-                        fax = fr.ax;
-                        fay = fr.ay;
-                        fbx = fr.bx;
-                        fby = fr.by;
-                    }
-                    auto sit = g->srvs.find(std::make_pair(ptex, img_idx));
-                    if (sit == g->srvs.end()) continue;
-                    const float cr = (float)(pl.r * lr * alpha), cg = (float)(pl.g * lg * alpha);
-                    const float cb = (float)(pl.b * lb * alpha), ca = (float)alpha;
-                    const double ppx = pt.px + pl.dx, ppy = pt.py + pl.dy;
-                    auto emit_quad = [&](double qx, double qy, double qw, double ql, double qrot) {
-                        if (qw <= 0.0 || ql <= 0.0) return;
-                        if (cursor + 6 > g->vb_verts) {
-                            overflow = true;
-                            return;
+                auto emit_sys = [&](auto &&self, ParticleSystem &sys, const Mat2 &X) -> void {
+                    if (overflow) return;
+                    Mat2 PW = fb_mat_mul(PWroot, X);
+                    if (fb_mat_finite(PW) && sys.tex) {
+                        const double pdet = PW.a * PW.d - PW.b * PW.c;
+                        if (std::isfinite(pdet) && std::fabs(pdet) >= 1e-12) {
+                            const Texture *ptex = sys.tex.get();
+                            for (const ParticleAlive &pt : sys.parts) {
+                                if (!pt.alive) continue;
+                                ParticleLook pl;
+                                fb_p_look(sys, pt, pl);
+                                const double alpha = pl.alpha * pla;
+                                if (alpha <= 0.0 || pl.size <= 0.0) continue;
+                                if (cursor + 6 > g->vb_verts) {
+                                    overflow = true;
+                                    break;
+                                }
+                                int img_idx = 0;
+                                double fu0 = 0, fv0 = 0, fax = 1, fay = 0, fbx = 0, fby = 1;
+                                if (!ptex->frames.empty()) {
+                                    const TexFrame &fr = ptex->frames[(size_t)pl.frame];
+                                    if (!ptex->valid_image(fr.image)) continue;
+                                    img_idx = fr.image;
+                                    fu0 = fr.u0;
+                                    fv0 = fr.v0;
+                                    fax = fr.ax;
+                                    fay = fr.ay;
+                                    fbx = fr.bx;
+                                    fby = fr.by;
+                                }
+                                auto sit = g->srvs.find(std::make_pair(ptex, img_idx));
+                                if (sit == g->srvs.end()) continue;
+                                const float cr = (float)(pl.r * lr * alpha), cg = (float)(pl.g * lg * alpha);
+                                const float cb = (float)(pl.b * lb * alpha), ca = (float)alpha;
+                                const double ppx = pt.px + pl.dx, ppy = pt.py + pl.dy;
+                                auto emit_quad = [&](double qx, double qy, double qw, double ql, double qrot) {
+                                    if (qw <= 0.0 || ql <= 0.0) return;
+                                    if (cursor + 6 > g->vb_verts) {
+                                        overflow = true;
+                                        return;
+                                    }
+                                    const double half_w = qw * 0.5, half_h = ql * 0.5;
+                                    const double pca = std::cos(qrot), psa = std::sin(qrot);
+                                    FbGpuVertex corner[4];
+                                    for (int k = 0; k < 4; k++) {
+                                        const double lx = qx + pca * (dxs[k] * half_w) - psa * (dys[k] * half_h);
+                                        const double ly = qy + psa * (dxs[k] * half_w) + pca * (dys[k] * half_h);
+                                        const double sx = PW.a * lx + PW.b * ly + PW.tx;
+                                        const double sy = PW.c * lx + PW.d * ly + PW.ty;
+                                        const double px = (sx - scene_left) * cover;
+                                        const double py = (scene_top - sy) * cover;
+                                        corner[k].x = (float)((px / (double)out_w) * 2.0 - 1.0);
+                                        corner[k].y = (float)(1.0 - (py / (double)out_h) * 2.0);
+                                        corner[k].u = (float)(fu0 + fax * uu[k] + fbx * vv[k]);
+                                        corner[k].v = (float)(fv0 + fay * uu[k] + fby * vv[k]);
+                                        corner[k].r = cr;
+                                        corner[k].g = cg;
+                                        corner[k].b = cb;
+                                        corner[k].a = ca;
+                                    }
+                                    for (int k = 0; k < 6; k++) verts[cursor + k] = corner[order[k]];
+                                    items.push_back({cursor, sit->second, ptex->nearest, false,
+                                                     sys.additive ? 1 : 0, false, 0, 0, 0});
+                                    cursor += 6;
+                                };
+                                if (sys.renderer_kind == 2) {
+                                    const double cutoff = pt.age - sys.trail_length;
+                                    int first = 0;
+                                    while (first + 1 < pt.hist_count && pt.hist[first].t < cutoff) first++;
+                                    for (int hi = first + 1; hi < pt.hist_count && !overflow; hi++) {
+                                        const double x0 = pt.hist[hi - 1].x, y0 = pt.hist[hi - 1].y;
+                                        const double x1 = pt.hist[hi].x, y1 = pt.hist[hi].y;
+                                        const double dx = x1 - x0, dy = y1 - y0;
+                                        const double len = std::hypot(dx, dy);
+                                        if (len < 1e-9) continue;
+                                        emit_quad((x0 + x1) * 0.5 + pl.dx, (y0 + y1) * 0.5 + pl.dy, pl.size, len,
+                                                  std::atan2(-dx, dy));
+                                    }
+                                    if (overflow) break;
+                                } else {
+                                    emit_quad(ppx, ppy, pl.size, pl.len, pl.rot);
+                                }
+                            }
                         }
-                        const double half_w = qw * 0.5, half_h = ql * 0.5;
-                        const double pca = std::cos(qrot), psa = std::sin(qrot);
-                        FbGpuVertex corner[4];
-                        for (int k = 0; k < 4; k++) {
-                            const double lx = qx + pca * (dxs[k] * half_w) - psa * (dys[k] * half_h);
-                            const double ly = qy + psa * (dxs[k] * half_w) + pca * (dys[k] * half_h);
-                            const double sx = PW.a * lx + PW.b * ly + PW.tx;
-                            const double sy = PW.c * lx + PW.d * ly + PW.ty;
-                            const double px = (sx - scene_left) * cover;
-                            const double py = (scene_top - sy) * cover;
-                            corner[k].x = (float)((px / (double)out_w) * 2.0 - 1.0);
-                            corner[k].y = (float)(1.0 - (py / (double)out_h) * 2.0);
-                            corner[k].u = (float)(fu0 + fax * uu[k] + fbx * vv[k]);
-                            corner[k].v = (float)(fv0 + fay * uu[k] + fby * vv[k]);
-                            corner[k].r = cr;
-                            corner[k].g = cg;
-                            corner[k].b = cb;
-                            corner[k].a = ca;
-                        }
-                        for (int k = 0; k < 6; k++) verts[cursor + k] = corner[order[k]];
-                        items.push_back({cursor, sit->second, ptex->nearest, false, ps.additive ? 1 : 0, false, 0, 0, 0});
-                        cursor += 6;
-                    };
-                    if (ps.renderer_kind == 2) {
-                        const double cutoff = pt.age - ps.trail_length;
-                        int first = 0;
-                        while (first + 1 < pt.hist_count && pt.hist[first].t < cutoff) first++;
-                        for (int hi = first + 1; hi < pt.hist_count && !overflow; hi++) {
-                            const double x0 = pt.hist[hi - 1].x, y0 = pt.hist[hi - 1].y;
-                            const double x1 = pt.hist[hi].x, y1 = pt.hist[hi].y;
-                            const double dx = x1 - x0, dy = y1 - y0;
-                            const double len = std::hypot(dx, dy);
-                            if (len < 1e-9) continue;
-                            emit_quad((x0 + x1) * 0.5 + pl.dx, (y0 + y1) * 0.5 + pl.dy, pl.size, len,
-                                      std::atan2(-dx, dy));
-                        }
-                        if (overflow) break;
-                    } else {
-                        emit_quad(ppx, ppy, pl.size, pl.len, pl.rot);
                     }
-                }
+                    for (const ParticleChild &c : sys.children) {
+                        if (c.sys) self(self, *c.sys, fb_p_child_xf(c, X));
+                    }
+                };
+                emit_sys(emit_sys, ps, Mat2());
                 if (overflow) break;
                 continue;
             }

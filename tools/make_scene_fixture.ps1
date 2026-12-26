@@ -361,6 +361,24 @@ $swirlJson = @'
     { "name": "turbulence", "scale": 0.12, "timescale": 1.0, "speedmin": 8, "speedmax": 14, "phasemin": 0, "phasemax": 0.5, "mask": "1 1 0", "blendinstart": 0, "blendinend": 0.1, "blendoutstart": 0.9, "blendoutend": 1.0 },
     { "name": "controlpointattract", "controlpoint": 0, "origin": "0 0 0", "scale": 4, "threshold": 20, "blendinstart": 0, "blendinend": 0.1, "blendoutstart": 0.9, "blendoutend": 1.0 }
   ],
+  "children": [ { "name": "particles/swirlkid.json", "type": "static", "origin": "6 12 0", "angles": "0 0 0.5", "scale": "1.1 1.1 1" } ],
+  "renderer": [ { "name": "sprite" } ]
+}
+'@
+
+$swirlKidJson = @'
+{
+  "material": "materials/dust.json",
+  "maxcount": 8,
+  "starttime": 0,
+  "flags": 0,
+  "emitter": [ { "name": "boxrandom", "rate": 0, "origin": "0 0 0", "distancemin": "0 0 0", "distancemax": "0.3 0.3 0", "directions": "1 1 0", "instantaneous": 3 } ],
+  "initializer": [
+    { "name": "lifetimerandom", "min": 5, "max": 5 },
+    { "name": "sizerandom", "min": 0.9, "max": 1.3 },
+    { "name": "colorrandom", "min": "200 255 255", "max": "255 255 255" }
+  ],
+  "operator": [ { "name": "movement", "gravity": "0 0 0", "drag": 0 } ],
   "renderer": [ { "name": "sprite" } ]
 }
 '@
@@ -419,6 +437,7 @@ $entries = @(
     @{ Path = "materials/sparks.json"; Data = (JsonBytes $sparksMat) },
     @{ Path = "materials/sparks.tex"; Data = $sparksTex },
     @{ Path = "particles/swirl.json"; Data = (JsonBytes $swirlJson) },
+    @{ Path = "particles/swirlkid.json"; Data = (JsonBytes $swirlKidJson) },
     @{ Path = "particles/comet.json"; Data = (JsonBytes $cometJson) }
 )
 $pkg = New-Pkg $entries

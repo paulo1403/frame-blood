@@ -42,6 +42,8 @@
  *     stretched quads over the last `length` seconds in CPU and GPU paths.
  *   - M3.2j SceneScript for effect constants (tint/opacity/brightness/scroll/blur) and
  *     particle instanceoverride factors/colors, evaluated per frame/spawn/step.
+ *   - M3.2k particle child systems: static / eventspawn / eventdeath / eventfollow children
+ *     with origin/scale/angles transforms, family stepping and recursive CPU/GPU rendering.
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes

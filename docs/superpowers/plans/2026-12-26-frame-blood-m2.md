@@ -210,6 +210,13 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 26: M3.2k particle child systems (0.25.0)
+
+- [x] Structs/parser: ParticleChild/tie, recursive fb_p_parse(direct_file, depth) with child validation, suppress_emission for event ties, maxcount override; shapes/emitter/eventspawn/eventdeath/eventfollow.
+- [x] Runtime/render: fb_p_event_burst, at_pos spawns, spawn/death/follow triggers in fb_p_step, family reset/step/script_now in advance, fb_p_child_xf, recursive CPU raster_particles and GPU emit_sys, recursive prepare textures & vertex budget.
+- [x] Fixtures/selftests: tools/make_kids_fixture.ps1 + tests/fixtures/we-kids (red static, green eventspawn, blue eventdeath, yellow eventfollow, white root) checks -101..-105; we-scene swirl adds static child swirlkid.json with rotated/scaled transform for GPU-vs-CPU.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.25.0; commit+push+CI.
+
 ### Task 4: Verify + docs + push
 
 - [x] Local: two-screen screenshot — secondary DISPLAY2 shows `01-horizon`, primary DISPLAY1 shows `02-peak`, icons visible; rotation confirmed with 2s interval.
