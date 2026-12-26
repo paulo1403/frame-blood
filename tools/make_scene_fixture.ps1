@@ -275,7 +275,9 @@ $sceneJson = @'
         { "file": "effects/posterize/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_levels": 6.0 } } ] }
       ] },
     { "id": 24, "name": "fx-dirblur", "solid": true, "origin": "58 29 0", "size": "4 4", "color": "0.9 0.4 0.2", "alpha": 1.0, "visible": true,
-      "effects": [ { "file": "effects/directionalblur/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_angle": 30.0, "ui_editor_properties_length": 1.5 } } ] } ] }
+      "effects": [ { "file": "effects/directionalblur/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_angle": 30.0, "ui_editor_properties_length": 1.5 } } ] } ] },
+    { "id": 25, "name": "fx-glow", "solid": true, "origin": "58 6 0", "size": "4 4", "color": "0.9 0.8 0.3", "alpha": 1.0, "visible": true,
+      "effects": [ { "file": "effects/glow/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_scale": "1 1", "ui_editor_properties_intensity": 0.8 } } ] } ] }
   ]
 }
 '@

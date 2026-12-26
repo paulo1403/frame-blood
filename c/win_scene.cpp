@@ -1804,7 +1804,7 @@ struct PropScript {
  * Built-in stock effect names recognised by path (effects/<kind>/effect.json) or by the
  * project-local effect definition/material text. Parameters are read from every pass's
  * constantshadervalues with the editor's ui_editor_properties_* uniforms. */
-enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16 };
+enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17 };
 
 constexpr double kBlurPxPerScale = 8.0;
 constexpr int kMaxBlurRadiusPx = 64;
@@ -1849,6 +1849,9 @@ struct LayerEffect {
     /* M3.2w stock spatial effect */
     double dir_angle = 0.0;                 /* Directional Blur: degrees, 0 = +X */
     double dir_length = 1.0;               /* Directional Blur: length in scene units (radius px = length*8/2) */
+    /* M3.2x glow (clean-room blur+additive approximation) */
+    double glow_x = 1.0, glow_y = 1.0;     /* Glow: blur radius = scale * kBlurPxPerScale */
+    double glow_intensity = 1.0;           /* Glow: additive intensity multiplier (0..8) */
     /* M3.2b timelines on effect parameters (c0..) sampled at the scene clock */
     Timeline anim_color, anim_alpha, anim_brightness, anim_speed, anim_repeat, anim_blur;
     /* M3.2t timelines/scripts for the color effects */
@@ -4517,6 +4520,7 @@ static int fb_effect_kind_token(const std::string &text) {
     if (l.find("temperature") != std::string::npos) return (int)EffectKind::Temperature;
     if (l.find("posterize") != std::string::npos) return (int)EffectKind::Posterize;
     if (l.find("threshold") != std::string::npos) return (int)EffectKind::Threshold;
+    if (l.find("glow") != std::string::npos) return (int)EffectKind::Glow;
     return -1;
 }
 
@@ -4812,6 +4816,16 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, const std::st
             double ang = get_num("ui_editor_properties_angle", 0.0);
             le.dir_angle = std::isfinite(ang) ? ang : 0.0;
             le.dir_length = std::clamp(get_num("ui_editor_properties_length", 1.0), 0.0, 8.0);
+            break;
+        }
+        case EffectKind::Glow: {
+            double sc[2] = {1.0, 1.0};
+            get_vec("ui_editor_properties_scale", sc, 2);
+            le.glow_x = std::clamp(std::fabs(sc[0]), 0.0, 32.0);
+            le.glow_y = std::clamp(std::fabs(sc[1]), 0.0, 32.0);
+            double gi = get_num("ui_editor_properties_intensity", -1.0);
+            if (gi < 0.0) gi = get_num("ui_editor_properties_strength", 1.0);
+            le.glow_intensity = std::clamp(gi, 0.0, 8.0);
             break;
         }
         }
@@ -7037,6 +7051,8 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                 has_scroll = true;
             if (ef.kind == EffectKind::Blur && (ef.blur_x > 1e-9 || ef.blur_y > 1e-9)) has_blur = true;
             if (ef.kind == EffectKind::DirectionalBlur && ef.dir_length > 1e-9) has_blur = true;
+            if (ef.kind == EffectKind::Glow && (ef.glow_x > 1e-9 || ef.glow_y > 1e-9 || ef.glow_intensity > 1e-9))
+                has_blur = true;
             auto animating = [](const Timeline &tl) { return tl.any() && !tl.paused; };
             if (animating(ef.anim_color) || animating(ef.anim_alpha) || animating(ef.anim_brightness) ||
                 animating(ef.anim_speed) || animating(ef.anim_repeat) || animating(ef.anim_blur) ||
@@ -7253,6 +7269,9 @@ struct LayerLook {
     bool blur_dir = false;
     double blur_dx = 0.0, blur_dy = 0.0;
     int blur_radius = 0;
+    /* M3.2x glow: blurred copy added over the canvas before the sharp layer */
+    bool glow = false;
+    double glow_intensity = 1.0;
 };
 
 static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook &lk) {
@@ -7391,6 +7410,7 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
             }
             lk.blur_dir = false;
             lk.blur_radius = 0;
+            lk.glow = false;
             lk.has_blur = true;
             lk.blur_x = std::clamp(std::fabs(bx), 0.0, 32.0);
             lk.blur_y = std::clamp(std::fabs(by), 0.0, 32.0);
@@ -7580,7 +7600,18 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
             lk.blur_dx = std::cos(rad);
             lk.blur_dy = std::sin(rad);
             lk.blur_radius = r;
+            lk.glow = false;
             lk.has_blur = r > 0;
+            break;
+        }
+        case EffectKind::Glow: {
+            lk.blur_dir = false;
+            lk.blur_radius = 0;
+            lk.glow = true;
+            lk.glow_intensity = std::clamp(ef.glow_intensity, 0.0, 8.0);
+            lk.blur_x = std::clamp(ef.glow_x, 0.0, 32.0);
+            lk.blur_y = std::clamp(ef.glow_y, 0.0, 32.0);
+            lk.has_blur = true;
             break;
         }
         }
@@ -8196,7 +8227,7 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                 bry = std::clamp((int)std::llround(look.blur_y * kBlurPxPerScale), 0, kMaxBlurRadiusPx);
             }
         }
-        if (brx == 0 && bry == 0 && bdir == 0) {
+        if (brx == 0 && bry == 0 && bdir == 0 && !look.glow) {
             raster_layer(L, canvas.data(), look);
             continue;
         }
@@ -8215,6 +8246,20 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
             fb_box_blur_h(sc.blur_a.data(), sc.blur_b.data(), ow, oh, brx);
             fb_box_blur_v(sc.blur_b.data(), sc.blur_a.data(), ow, oh, bry);
             result = sc.blur_a.data();
+        }
+        if (look.glow) {
+            /* M3.2x glow: add the blurred copy (scaled by intensity) over the canvas, then draw
+             * the sharp layer on top. */
+            const double gi = std::clamp(look.glow_intensity, 0.0, 8.0);
+            for (size_t i = 0; i < npix; i++) {
+                const float *s = result + i * 4;
+                float *d = canvas.data() + i * 4;
+                d[0] += (float)(s[0] * gi);
+                d[1] += (float)(s[1] * gi);
+                d[2] += (float)(s[2] * gi);
+            }
+            raster_layer(L, canvas.data(), look);
+            continue;
         }
         for (size_t i = 0; i < npix; i++) {
             const float *s = result + i * 4;
@@ -10493,6 +10538,50 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -181;
             }
         }
+        /* M3.2x native Glow: blurred copy added additively, then the sharp layer on top. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-glow";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "ignored") != nullptr || strstr(diag, "unsupported") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -186;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -186;
+                }
+                /* sharp square center (16,18): solid (0.8,1,1) opaque -> (204,255,255). */
+                if (std::abs(at(16, 18, 2) - 204) > 4 || at(16, 18, 1) < 248 || at(16, 18, 0) < 248) {
+                    fb_win_scene_close(fx);
+                    return -187;
+                }
+                /* halo right of the square (22,18): blur factors 6/17 horizontal * 8/17 vertical on
+                 * (0.8,1,1) added over clear (0.1,0.2,0.3) -> (59,93,119). */
+                {
+                    const int R = at(22, 18, 2), G = at(22, 18, 1), B = at(22, 18, 0);
+                    if (R < 50 || R > 68 || G < 82 || G > 104 || B < 108 || B > 130) {
+                        fb_win_scene_close(fx);
+                        return -188;
+                    }
+                }
+                /* far outside the blur band stays clear: (30,18) right, (16,4) above. */
+                if (at(30, 18, 2) > 40 || at(30, 18, 1) > 70 || at(30, 18, 0) > 100 ||
+                    at(16, 4, 2) > 40 || at(16, 4, 1) > 70 || at(16, 4, 0) > 100) {
+                    fb_win_scene_close(fx);
+                    return -189;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -186;
+            }
+        }
         return 0;
     }
     return 0;
@@ -10983,6 +11072,13 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
                         }
                         continue;
                     }
+                    if (ef.kind == EffectKind::Glow) {
+                        if (ef.glow_intensity > 0.0) {
+                            blur_quads++;
+                            break;
+                        }
+                        continue;
+                    }
                     if (ef.kind != EffectKind::Blur) continue;
                     int brx = std::clamp((int)std::llround(ef.blur_x * kBlurPxPerScale), 0, kMaxBlurRadiusPx);
                     int bry = std::clamp((int)std::llround(ef.blur_y * kBlurPxPerScale), 0, kMaxBlurRadiusPx);
@@ -11105,6 +11201,8 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         bool dir_blur = false; /* M3.2w directional blur (uses dir_x/dir_y/dir_r instead of blur_x/y) */
         float dir_x = 0.0f, dir_y = 0.0f;
         int dir_r = 0;
+        bool glow = false; /* M3.2x additive blurred glow before the sharp layer */
+        float glow_intensity = 1.0f;
     };
     try {
         fb_build_eval(*scene);
@@ -11423,8 +11521,9 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                     bry = std::clamp((int)std::llround(look.blur_y * kBlurPxPerScale), 0, kMaxBlurRadiusPx);
                 }
             }
-            items.push_back({cursor, srv, point, look.has_scroll, 0, dir_blur || brx > 0 || bry > 0, brx, bry, 0,
-                             look.xf, look.post, dir_blur, dir_x, dir_y, dir_r});
+            items.push_back({cursor, srv, point, look.has_scroll, 0, dir_blur || brx > 0 || bry > 0 || look.glow, brx,
+                             bry, 0, look.xf, look.post, dir_blur, dir_x, dir_y, dir_r, look.glow,
+                             (float)look.glow_intensity});
             cursor += 6;
         }
         /* M3.2d: one fullscreen composite quad per blur layer (white, UV 0..1 top-left). */
@@ -11444,9 +11543,9 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 quad[k].y = qy[k];
                 quad[k].u = qu[k];
                 quad[k].v = qv[k];
-                quad[k].r = 1.0f;
-                quad[k].g = 1.0f;
-                quad[k].b = 1.0f;
+                quad[k].r = it.glow ? it.glow_intensity : 1.0f;
+                quad[k].g = it.glow ? it.glow_intensity : 1.0f;
+                quad[k].b = it.glow ? it.glow_intensity : 1.0f;
                 quad[k].a = 1.0f;
             }
             const int qorder[6] = {0, 1, 2, 0, 2, 3};
@@ -11551,6 +11650,27 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 }
                 if (!blur_ok) return -5;
                 ID3D11ShaderResourceView *final_srv = src_a ? g->blur_srv_a : g->blur_srv_b;
+                if (it.glow) {
+                    /* M3.2x glow: additive blurred copy over the main target, then the sharp layer. */
+                    ctx->OMSetRenderTargets(1, rtvs, nullptr);
+                    ctx->OMSetBlendState(g->blend_add, nullptr, 0xFFFFFFFFu);
+                    ctx->PSSetShader(g->ps, nullptr, 0);
+                    ID3D11SamplerState *csm = g->sampler_linear;
+                    ctx->PSSetSamplers(0, 1, &csm);
+                    ctx->PSSetShaderResources(0, 1, &final_srv);
+                    set_color_cb(ColorXf(), ColorPost());
+                    ctx->Draw(6, it.comp);
+                    ctx->OMSetBlendState(g->blend, nullptr, 0xFFFFFFFFu);
+                    ID3D11SamplerState *ismp =
+                        it.wrap ? (it.point ? g->sampler_point_wrap : g->sampler_linear_wrap)
+                                : (it.point ? g->sampler_point : g->sampler_linear);
+                    ctx->PSSetSamplers(0, 1, &ismp);
+                    ctx->PSSetShaderResources(0, 1, &it.srv);
+                    set_color_cb(it.xf, it.post);
+                    ctx->Draw(6, it.start);
+                    ctx->PSSetShaderResources(0, 1, &ns);
+                    continue;
+                }
                 ctx->OMSetRenderTargets(1, rtvs, nullptr);
                 ctx->OMSetBlendState(g->blend, nullptr, 0xFFFFFFFFu);
                 ctx->PSSetShader(g->ps, nullptr, 0);

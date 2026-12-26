@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "glow", "solid": true, "origin": "16.5 18 0", "size": "8 8", "color": "0.8 1 1", "alpha": 1.0, "visible": true,
+      "effects": [ { "file": "effects/glow/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_scale": "1 1", "ui_editor_properties_intensity": 1.0 } } ] } ] }
+  ]
+}

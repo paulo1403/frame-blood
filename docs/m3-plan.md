@@ -233,6 +233,9 @@ deferred (`docs/linux-status.md`).
 - **M3.2w Directional Blur (DONE, 0.37.0)**: angle/length params, single directional
   blur pass (CPU bilinear taps + GPU ps_blur dir vector), reuse of blur ping-pong/composite
   pipeline; fixture we-blur2 (-181..-185) and we-scene fx-dirblur (GPU compare).
+- **M3.2x Glow (DONE, 0.38.0)**: blur + additive composite + sharp layer on top via existing
+  ping-pong targets CPU/GPU (scale/intensity params); fixture we-glow (-186..-189) and
+  we-scene fx-glow (GPU compare).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
   user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
   SceneScript (embedded QuickJS; property scripts, mouse/time/audio input); puppet `.mdl`

@@ -210,6 +210,13 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 39: M3.2x Glow (0.38.0)
+
+- [x] Glow kind/token/parse (scale, intensity/strength); LayerLook glow fields; fb_layer_look case; CPU compose additive blurred copy + sharp layer.
+- [x] GPU prepare blur quad budget, DrawItem glow/intensity, composite quad intensity color, blur branch additive composite + sharp layer.
+- [x] Fixture tools/make_glow_fixture.ps1 + tests/fixtures/we-glow selftest -186..-189; we-scene fx-glow for GPU-vs-CPU.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smoke; docs+version 0.38.0; commit+push+CI.
+
 ### Task 38: M3.2w Directional Blur (0.37.0)
 
 - [x] DirectionalBlur kind/token/parse; LayerLook directional fields; fb_layer_look case; CPU fb_dir_blur + compose blur loop; open has_blur detection.
