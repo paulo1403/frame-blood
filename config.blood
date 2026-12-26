@@ -6,6 +6,7 @@ pub struct Config {
     path: str
     every_secs: u64
     shuffle: bool
+    volume: u64 = 0
 }
 
 /// `%APPDATA%\frame-blood\config.json` on Windows, else `$HOME/.config/frame-blood/config.json`.
@@ -46,12 +47,20 @@ pub fn load() -> Option<Config> needs { std.sys.Fs, std.sys.Env } {
 }
 
 test "config json round-trip" {
-    let cfg = Config { path: "C:/pics", every_secs: 30, shuffle: true }
+    let cfg = Config { path: "C:/pics", every_secs: 30, shuffle: true, volume: 40 }
     let text = std.json.encode(cfg)
     let back = std.json.decode<Config>(text) ?? Config { path: "", every_secs: 0, shuffle: false }
     assert back.path == "C:/pics"
     assert back.every_secs == 30
     assert back.shuffle
+    assert back.volume == 40
+}
+
+test "config json decode accepts missing volume for old configs" {
+    let old = std.json.decode<Config>("{\"path\":\"C:/pics\",\"every_secs\":3,\"shuffle\":true}") ?? Config { path: "", every_secs: 0, shuffle: false }
+    assert old.path == "C:/pics"
+    assert old.every_secs == 3
+    assert old.volume == 0
 }
 
 test "config json decode rejects invalid text" {

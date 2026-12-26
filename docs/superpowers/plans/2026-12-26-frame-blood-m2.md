@@ -95,6 +95,16 @@
 - [x] Version bumped to 0.8.0; full merged branch pushed; CI green on both OSes; worktrees cleaned up.
 - Known limitation noted: audio and video loop independently (drift possible on long runs); mixed live playlists stay muted.
 
+### Task 10: `live --volume`, config for single sources, persisted volume (0.9.0)
+
+**Files:** `config.blood`, `cli.blood`, `main.blood`, `package.blood`, README/spec
+
+- [x] `Config { path, every_secs, shuffle, volume: u64 = 0 }` with legacy-decode test (missing volume → 0).
+- [x] CLI: `live ... [--volume 0-100]` parsed/validated; `.Live` carries `volume`; help/tests updated (33 VM tests).
+- [x] `run_live(..., volume)` saves config for any validated live path (folder or single file) including volume; `live_host_windows` passes volume to `video_open`; `run_resume` restores volume.
+- [x] Verified: folder `live --volume 50` + resume, single image save/resume, invalid volume exit 2.
+- [x] Version 0.9.0; push; CI green.
+
 ### Task 4: Verify + docs + push
 
 - [x] Local: two-screen screenshot — secondary DISPLAY2 shows `01-horizon`, primary DISPLAY1 shows `02-peak`, icons visible; rotation confirmed with 2s interval.
