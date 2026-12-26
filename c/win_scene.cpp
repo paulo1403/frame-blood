@@ -1183,6 +1183,51 @@ struct ParticleSystem {
     std::vector<double> emit_acc;
 };
 
+/* ---- M3.2h minimal SceneScript (JS subset) bound to layer properties ---- */
+struct ScriptValue {
+    enum Type { Undef = 0, Num, Bool, Str, Arr, Builtin } type = Undef;
+    double num = 0.0;
+    bool b = false;
+    std::string s; /* string value, or builtin object name ("Math", "engine", "WEMath") */
+    std::vector<ScriptValue> arr;
+    static ScriptValue number(double v) {
+        ScriptValue x;
+        x.type = Num;
+        x.num = v;
+        return x;
+    }
+    static ScriptValue boolean(bool v) {
+        ScriptValue x;
+        x.type = Bool;
+        x.b = v;
+        return x;
+    }
+    static ScriptValue string(std::string v) {
+        ScriptValue x;
+        x.type = Str;
+        x.s = std::move(v);
+        return x;
+    }
+    static ScriptValue array(std::vector<ScriptValue> v) {
+        ScriptValue x;
+        x.type = Arr;
+        x.arr = std::move(v);
+        return x;
+    }
+    static ScriptValue builtin(std::string name) {
+        ScriptValue x;
+        x.type = Builtin;
+        x.s = std::move(name);
+        return x;
+    }
+};
+struct ScriptProgram;
+struct PropScript {
+    std::shared_ptr<ScriptProgram> prog;
+    std::vector<std::pair<std::string, ScriptValue>> props;
+    bool has() const { return prog != nullptr; }
+};
+
 struct Layer {
     LayerKind kind = LayerKind::Solid;
     std::string label;
@@ -1202,6 +1247,9 @@ struct Layer {
     bool skip = false;                     /* invalid transform detected at open */
     bool sprite = false;                   /* play texture TEXS frames (SPRITESHEET combo) */
     Timeline anim_origin, anim_scale, anim_angles, anim_color, anim_alpha, anim_brightness;
+    /* M3.2h script-bound property values (evaluated per frame after timelines) */
+    PropScript sc_origin, sc_scale, sc_angles, sc_color, sc_alpha, sc_brightness, sc_visible;
+    bool visible_default = true;
     std::vector<LayerEffect> effects;      /* whitelisted visible effects, in list order */
     std::shared_ptr<ParticleSystem> particle; /* M3.1c particle layer (kind == Particle) */
     std::shared_ptr<Texture> tex;
@@ -2811,6 +2859,1105 @@ static bool fb_raster_text(const std::string &text, const std::string &font, dou
     return true;
 }
 
+/* ---------------- M3.2h minimal SceneScript (JS subset) runtime ----------------
+ * Clean-room tiny interpreter for the common `export function update(value) { ... }` form:
+ * numbers / strings / booleans / arrays, arithmetic, comparisons, logic, ternary,
+ * assignments and ++/--, let/const/var, if/else, while, for, return/break/continue,
+ * Math.* and engine.runtime/frametime. Unsupported JS fails the script at open (diag) or
+ * at run time (property keeps its timeline/base value); there is no step-loop risk. */
+
+struct JsTok {
+    enum Kind { Num, Str, Id, Sym, End } kind = End;
+    double num = 0.0;
+    std::string s;
+};
+
+struct ScriptProgram {
+    std::vector<JsTok> body;
+    int nparams = 1;
+};
+
+static bool fb_js_tokenize(const std::string &src, std::vector<JsTok> &out, std::string &err) {
+    size_t i = 0, n = src.size();
+    auto is_id0 = [](unsigned char c) { return std::isalpha(c) || c == '_' || c == '$'; };
+    auto is_idc = [](unsigned char c) { return std::isalnum(c) || c == '_' || c == '$'; };
+    while (i < n) {
+        unsigned char c = (unsigned char)src[i];
+        if (std::isspace(c)) {
+            i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < n && src[i + 1] == '/') {
+            while (i < n && src[i] != '\n') i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < n && src[i + 1] == '*') {
+            size_t e = src.find("*/", i + 2);
+            if (e == std::string::npos) {
+                err = "unterminated comment";
+                return false;
+            }
+            i = e + 2;
+            continue;
+        }
+        if (std::isdigit(c) || (c == '.' && i + 1 < n && std::isdigit((unsigned char)src[i + 1]))) {
+            const char *start = src.c_str() + i;
+            char *end = nullptr;
+            double v = std::strtod(start, &end);
+            if (end == start) {
+                err = "bad number";
+                return false;
+            }
+            JsTok t;
+            t.kind = JsTok::Num;
+            t.num = v;
+            out.push_back(t);
+            i = (size_t)(end - src.c_str());
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            char q = (char)c;
+            i++;
+            std::string s;
+            bool closed = false;
+            while (i < n) {
+                char ch = src[i++];
+                if (ch == q) {
+                    closed = true;
+                    break;
+                }
+                if (ch == '\\' && i < n) {
+                    char e = src[i++];
+                    switch (e) {
+                    case 'n': s.push_back('\n'); break;
+                    case 'r': s.push_back('\r'); break;
+                    case 't': s.push_back('\t'); break;
+                    case '0': s.push_back('\0'); break;
+                    default: s.push_back(e); break;
+                    }
+                } else {
+                    s.push_back(ch);
+                }
+            }
+            if (!closed) {
+                err = "unterminated string";
+                return false;
+            }
+            JsTok t;
+            t.kind = JsTok::Str;
+            t.s = std::move(s);
+            out.push_back(t);
+            continue;
+        }
+        if (is_id0(c)) {
+            size_t st = i++;
+            while (i < n && is_idc((unsigned char)src[i])) i++;
+            JsTok t;
+            t.kind = JsTok::Id;
+            t.s = src.substr(st, i - st);
+            out.push_back(t);
+            continue;
+        }
+        static const char *three[] = {"===", "!==", nullptr};
+        static const char *two[] = {"==", "!=", "<=", ">=", "&&", "||", "++", "--", "+=", "-=", "*=", "/=", "%=", "=>", nullptr};
+        bool matched = false;
+        for (int k = 0; three[k]; k++) {
+            if (src.compare(i, 3, three[k]) == 0) {
+                JsTok t;
+                t.kind = JsTok::Sym;
+                t.s = three[k];
+                out.push_back(t);
+                i += 3;
+                matched = true;
+                break;
+            }
+        }
+        if (matched) continue;
+        for (int k = 0; two[k]; k++) {
+            if (src.compare(i, 2, two[k]) == 0) {
+                JsTok t;
+                t.kind = JsTok::Sym;
+                t.s = two[k];
+                out.push_back(t);
+                i += 2;
+                matched = true;
+                break;
+            }
+        }
+        if (matched) continue;
+        static const std::string singles = "+-*/%(){}[],.;?:<>!=";
+        if (singles.find((char)c) != std::string::npos) {
+            JsTok t;
+            t.kind = JsTok::Sym;
+            t.s = std::string(1, (char)c);
+            out.push_back(t);
+            i++;
+            continue;
+        }
+        err = "unexpected character in script";
+        return false;
+    }
+    JsTok e;
+    e.kind = JsTok::End;
+    out.push_back(e);
+    return true;
+}
+
+static bool fb_js_extract_update(const std::vector<JsTok> &all, ScriptProgram &out, std::string &err) {
+    for (size_t i = 0; i + 1 < all.size(); i++) {
+        if (all[i].kind == JsTok::Id && all[i].s == "function" && all[i + 1].kind == JsTok::Id &&
+            all[i + 1].s == "update") {
+            size_t j = i + 2;
+            if (j >= all.size() || all[j].kind != JsTok::Sym || all[j].s != "(") {
+                err = "malformed update parameters";
+                return false;
+            }
+            j++;
+            int params = 0;
+            while (j < all.size() && all[j].kind != JsTok::End &&
+                   !(all[j].kind == JsTok::Sym && all[j].s == ")")) {
+                if (all[j].kind == JsTok::Id) params++;
+                j++;
+            }
+            if (j >= all.size() || all[j].kind == JsTok::End) {
+                err = "unterminated update parameters";
+                return false;
+            }
+            j++; /* ) */
+            if (j >= all.size() || all[j].kind != JsTok::Sym || all[j].s != "{") {
+                err = "update has no body";
+                return false;
+            }
+            int depth = 0;
+            size_t start = j + 1;
+            for (size_t k = j; k < all.size(); k++) {
+                if (all[k].kind != JsTok::Sym) continue;
+                if (all[k].s == "{") depth++;
+                else if (all[k].s == "}") {
+                    depth--;
+                    if (depth == 0) {
+                        out.nparams = std::max(1, params);
+                        out.body.assign(all.begin() + (ptrdiff_t)start, all.begin() + (ptrdiff_t)k);
+                        JsTok e;
+                        e.kind = JsTok::End;
+                        out.body.push_back(e);
+                        return true;
+                    }
+                }
+            }
+            err = "unterminated update body";
+            return false;
+        }
+    }
+    err = "no update() function";
+    return false;
+}
+
+static ScriptValue fb_js_from_json(const Json *v) {
+    const Json *d = fb_dyn_value(v);
+    if (!d) return ScriptValue();
+    if (d->type == Json::Bool) return ScriptValue::boolean(d->b);
+    if (d->type == Json::Num) return ScriptValue::number(d->n);
+    if (d->type == Json::Str) {
+        double num = 0.0;
+        if (fb_json_num(d, num)) return ScriptValue::number(num);
+        return ScriptValue::string(d->s);
+    }
+    if (d->type == Json::Arr) {
+        std::vector<ScriptValue> a;
+        for (const Json &e : d->a) a.push_back(fb_js_from_json(&e));
+        return ScriptValue::array(std::move(a));
+    }
+    return ScriptValue();
+}
+
+static const Json *fb_prop_script_src(const Json *prop) {
+    if (!prop || prop->type != Json::Obj) return nullptr;
+    const Json *s = prop->get("script");
+    return (s && s->type == Json::Str) ? s : nullptr;
+}
+
+static bool fb_compile_script(const Json *prop, const std::string &label, const char *propname, PropScript &out,
+                              Diag &diag) {
+    out.prog.reset();
+    out.props.clear();
+    const Json *src = fb_prop_script_src(prop);
+    if (!src) return false;
+    std::vector<JsTok> toks;
+    std::string err;
+    if (!fb_js_tokenize(src->s, toks, err)) {
+        diag.add("%s: %s script ignored (%s)", label.c_str(), propname, err.c_str());
+        return false;
+    }
+    auto prog = std::make_shared<ScriptProgram>();
+    if (!fb_js_extract_update(toks, *prog, err)) {
+        diag.add("%s: %s script ignored (%s)", label.c_str(), propname, err.c_str());
+        return false;
+    }
+    if (const Json *sp = prop->get("scriptproperties"); sp && sp->type == Json::Obj) {
+        for (const auto &kv : sp->o) {
+            ScriptValue v;
+            const Json *val = kv.second.type == Json::Obj ? kv.second.get("value") : &kv.second;
+            if (val) v = fb_js_from_json(val);
+            out.props.emplace_back(kv.first, v);
+        }
+    }
+    out.prog = prog;
+    return true;
+}
+
+struct JsInterp {
+    const std::vector<JsTok> *toks = nullptr;
+    size_t pos = 0;
+    std::map<std::string, ScriptValue> vars;
+    double now = 0.0;
+    int steps = 0;
+    bool failed = false;
+    std::string err;
+
+    const JsTok &cur() const { return (*toks)[std::min(pos, toks->size() - 1)]; }
+    const JsTok &peek(size_t k = 1) const { return (*toks)[std::min(pos + k, toks->size() - 1)]; }
+    bool is_sym(const char *s) const { return cur().kind == JsTok::Sym && cur().s == s; }
+    bool is_id(const char *s) const { return cur().kind == JsTok::Id && cur().s == s; }
+    bool eat_sym(const char *s) {
+        if (is_sym(s)) {
+            pos++;
+            return true;
+        }
+        return false;
+    }
+    bool expect_sym(const char *s) {
+        if (!eat_sym(s)) {
+            fail(std::string("expected '") + s + "'");
+            return false;
+        }
+        return true;
+    }
+    void fail(const std::string &m) {
+        if (!failed) {
+            failed = true;
+            err = m;
+        }
+    }
+    void tick() {
+        if (++steps > 100000) fail("step limit");
+    }
+
+    double to_num(const ScriptValue &v) const {
+        switch (v.type) {
+        case ScriptValue::Num: return v.num;
+        case ScriptValue::Bool: return v.b ? 1.0 : 0.0;
+        case ScriptValue::Str: {
+            char *e = nullptr;
+            double n = std::strtod(v.s.c_str(), &e);
+            if (e == v.s.c_str() || !std::isfinite(n)) return std::isnan(n) ? n : 0.0;
+            while (*e == ' ' || *e == '\t' || *e == '\n' || *e == '\r') ++e;
+            return *e ? std::nan("") : n;
+        }
+        case ScriptValue::Arr: return v.arr.empty() ? 0.0 : to_num(v.arr[0]);
+        default: return 0.0;
+        }
+    }
+    bool truthy(const ScriptValue &v) const {
+        switch (v.type) {
+        case ScriptValue::Num: return v.num != 0.0 && !std::isnan(v.num);
+        case ScriptValue::Bool: return v.b;
+        case ScriptValue::Str: return !v.s.empty();
+        case ScriptValue::Arr: return !v.arr.empty();
+        default: return false;
+        }
+    }
+    std::string to_str(const ScriptValue &v) const {
+        switch (v.type) {
+        case ScriptValue::Str: return v.s;
+        case ScriptValue::Bool: return v.b ? "true" : "false";
+        case ScriptValue::Num: {
+            char b[64];
+            if (std::isfinite(v.num) && std::fabs(v.num - std::round(v.num)) < 1e-12 && std::fabs(v.num) < 1e15)
+                snprintf(b, sizeof(b), "%.0f", v.num);
+            else
+                snprintf(b, sizeof(b), "%.15g", v.num);
+            return b;
+        }
+        case ScriptValue::Arr: {
+            std::string s;
+            for (size_t i = 0; i < v.arr.size(); i++) {
+                if (i) s += ",";
+                s += to_str(v.arr[i]);
+            }
+            return s;
+        }
+        default: return "undefined";
+        }
+    }
+    ScriptValue get_var(const std::string &name) const {
+        auto it = vars.find(name);
+        return it == vars.end() ? ScriptValue() : it->second;
+    }
+    ScriptValue binary(const std::string &op, const ScriptValue &a, const ScriptValue &b) {
+        if (op == "+") {
+            if (a.type == ScriptValue::Str || b.type == ScriptValue::Str)
+                return ScriptValue::string(to_str(a) + to_str(b));
+            if (a.type == ScriptValue::Arr || b.type == ScriptValue::Arr) {
+                double x = to_num(a), y = to_num(b);
+                return ScriptValue::number(x + y);
+            }
+            return ScriptValue::number(to_num(a) + to_num(b));
+        }
+        if (op == "==" || op == "!=" || op == "===" || op == "!==") {
+            bool strict = op.size() == 3;
+            bool eq = false;
+            if (strict) {
+                if (a.type == b.type) {
+                    switch (a.type) {
+                    case ScriptValue::Num: eq = (a.num == b.num); break;
+                    case ScriptValue::Bool: eq = (a.b == b.b); break;
+                    case ScriptValue::Str: eq = (a.s == b.s); break;
+                    case ScriptValue::Arr: eq = (&a == &b); break;
+                    default: eq = true; break;
+                    }
+                }
+            } else if (a.type == ScriptValue::Str && b.type == ScriptValue::Str) {
+                eq = a.s == b.s;
+            } else if (a.type == ScriptValue::Bool && b.type == ScriptValue::Bool) {
+                eq = a.b == b.b;
+            } else if (a.type == ScriptValue::Undef && b.type == ScriptValue::Undef) {
+                eq = true;
+            } else {
+                double x = to_num(a), y = to_num(b);
+                eq = (x == y);
+            }
+            bool neg = (op == "!=" || op == "!==");
+            return ScriptValue::boolean(neg ? !eq : eq);
+        }
+        if (op == "<" || op == "<=" || op == ">" || op == ">=") {
+            bool both_str = a.type == ScriptValue::Str && b.type == ScriptValue::Str;
+            int cmp = 0;
+            if (both_str) cmp = a.s.compare(b.s);
+            else {
+                double x = to_num(a), y = to_num(b);
+                if (std::isnan(x) || std::isnan(y)) return ScriptValue::boolean(false);
+                cmp = x < y ? -1 : (x > y ? 1 : 0);
+            }
+            bool r = op == "<" ? cmp < 0 : op == "<=" ? cmp <= 0 : op == ">" ? cmp > 0 : cmp >= 0;
+            return ScriptValue::boolean(r);
+        }
+        double x = to_num(a), y = to_num(b);
+        if (op == "-") return ScriptValue::number(x - y);
+        if (op == "*") return ScriptValue::number(x * y);
+        if (op == "/") return ScriptValue::number(x / y);
+        if (op == "%") return ScriptValue::number(std::fmod(x, y));
+        return ScriptValue::number(std::nan(""));
+    }
+
+    std::vector<ScriptValue> parse_args() {
+        std::vector<ScriptValue> args;
+        if (!expect_sym("(")) return args;
+        if (eat_sym(")")) return args;
+        while (!failed) {
+            args.push_back(expr());
+            if (eat_sym(",")) continue;
+            expect_sym(")");
+            break;
+        }
+        return args;
+    }
+
+    ScriptValue call_builtin(const std::string &obj, const std::string &fn, std::vector<ScriptValue> &args) {
+        auto arg = [&](size_t i) { return i < args.size() ? to_num(args[i]) : std::nan(""); };
+        if (obj == "Math") {
+            double a = arg(0);
+            if (fn == "abs") return ScriptValue::number(std::fabs(a));
+            if (fn == "floor") return ScriptValue::number(std::floor(a));
+            if (fn == "ceil") return ScriptValue::number(std::ceil(a));
+            if (fn == "round") return ScriptValue::number(std::floor(a + 0.5));
+            if (fn == "trunc") return ScriptValue::number(std::trunc(a));
+            if (fn == "sign") return ScriptValue::number(a > 0 ? 1.0 : (a < 0 ? -1.0 : 0.0));
+            if (fn == "sqrt") return ScriptValue::number(std::sqrt(a));
+            if (fn == "sin") return ScriptValue::number(std::sin(a));
+            if (fn == "cos") return ScriptValue::number(std::cos(a));
+            if (fn == "tan") return ScriptValue::number(std::tan(a));
+            if (fn == "asin") return ScriptValue::number(std::asin(a));
+            if (fn == "acos") return ScriptValue::number(std::acos(a));
+            if (fn == "atan") return ScriptValue::number(std::atan(a));
+            if (fn == "sinh") return ScriptValue::number(std::sinh(a));
+            if (fn == "cosh") return ScriptValue::number(std::cosh(a));
+            if (fn == "tanh") return ScriptValue::number(std::tanh(a));
+            if (fn == "exp") return ScriptValue::number(std::exp(a));
+            if (fn == "log") return ScriptValue::number(std::log(a));
+            if (fn == "log2") return ScriptValue::number(std::log2(a));
+            if (fn == "log10") return ScriptValue::number(std::log10(a));
+            if (fn == "atan2") return ScriptValue::number(std::atan2(a, arg(1)));
+            if (fn == "pow") return ScriptValue::number(std::pow(a, arg(1)));
+            if (fn == "hypot") return ScriptValue::number(std::hypot(a, arg(1)));
+            if (fn == "min" || fn == "max") {
+                if (args.empty()) return ScriptValue::number(fn == "min" ? INFINITY : -INFINITY);
+                double r = to_num(args[0]);
+                for (size_t i = 1; i < args.size(); i++)
+                    r = fn == "min" ? std::min(r, to_num(args[i])) : std::max(r, to_num(args[i]));
+                return ScriptValue::number(r);
+            }
+            fail("unsupported Math." + fn);
+            return ScriptValue();
+        }
+        if (obj == "WEMath") {
+            double a = arg(0);
+            if (fn == "degToRad") return ScriptValue::number(a * 3.14159265358979323846 / 180.0);
+            if (fn == "radToDeg") return ScriptValue::number(a * 180.0 / 3.14159265358979323846);
+            fail("unsupported WEMath." + fn);
+            return ScriptValue();
+        }
+        if (obj == "engine") {
+            if (fn == "getTime" || fn == "runtime") return ScriptValue::number(now);
+            fail("unsupported engine." + fn);
+            return ScriptValue();
+        }
+        fail("unsupported call " + obj + "." + fn);
+        return ScriptValue();
+    }
+
+    ScriptValue get_builtin_prop(const std::string &obj, const std::string &prop) {
+        if (obj == "Math") {
+            if (prop == "PI") return ScriptValue::number(3.14159265358979323846);
+            if (prop == "E") return ScriptValue::number(2.71828182845904523536);
+            if (prop == "LN2") return ScriptValue::number(0.69314718055994530942);
+            if (prop == "LN10") return ScriptValue::number(2.30258509299404568402);
+            if (prop == "SQRT2") return ScriptValue::number(1.41421356237309504880);
+            if (prop == "TAU") return ScriptValue::number(6.28318530717958647692);
+            fail("unsupported Math." + prop);
+            return ScriptValue();
+        }
+        if (obj == "engine") {
+            if (prop == "runtime" || prop == "time") return ScriptValue::number(now);
+            if (prop == "frametime") return ScriptValue::number(1.0 / 60.0);
+            fail("unsupported engine." + prop);
+            return ScriptValue();
+        }
+        fail("unsupported builtin '" + obj + "'");
+        return ScriptValue();
+    }
+
+    ScriptValue primary() {
+        tick();
+        if (failed) return ScriptValue();
+        const JsTok &t = cur();
+        if (t.kind == JsTok::Num) {
+            double v = t.num;
+            pos++;
+            return ScriptValue::number(v);
+        }
+        if (t.kind == JsTok::Str) {
+            std::string s = t.s;
+            pos++;
+            return ScriptValue::string(s);
+        }
+        if (t.kind == JsTok::Id) {
+            std::string name = t.s;
+            if (name == "true" || name == "false") {
+                pos++;
+                return ScriptValue::boolean(name == "true");
+            }
+            if (name == "null" || name == "undefined" || name == "NaN") {
+                pos++;
+                return name == "NaN" ? ScriptValue::number(std::nan("")) : ScriptValue();
+            }
+            if (name == "Math" || name == "engine" || name == "WEMath") {
+                pos++;
+                return ScriptValue::builtin(name);
+            }
+            if ((name == "parseFloat" || name == "Number" || name == "parseInt") && peek().kind == JsTok::Sym &&
+                peek().s == "(") {
+                pos++;
+                std::vector<ScriptValue> args = parse_args();
+                double v = args.empty() ? std::nan("") : to_num(args[0]);
+                if (name == "parseInt" && std::isfinite(v)) v = std::trunc(v);
+                return ScriptValue::number(v);
+            }
+            if ((name == "isNaN") && peek().kind == JsTok::Sym && peek().s == "(") {
+                pos++;
+                std::vector<ScriptValue> args = parse_args();
+                double v = args.empty() ? std::nan("") : to_num(args[0]);
+                return ScriptValue::boolean(std::isnan(v));
+            }
+            pos++;
+            return get_var(name);
+        }
+        if (eat_sym("(")) {
+            ScriptValue v = expr();
+            expect_sym(")");
+            return v;
+        }
+        if (eat_sym("[")) {
+            std::vector<ScriptValue> arr;
+            if (!eat_sym("]")) {
+                while (!failed) {
+                    arr.push_back(expr());
+                    if (eat_sym(",")) continue;
+                    expect_sym("]");
+                    break;
+                }
+            }
+            return ScriptValue::array(std::move(arr));
+        }
+        fail("unexpected token '" + (t.kind == JsTok::Sym || t.kind == JsTok::Id ? t.s : std::string("?")) + "'");
+        return ScriptValue();
+    }
+
+    ScriptValue postfix() {
+        if (cur().kind == JsTok::Id && peek().kind == JsTok::Sym && (peek().s == "++" || peek().s == "--")) {
+            std::string name = cur().s;
+            bool inc = peek().s == "++";
+            pos += 2;
+            double old = to_num(get_var(name));
+            vars[name] = ScriptValue::number(old + (inc ? 1.0 : -1.0));
+            return ScriptValue::number(old);
+        }
+        ScriptValue base = primary();
+        while (!failed) {
+            if (eat_sym(".")) {
+                if (cur().kind != JsTok::Id) {
+                    fail("expected property name");
+                    break;
+                }
+                std::string prop = cur().s;
+                pos++;
+                if (base.type != ScriptValue::Builtin) {
+                    fail("property access on non-builtin");
+                    break;
+                }
+                if (is_sym("(")) {
+                    std::vector<ScriptValue> args = parse_args();
+                    base = call_builtin(base.s, prop, args);
+                } else {
+                    base = get_builtin_prop(base.s, prop);
+                }
+            } else if (eat_sym("[")) {
+                ScriptValue idx = expr();
+                expect_sym("]");
+                double iv = to_num(idx);
+                if (base.type == ScriptValue::Arr && std::isfinite(iv)) {
+                    int i = (int)iv;
+                    base = (i >= 0 && i < (int)base.arr.size()) ? base.arr[(size_t)i] : ScriptValue();
+                } else if (base.type == ScriptValue::Str && std::isfinite(iv)) {
+                    int i = (int)iv;
+                    base = (i >= 0 && i < (int)base.s.size()) ? ScriptValue::string(base.s.substr((size_t)i, 1))
+                                                              : ScriptValue();
+                } else {
+                    base = ScriptValue();
+                }
+            } else if (is_sym("(")) {
+                fail("unsupported function call");
+                break;
+            } else {
+                break;
+            }
+        }
+        return base;
+    }
+
+    ScriptValue unary() {
+        tick();
+        if (is_sym("!")) {
+            pos++;
+            return ScriptValue::boolean(!truthy(unary()));
+        }
+        if (is_sym("-")) {
+            pos++;
+            return ScriptValue::number(-to_num(unary()));
+        }
+        if (is_sym("+")) {
+            pos++;
+            return ScriptValue::number(to_num(unary()));
+        }
+        if (is_sym("++") || is_sym("--")) {
+            bool inc = cur().s == "++";
+            pos++;
+            if (cur().kind == JsTok::Id) {
+                std::string name = cur().s;
+                pos++;
+                double v = to_num(get_var(name)) + (inc ? 1.0 : -1.0);
+                vars[name] = ScriptValue::number(v);
+                return ScriptValue::number(v);
+            }
+            fail("++/-- needs a variable");
+            return ScriptValue();
+        }
+        return postfix();
+    }
+
+    ScriptValue multiplicative() {
+        ScriptValue v = unary();
+        while (!failed && cur().kind == JsTok::Sym && (cur().s == "*" || cur().s == "/" || cur().s == "%")) {
+            std::string op = cur().s;
+            pos++;
+            ScriptValue r = unary();
+            v = binary(op, v, r);
+        }
+        return v;
+    }
+    ScriptValue additive() {
+        ScriptValue v = multiplicative();
+        while (!failed && cur().kind == JsTok::Sym && (cur().s == "+" || cur().s == "-")) {
+            std::string op = cur().s;
+            pos++;
+            ScriptValue r = multiplicative();
+            v = binary(op, v, r);
+        }
+        return v;
+    }
+    ScriptValue relational() {
+        ScriptValue v = additive();
+        while (!failed && cur().kind == JsTok::Sym &&
+               (cur().s == "<" || cur().s == "<=" || cur().s == ">" || cur().s == ">=")) {
+            std::string op = cur().s;
+            pos++;
+            ScriptValue r = additive();
+            v = binary(op, v, r);
+        }
+        return v;
+    }
+    ScriptValue equality() {
+        ScriptValue v = relational();
+        while (!failed && cur().kind == JsTok::Sym &&
+               (cur().s == "==" || cur().s == "!=" || cur().s == "===" || cur().s == "!==")) {
+            std::string op = cur().s;
+            pos++;
+            ScriptValue r = relational();
+            v = binary(op, v, r);
+        }
+        return v;
+    }
+    ScriptValue logical_and() {
+        ScriptValue v = equality();
+        while (!failed && is_sym("&&")) {
+            pos++;
+            ScriptValue r = equality();
+            v = truthy(v) ? r : v;
+        }
+        return v;
+    }
+    ScriptValue logical_or() {
+        ScriptValue v = logical_and();
+        while (!failed && is_sym("||")) {
+            pos++;
+            ScriptValue r = logical_and();
+            v = truthy(v) ? v : r;
+        }
+        return v;
+    }
+    ScriptValue ternary() {
+        ScriptValue c = logical_or();
+        if (!failed && is_sym("?")) {
+            pos++;
+            ScriptValue a = assignment();
+            expect_sym(":");
+            ScriptValue b = assignment();
+            return truthy(c) ? a : b;
+        }
+        return c;
+    }
+    ScriptValue assignment() {
+        tick();
+        if (cur().kind == JsTok::Id && peek().kind == JsTok::Sym &&
+            (peek().s == "=" || peek().s == "+=" || peek().s == "-=" || peek().s == "*=" || peek().s == "/=" ||
+             peek().s == "%=")) {
+            std::string name = cur().s;
+            std::string op = peek().s;
+            pos += 2;
+            ScriptValue rhs = assignment();
+            if (op == "=") {
+                vars[name] = rhs;
+                return rhs;
+            }
+            ScriptValue old = get_var(name);
+            ScriptValue out = binary(op.substr(0, 1), old, rhs);
+            vars[name] = out;
+            return out;
+        }
+        return ternary();
+    }
+    ScriptValue expr() { return assignment(); }
+
+    void skip_stmt() {
+        if (is_sym("{")) {
+            int depth = 0;
+            while (cur().kind != JsTok::End) {
+                if (is_sym("{")) depth++;
+                else if (is_sym("}")) {
+                    depth--;
+                    pos++;
+                    if (depth == 0) return;
+                    continue;
+                }
+                pos++;
+            }
+            return;
+        }
+        int par = 0, br = 0, brc = 0;
+        while (cur().kind != JsTok::End) {
+            if (cur().kind == JsTok::Sym) {
+                const std::string &s = cur().s;
+                if (s == "(") par++;
+                else if (s == ")") {
+                    if (par == 0) return;
+                    par--;
+                } else if (s == "[") br++;
+                else if (s == "]") br--;
+                else if (s == "{") brc++;
+                else if (s == "}") {
+                    if (brc == 0 && par == 0) return;
+                    brc--;
+                } else if (s == ";" && par == 0 && br == 0 && brc == 0) {
+                    pos++;
+                    return;
+                }
+            }
+            pos++;
+        }
+    }
+
+    void exec_decl() {
+        /* current token is let/const/var */
+        pos++;
+        while (!failed) {
+            if (cur().kind != JsTok::Id) {
+                fail("expected variable name");
+                return;
+            }
+            std::string name = cur().s;
+            pos++;
+            if (eat_sym("=")) {
+                ScriptValue v = assignment();
+                vars[name] = v;
+            } else {
+                vars[name] = ScriptValue();
+            }
+            if (eat_sym(",")) continue;
+            expect_sym(";");
+            break;
+        }
+    }
+
+    enum Flow { FlNormal, FlBreak, FlContinue, FlReturn };
+
+    Flow exec_block(ScriptValue &ret, bool &closed) {
+        closed = false;
+        expect_sym("{");
+        while (!failed && !is_sym("}") && cur().kind != JsTok::End) {
+            Flow f = exec_stmt(ret);
+            if (f != FlNormal) return f;
+        }
+        if (failed) return FlNormal;
+        if (eat_sym("}")) closed = true;
+        else fail("expected '}'");
+        return FlNormal;
+    }
+
+    Flow exec_stmt(ScriptValue &ret) {
+        tick();
+        if (failed) return FlNormal;
+        if (eat_sym(";")) return FlNormal;
+        if (is_sym("{")) {
+            bool closed = false;
+            Flow f = exec_block(ret, closed);
+            return f;
+        }
+        if (is_id("let") || is_id("const") || is_id("var")) {
+            exec_decl();
+            return FlNormal;
+        }
+        if (is_id("return")) {
+            pos++;
+            if (eat_sym(";")) {
+                ret = ScriptValue();
+                return FlReturn;
+            }
+            if (is_sym("}") || cur().kind == JsTok::End) {
+                ret = ScriptValue();
+                return FlReturn;
+            }
+            ret = expr();
+            (void)eat_sym(";");
+            return FlReturn;
+        }
+        if (is_id("if")) {
+            pos++;
+            expect_sym("(");
+            ScriptValue c = expr();
+            expect_sym(")");
+            Flow f = exec_stmt(ret);
+            if (f != FlNormal) return f;
+            if (is_id("else")) {
+                pos++;
+                return exec_stmt(ret);
+            }
+            return FlNormal;
+        }
+        if (is_id("while")) {
+            pos++;
+            expect_sym("(");
+            size_t cond_start = pos;
+            (void)expr();
+            expect_sym(")");
+            size_t body_start = pos;
+            int guard = 0;
+            while (!failed) {
+                if (++guard > 100000) {
+                    fail("loop limit");
+                    break;
+                }
+                pos = cond_start;
+                ScriptValue c = expr();
+                if (!truthy(c)) break;
+                pos = body_start;
+                Flow f = exec_stmt(ret);
+                if (f == FlReturn) return f;
+                if (f == FlBreak) break;
+            }
+            if (failed) return FlNormal;
+            pos = body_start;
+            skip_stmt();
+            return FlNormal;
+        }
+        if (is_id("for")) {
+            pos++;
+            expect_sym("(");
+            if (is_sym(";")) {
+                pos++;
+            } else if (is_id("let") || is_id("const") || is_id("var")) {
+                exec_decl();
+            } else {
+                (void)expr();
+                expect_sym(";");
+            }
+            size_t cond_start = pos;
+            bool empty_cond = is_sym(";");
+            if (!empty_cond) (void)expr();
+            expect_sym(";");
+            size_t step_start = pos;
+            int depth = 0;
+            size_t j = step_start;
+            while (j < toks->size() && (*toks)[j].kind != JsTok::End) {
+                const JsTok &t = (*toks)[j];
+                if (t.kind == JsTok::Sym) {
+                    if (t.s == "(" || t.s == "[" || t.s == "{") depth++;
+                    else if (t.s == ")" || t.s == "]" || t.s == "}") {
+                        if (depth == 0 && t.s == ")") break;
+                        depth--;
+                    }
+                }
+                j++;
+            }
+            if (j >= toks->size() || (*toks)[j].kind == JsTok::End) {
+                fail("unterminated for header");
+                return FlNormal;
+            }
+            bool has_step = !(step_start == j || ((*toks)[step_start].kind == JsTok::Sym && (*toks)[step_start].s == ")"));
+            size_t body_start = j + 1;
+            int guard = 0;
+            while (!failed) {
+                if (++guard > 100000) {
+                    fail("loop limit");
+                    break;
+                }
+                bool ok = true;
+                if (!empty_cond) {
+                    pos = cond_start;
+                    ScriptValue c = expr();
+                    ok = truthy(c);
+                }
+                if (!ok) break;
+                pos = body_start;
+                Flow f = exec_stmt(ret);
+                if (f == FlReturn) return f;
+                if (f == FlBreak) break;
+                if (has_step) {
+                    pos = step_start;
+                    (void)expr();
+                }
+            }
+            if (failed) return FlNormal;
+            pos = body_start;
+            skip_stmt();
+            return FlNormal;
+        }
+        if (is_id("break")) {
+            pos++;
+            (void)eat_sym(";");
+            return FlBreak;
+        }
+        if (is_id("continue")) {
+            pos++;
+            (void)eat_sym(";");
+            return FlContinue;
+        }
+        (void)expr();
+        (void)eat_sym(";");
+        return FlNormal;
+    }
+};
+
+static bool fb_script_eval(const PropScript &ps, const ScriptValue &arg, double now, ScriptValue &out) {
+    if (!ps.prog) return false;
+    JsInterp in;
+    in.toks = &ps.prog->body;
+    in.now = now;
+    in.vars["value"] = arg;
+    for (const auto &kv : ps.props) in.vars[kv.first] = kv.second;
+    ScriptValue ret;
+    JsInterp::Flow flow = JsInterp::FlNormal;
+    while (!in.failed && in.cur().kind != JsTok::End) {
+        flow = in.exec_stmt(ret);
+        if (flow == JsInterp::FlReturn) break;
+        if (flow == JsInterp::FlBreak || flow == JsInterp::FlContinue) break;
+    }
+    if (in.failed || flow == JsInterp::FlBreak || flow == JsInterp::FlContinue) return false;
+    if (flow != JsInterp::FlReturn) return false;
+    if (ret.type == ScriptValue::Undef) return false;
+    out = ret;
+    return true;
+}
+
+static bool fb_script_to_num(const ScriptValue &v, double &out) {
+    switch (v.type) {
+    case ScriptValue::Num:
+        if (!std::isfinite(v.num)) return false;
+        out = v.num;
+        return true;
+    case ScriptValue::Bool:
+        out = v.b ? 1.0 : 0.0;
+        return true;
+    case ScriptValue::Str: {
+        char *e = nullptr;
+        double n = std::strtod(v.s.c_str(), &e);
+        if (e == v.s.c_str() || !std::isfinite(n)) return false;
+        while (*e == ' ' || *e == '\t' || *e == '\n' || *e == '\r') ++e;
+        if (*e) return false;
+        out = n;
+        return true;
+    }
+    case ScriptValue::Arr: {
+        if (v.arr.size() != 1) return false;
+        return fb_script_to_num(v.arr[0], out);
+    }
+    default: return false;
+    }
+}
+
+static bool fb_script_to_vec(const ScriptValue &v, double *out, int n) {
+    if (v.type == ScriptValue::Arr) {
+        if (v.arr.empty()) return false;
+        std::vector<double> vals;
+        for (const ScriptValue &e : v.arr) {
+            double d = 0.0;
+            if (!fb_script_to_num(e, d)) return false;
+            vals.push_back(d);
+        }
+        for (int k = 0; k < n; k++) out[k] = k < (int)vals.size() ? vals[(size_t)k] : vals.back();
+        return true;
+    }
+    if (v.type == ScriptValue::Str) {
+        double t[4] = {0, 0, 0, 0};
+        const char *p = v.s.c_str();
+        int got = 0;
+        while (*p && got < 4) {
+            while (*p == ' ' || *p == '\t' || *p == ',') ++p;
+            if (!*p) break;
+            char *e = nullptr;
+            double d = std::strtod(p, &e);
+            if (e == p || !std::isfinite(d)) return false;
+            t[got++] = d;
+            p = e;
+        }
+        if (got == 0) return false;
+        for (int k = 0; k < n; k++) out[k] = k < got ? t[k] : t[got - 1];
+        return true;
+    }
+    double s = 0.0;
+    if (!fb_script_to_num(v, s)) return false;
+    for (int k = 0; k < n; k++) out[k] = s;
+    return true;
+}
+
+static bool fb_script_truthy(const ScriptValue &v, bool &out) {
+    switch (v.type) {
+    case ScriptValue::Num:
+        if (!std::isfinite(v.num)) return false;
+        out = v.num != 0.0;
+        return true;
+    case ScriptValue::Bool: out = v.b; return true;
+    case ScriptValue::Str: out = !v.s.empty(); return true;
+    case ScriptValue::Arr: out = !v.arr.empty(); return true;
+    default: return false;
+    }
+}
+
+/* Applies script-bound properties (after timelines) to the evaluated layer copy. */
+static void fb_eval_scripts(const Layer &base, Layer &out, double t) {
+    ScriptValue r;
+    double v[3];
+    if (base.sc_origin.has()) {
+        ScriptValue arg = ScriptValue::array({ScriptValue::number(base.lx), ScriptValue::number(base.ly),
+                                              ScriptValue::number(0.0)});
+        if (fb_script_eval(base.sc_origin, arg, t, r) && fb_script_to_vec(r, v, 2)) {
+            out.lx = v[0];
+            out.ly = v[1];
+        }
+    }
+    if (base.sc_scale.has()) {
+        ScriptValue arg = ScriptValue::array({ScriptValue::number(base.sx), ScriptValue::number(base.sy),
+                                              ScriptValue::number(1.0)});
+        if (fb_script_eval(base.sc_scale, arg, t, r) && fb_script_to_vec(r, v, 2)) {
+            out.sx = v[0];
+            out.sy = v[1];
+        }
+    }
+    if (base.sc_angles.has()) {
+        ScriptValue arg = ScriptValue::array({ScriptValue::number(0.0), ScriptValue::number(0.0),
+                                              ScriptValue::number(base.angle)});
+        if (fb_script_eval(base.sc_angles, arg, t, r)) {
+            double a = 0.0;
+            if (r.type == ScriptValue::Arr) {
+                if (!r.arr.empty()) {
+                    if (r.arr.size() >= 3) {
+                        if (fb_script_to_num(r.arr[2], a)) out.angle = a;
+                    } else if (fb_script_to_num(r.arr.back(), a)) {
+                        out.angle = a;
+                    }
+                }
+            } else if (fb_script_to_num(r, a)) {
+                out.angle = a;
+            }
+        }
+    }
+    if (base.sc_color.has()) {
+        ScriptValue arg = ScriptValue::array({ScriptValue::number(base.cr), ScriptValue::number(base.cg),
+                                              ScriptValue::number(base.cb)});
+        if (fb_script_eval(base.sc_color, arg, t, r) && fb_script_to_vec(r, v, 3)) {
+            out.cr = v[0];
+            out.cg = v[1];
+            out.cb = v[2];
+        }
+    }
+    if (base.sc_alpha.has()) {
+        double a = 0.0;
+        if (fb_script_eval(base.sc_alpha, ScriptValue::number(base.alpha), t, r) && fb_script_to_num(r, a))
+            out.alpha = a;
+    }
+    if (base.sc_brightness.has()) {
+        double b = 0.0;
+        if (fb_script_eval(base.sc_brightness, ScriptValue::number(base.brightness), t, r) && fb_script_to_num(r, b))
+            out.brightness = b;
+    }
+    if (base.sc_visible.has()) {
+        bool vis = true;
+        if (fb_script_eval(base.sc_visible, ScriptValue::boolean(base.visible_default), t, r) &&
+            fb_script_truthy(r, vis)) {
+            if (!vis) out.skip = true;
+        }
+    }
+}
+
 static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
     Vfs vfs;
     int err_code = 0;
@@ -2891,7 +4038,6 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
     int unsupported_fx_n = 0;
     TexCache cache;
     cache.vfs = &vfs;
-    int script_bound = 0;
 
     const Json *objects = root.get("objects");
     if (objects && objects->type == Json::Arr) {
@@ -2909,19 +4055,14 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                 if (shortname.size() > 40) shortname.resize(40);
                 label += " (" + shortname + ")";
             }
-            bool script = false;
-            for (const char *k : {"visible", "alpha", "origin", "size", "scale", "angles", "color", "image", "text"}) {
-                const Json *pv = obj.get(k);
-                if (pv && pv->type == Json::Obj && pv->get("script")) script = true;
-            }
-            if (script) script_bound++;
-
+            const Json *vis_prop = obj.get("visible");
             bool visible = true;
-            if (obj.get("visible")) {
+            if (vis_prop) {
                 bool vb = true;
-                if (fb_json_bool(obj.get("visible"), vb)) visible = vb;
+                if (fb_json_bool(vis_prop, vb)) visible = vb;
             }
-            if (!visible) continue;
+            const bool visible_script = fb_prop_script_src(vis_prop) != nullptr;
+            if (!visible && !visible_script) continue;
 
             double alpha = 1.0;
             if (obj.get("alpha")) {
@@ -2929,7 +4070,7 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                 if (fb_json_num(obj.get("alpha"), a)) alpha = a;
             }
             alpha = std::clamp(alpha, 0.0, 1.0);
-            if (alpha <= 0.0) continue;
+            if (alpha <= 0.0 && fb_prop_script_src(obj.get("alpha")) == nullptr) continue;
 
             double color[3] = {1, 1, 1};
             fb_parse_color(obj.get("color"), color);
@@ -3034,6 +4175,7 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             bool has_sound = soundv && soundv->type == Json::Arr && !soundv->a.empty();
             Layer L;
             L.label = label;
+            L.visible_default = visible;
             L.lx = origin[0];
             L.ly = origin[1];
             L.sx = scale[0];
@@ -3276,11 +4418,22 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             parse_prop_anim("color", L.anim_color, 3);
             parse_prop_anim("alpha", L.anim_alpha, 1);
             parse_prop_anim("brightness", L.anim_brightness, 1);
+            /* M3.2h property scripts (evaluated per frame after timelines). */
+            auto parse_prop_script = [&](const char *prop, PropScript &slot) {
+                if (!fb_prop_script_src(obj.get(prop))) return;
+                (void)fb_compile_script(obj.get(prop), label, prop, slot, diag);
+            };
+            parse_prop_script("origin", L.sc_origin);
+            parse_prop_script("scale", L.sc_scale);
+            parse_prop_script("angles", L.sc_angles);
+            parse_prop_script("color", L.sc_color);
+            parse_prop_script("alpha", L.sc_alpha);
+            parse_prop_script("brightness", L.sc_brightness);
+            parse_prop_script("visible", L.sc_visible);
             fb_parse_layer_effects(obj.get("effects"), vfs, label, L, unsupported_fx, unsupported_fx_n, diag);
             layers.push_back(std::move(L));
         }
     }
-    if (script_bound > 0) diag.add("%d script-bound value(s) rendered at their default values", script_bound);
     if (unsupported_fx_n > 0) {
         std::string names;
         for (size_t i = 0; i < unsupported_fx.size() && i < 4; i++) {
@@ -3386,6 +4539,12 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
         bool has_playing = playing(L.anim_origin) || playing(L.anim_scale) || playing(L.anim_angles) ||
                            playing(L.anim_color) || playing(L.anim_alpha) || playing(L.anim_brightness);
         if (L.sprite || has_tl) sc.animated = true;
+        bool has_script = L.sc_origin.has() || L.sc_scale.has() || L.sc_angles.has() || L.sc_color.has() ||
+                          L.sc_alpha.has() || L.sc_brightness.has() || L.sc_visible.has();
+        if (has_script) {
+            sc.animated = true;
+            sc.dynamic = true;
+        }
         bool has_scroll = false, has_blur = false, fx_playing = false;
         for (const LayerEffect &ef : L.effects) {
             if (ef.kind == EffectKind::Scroll && (std::fabs(ef.scroll_x) > 1e-9 || std::fabs(ef.scroll_y) > 1e-9))
@@ -3455,6 +4614,7 @@ static void fb_build_eval(FbScene &sc) {
             double b[1] = {base.brightness};
             if (fb_tl_eval(base.anim_brightness, b, v, 1, t)) out.brightness = v[0];
         }
+        fb_eval_scripts(base, out, t);
         if (!std::isfinite(out.lx) || !std::isfinite(out.ly) || !std::isfinite(out.sx) ||
             !std::isfinite(out.sy) || !std::isfinite(out.angle) || !std::isfinite(out.alpha) ||
             !std::isfinite(out.cr) || !std::isfinite(out.cg) || !std::isfinite(out.cb) ||
@@ -4850,6 +6010,92 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 if (red < 10) {
                     fb_win_scene_close(fx);
                     return -77;
+                }
+                fb_win_scene_close(fx);
+            }
+        }
+        /* M3.2h SceneScript subset fixture (origin/alpha/visible/loop scripts + bad script diag). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-script";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "alpha script ignored") == nullptr) {
+                    fb_win_scene_close(fx);
+                    return -90;
+                }
+                if (!fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -90;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> a((size_t)W * H * 4), b((size_t)W * H * 4);
+                auto at = [&](const std::vector<uint8_t> &img, int x, int y, int ch) {
+                    return (int)img[((size_t)y * W + x) * 4 + ch];
+                };
+                auto close_to = [](int got, int want, int tol) { return std::abs(got - want) <= tol; };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, a.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -91;
+                }
+                fb_win_scene_set_time(fx, 0.5);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, b.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -91;
+                }
+                /* t=0: wave yellow at (10,8); fader blue at (30,8); blink green at (50,8);
+                 * loop white at (20,24); badscript magenta at (40,24) */
+                if (at(a, 10, 8, 2) < 230 || at(a, 10, 8, 1) < 230 || at(a, 10, 8, 0) > 60) {
+                    fb_win_scene_close(fx);
+                    return -92;
+                }
+                if (!close_to(at(a, 30, 8, 2), 51, 4) || !close_to(at(a, 30, 8, 1), 153, 4) || !close_to(at(a, 30, 8, 0), 255, 4)) {
+                    fb_win_scene_close(fx);
+                    return -92;
+                }
+                if (at(a, 50, 8, 1) < 230 || at(a, 50, 8, 2) > 80) {
+                    fb_win_scene_close(fx);
+                    return -92;
+                }
+                if (at(a, 20, 24, 2) < 230 || at(a, 20, 24, 1) < 230 || at(a, 20, 24, 0) < 230) {
+                    fb_win_scene_close(fx);
+                    return -93;
+                }
+                if (at(a, 40, 24, 2) < 230 || at(a, 40, 24, 0) < 230 || at(a, 40, 24, 1) > 80) {
+                    fb_win_scene_close(fx);
+                    return -93;
+                }
+                /* t=0.5: wave moved to x=16; fader alpha 0.75 -> (45,128,211); blink hidden;
+                 * loop moved to x=22 (validate let/for/if/index); old positions clear */
+                if (!close_to(at(b, 10, 8, 2), 26, 4) || !close_to(at(b, 10, 8, 1), 51, 4) || !close_to(at(b, 10, 8, 0), 77, 4)) {
+                    fb_win_scene_close(fx);
+                    return -92;
+                }
+                if (at(b, 16, 8, 2) < 230 || at(b, 16, 8, 1) < 230 || at(b, 16, 8, 0) > 60) {
+                    fb_win_scene_close(fx);
+                    return -92;
+                }
+                if (!close_to(at(b, 30, 8, 2), 45, 4) || !close_to(at(b, 30, 8, 1), 128, 4) || !close_to(at(b, 30, 8, 0), 211, 4)) {
+                    fb_win_scene_close(fx);
+                    return -92;
+                }
+                if (!close_to(at(b, 50, 8, 2), 26, 4) || !close_to(at(b, 50, 8, 1), 51, 4) || !close_to(at(b, 50, 8, 0), 77, 4)) {
+                    fb_win_scene_close(fx);
+                    return -92;
+                }
+                if (!close_to(at(b, 20, 24, 2), 26, 4) || !close_to(at(b, 20, 24, 1), 51, 4)) {
+                    fb_win_scene_close(fx);
+                    return -93;
+                }
+                if (at(b, 22, 24, 2) < 230 || at(b, 22, 24, 1) < 230 || at(b, 22, 24, 0) < 230) {
+                    fb_win_scene_close(fx);
+                    return -93;
+                }
+                if (at(b, 40, 24, 2) < 230 || at(b, 40, 24, 0) < 230 || at(b, 40, 24, 1) > 80) {
+                    fb_win_scene_close(fx);
+                    return -93;
                 }
                 fb_win_scene_close(fx);
             }

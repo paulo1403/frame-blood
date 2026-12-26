@@ -190,6 +190,13 @@
 - [x] Fixture: sparks.json renderer spritetrail length 0.15 minlength 0.6 maxlength 1.6; pkg regenerated 10252 bytes; selftest region/exclusion updated; unit trail checks (-88/-89).
 - [x] Verification: probe scene rc=0 / gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.21.0; commit+push+CI.
 
+### Task 23: M3.2h SceneScript subset (0.22.0)
+
+- [x] Interpreter block: ScriptValue/ScriptProgram/PropScript (before Layer), Layer sc_* fields + visible_default; tokenizer, update extraction, scriptproperties, JsInterp (expressions/statements/control flow/builtins/step limit), fb_script_eval, conversions & fb_eval_scripts.
+- [x] Integration: open_scene visible/alpha script exceptions, parse_prop_script for 7 props, removed script_bound diag, scripts set animated+dynamic; fb_build_eval calls fb_eval_scripts after timelines.
+- [x] Fixtures: tests/fixtures/we-script loose (wave origin sin, fader alpha, blink visible, loop let/for/if/value[0], badscript compile diag); we-scene adds script-dot layer; selftest checks pixels at t=0/0.5 and diag (-90..-93); GPU-vs-CPU passes.
+- [x] Verification: probe scene rc=0 / gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.22.0; commit+push+CI.
+
 ### Task 4: Verify + docs + push
 
 - [x] Local: two-screen screenshot — secondary DISPLAY2 shows `01-horizon`, primary DISPLAY1 shows `02-peak`, icons visible; rotation confirmed with 2s interval.

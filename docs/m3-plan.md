@@ -157,6 +157,14 @@ deferred (`docs/linux-status.md`).
   (length/minlength/maxlength), ParticleLook.len, rot along velocity (atan2(-vx,vy)),
   stretch clamp(speed*length, min*size, max*size); CPU/GPU anisotropic particle quads
   (half_w/half_h, v over len). Fixture sparks now trail; unit checks -88/-89; GPU compare OK.
+- **M3.2h SceneScript subset for bound properties (DONE, 0.22.0)**: tokenizer + update() body
+  extraction; interpreter (values num/str/bool/undef/array/builtin; operators; assignments;
+  ++/--; let/const/var; if/else; while; for; return/break/continue; arrays/indexing; Math,
+  engine.runtime/frametime, WEMath, Number/parseFloat/parseInt/isNaN; scriptproperties vars;
+  step limit). Scripts compiled per property at open (diag on failure), evaluated after
+  timelines in fb_build_eval for origin/scale/angles/color/alpha/brightness/visible; visible
+  false skips layer (children follow); scripts mark scene animated+dynamic. Fixture we-script
+  (-90..-93) and we-scene script-dot (GPU compare).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
   user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
   SceneScript (embedded QuickJS; property scripts, mouse/time/audio input); puppet `.mdl`

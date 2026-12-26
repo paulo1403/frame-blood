@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "wave", "solid": true, "size": "4 4", "color": "1 1 0", "alpha": 1.0, "visible": true,
+      "origin": { "value": "10 28 0", "script": "export function update(value) { return [10 + 6 * Math.sin(engine.runtime * 3.141592653589793), 28, 0]; }" } },
+    { "id": 2, "name": "fader", "solid": true, "origin": "30 28 0", "size": "4 4", "color": "0.2 0.6 1", "visible": true,
+      "alpha": { "value": 1.0, "script": "export function update(value) { return 1.0 - 0.5 * engine.runtime; }" } },
+    { "id": 3, "name": "blink", "solid": true, "origin": "50 28 0", "size": "4 4", "color": "0.2 1 0.2", "alpha": 1.0,
+      "visible": { "value": true, "script": "export function update(value) { return Math.floor(engine.runtime * 2) % 2 === 0; }" } },
+    { "id": 4, "name": "loop", "solid": true, "origin": { "value": "12 12 0", "script": "export function update(value) { let x = 0; for (let i = 0; i < 4; i++) { x += 2; } if (x > 4) { x = x + engine.runtime * 4; } return value[0] + x; }" }, "size": "2 2", "color": "1 1 1", "alpha": 1.0, "visible": true },
+    { "id": 5, "name": "badscript", "solid": true, "origin": "40 12 0", "size": "2 2", "color": "1 0 1", "visible": true,
+      "alpha": { "value": 1.0, "script": "const nothing = 1;" } }
+  ]
+}

@@ -246,7 +246,8 @@ $sceneJson = @'
     { "id": 15, "name": "sparks", "particle": "particles/sparks.json", "visible": true },
     { "id": 16, "name": "fx-blur-gpu", "solid": true, "origin": "52 30 0", "size": "4 4", "color": "1 0 0", "alpha": 1.0, "visible": true,
       "effects": [ { "file": "effects/blur/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_scale": "0.5 0.5" } } ] } ] },
-    { "id": 17, "name": "swirl", "particle": "particles/swirl.json", "visible": true }
+    { "id": 17, "name": "swirl", "particle": "particles/swirl.json", "visible": true },
+    { "id": 18, "name": "script-dot", "solid": true, "origin": { "value": "24 6 0", "script": "export function update(value) { return [value[0] + (engine.runtime - Math.floor(engine.runtime)) * 2.0, value[1], 0]; }" }, "size": "2 2", "color": "1 0.8 0.2", "alpha": 1.0, "visible": true }
   ]
 }
 '@

@@ -36,6 +36,8 @@
  *     turbulence operator, plus controlpointattract toward parsed control points.
  *   - M3.2g spritetrail renderer: velocity-stretched particle quads (length/minlength/
  *     maxlength, rot along velocity, anisotropic half_w/half_h in CPU and GPU paths).
+ *   - M3.2h SceneScript subset: tiny JS interpreter for update(value) scripts bound to
+ *     origin/scale/angles/color/alpha/brightness/visible, evaluated after timelines.
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes
