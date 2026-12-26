@@ -1730,12 +1730,13 @@ struct Timeline {
 /* ---- M3.2h minimal SceneScript (JS subset) bound to layer properties ---- */
 struct JsClosure;
 struct ScriptValue {
-    enum Type { Undef = 0, Num, Bool, Str, Arr, Builtin, Func } type = Undef;
+    enum Type { Undef = 0, Num, Bool, Str, Arr, Builtin, Func, Obj } type = Undef;
     double num = 0.0;
     bool b = false;
     std::string s; /* string value, or builtin object name ("Math", "engine", "WEMath") */
     std::vector<ScriptValue> arr;
     std::shared_ptr<JsClosure> fn; /* M3.3d arrow / function expression closure */
+    std::shared_ptr<std::map<std::string, ScriptValue>> obj; /* M3.3h plain object / Vec2..4 */
     static ScriptValue number(double v) {
         ScriptValue x;
         x.type = Num;
@@ -1770,6 +1771,12 @@ struct ScriptValue {
         ScriptValue x;
         x.type = Func;
         x.fn = std::move(c);
+        return x;
+    }
+    static ScriptValue object(std::shared_ptr<std::map<std::string, ScriptValue>> m) {
+        ScriptValue x;
+        x.type = Obj;
+        x.obj = std::move(m);
         return x;
     }
 };
@@ -3348,6 +3355,8 @@ struct JsInterp {
         case ScriptValue::Bool: return v.b;
         case ScriptValue::Str: return !v.s.empty();
         case ScriptValue::Arr: return !v.arr.empty();
+        case ScriptValue::Obj: return v.obj != nullptr;
+        case ScriptValue::Func: return v.fn != nullptr;
         default: return false;
         }
     }
@@ -3371,6 +3380,8 @@ struct JsInterp {
             }
             return s;
         }
+        case ScriptValue::Obj: return "[object Object]";
+        case ScriptValue::Func: return "function";
         default: return "undefined";
         }
     }
@@ -3465,14 +3476,38 @@ struct JsInterp {
 
     ScriptValue call_closure(const ScriptValue &fnv, const std::vector<ScriptValue> &args);
 
+    /* M3.3h: Vec2 / Vec3 / Vec4 object creation (shared map {x,y,z,w}). */
+    ScriptValue vec_object(int n, const std::vector<ScriptValue> &args) {
+        static const char *keys[4] = {"x", "y", "z", "w"};
+        auto m = std::make_shared<std::map<std::string, ScriptValue>>();
+        for (int i = 0; i < n && i < 4; i++)
+            (*m)[keys[i]] = ScriptValue::number(i < (int)args.size() ? to_num(args[i]) : 0.0);
+        return ScriptValue::object(std::move(m));
+    }
+
     ScriptValue call_builtin(const std::string &obj, const std::string &fn, std::vector<ScriptValue> &args) {
         auto arg = [&](size_t i) { return i < args.size() ? to_num(args[i]) : std::nan(""); };
         auto vec_arg = [&](size_t idx, double *dst, int n) -> bool {
-            if (idx >= args.size() || args[idx].type != ScriptValue::Arr || args[idx].arr.empty()) return false;
-            const auto &a = args[idx].arr;
-            for (int k = 0; k < n; k++) dst[k] = to_num(a[(size_t)std::min((size_t)k, a.size() - 1)]);
-            return true;
+            if (idx >= args.size()) return false;
+            const ScriptValue &v = args[idx];
+            if (v.type == ScriptValue::Arr && !v.arr.empty()) {
+                const auto &a = v.arr;
+                for (int k = 0; k < n; k++) dst[k] = to_num(a[(size_t)std::min((size_t)k, a.size() - 1)]);
+                return true;
+            }
+            if (v.type == ScriptValue::Obj && v.obj) {
+                static const char *keys[4] = {"x", "y", "z", "w"};
+                for (int k = 0; k < n && k < 4; k++) {
+                    auto it = v.obj->find(keys[k]);
+                    if (it == v.obj->end()) return false;
+                    dst[k] = to_num(it->second);
+                }
+                return true;
+            }
+            return false;
         };
+        if (obj == "Vec2" || obj == "Vec3" || obj == "Vec4")
+            return vec_object(obj == "Vec2" ? 2 : obj == "Vec3" ? 3 : 4, args);
         auto vec_rgb = [](double x, double y, double z) {
             return ScriptValue::array({ScriptValue::number(x), ScriptValue::number(y), ScriptValue::number(z)});
         };
@@ -4151,6 +4186,26 @@ struct JsInterp {
         }
         if (t.kind == JsTok::Id) {
             std::string name = t.s;
+            if (name == "new") {
+                /* M3.3h: `new Vec2(...)`, `new Vec3(...)`, `new Vec4(...)`. */
+                pos++;
+                if (cur().kind != JsTok::Id) {
+                    fail("expected constructor after new");
+                    return ScriptValue();
+                }
+                const std::string cname = cur().s;
+                pos++;
+                if (cname == "Vec2" || cname == "Vec3" || cname == "Vec4") {
+                    if (!is_sym("(")) {
+                        fail("expected '(' after new " + cname);
+                        return ScriptValue();
+                    }
+                    std::vector<ScriptValue> args = parse_args();
+                    return vec_object(cname == "Vec2" ? 2 : cname == "Vec3" ? 3 : 4, args);
+                }
+                fail("unsupported constructor new " + cname);
+                return ScriptValue();
+            }
             if (name == "function") {
                 pos++; /* function */
                 if (cur().kind == JsTok::Id) pos++; /* optional name */
@@ -4184,7 +4239,8 @@ struct JsInterp {
             }
             if (name == "Math" || name == "engine" || name == "WEMath" || name == "thisLayer" ||
                 name == "thisScene" || name == "userProperties" || name == "audio" || name == "input" ||
-                name == "console" || name == "shared" || name == "localStorage") {
+                name == "console" || name == "shared" || name == "localStorage" || name == "Vec2" ||
+                name == "Vec3" || name == "Vec4") {
                 pos++;
                 return ScriptValue::builtin(name);
             }
@@ -4204,6 +4260,33 @@ struct JsInterp {
             }
             pos++;
             return get_var(name);
+        }
+        if (is_sym("{")) {
+            /* M3.3h: object literal { key: value, ... } (string keys allowed). */
+            pos++;
+            auto m = std::make_shared<std::map<std::string, ScriptValue>>();
+            if (!is_sym("}")) {
+                while (err.empty()) {
+                    if (cur().kind != JsTok::Id && cur().kind != JsTok::Str) {
+                        fail("expected object key");
+                        break;
+                    }
+                    const std::string key = cur().s;
+                    pos++;
+                    if (!expect_sym(":")) break;
+                    (*m)[key] = expr();
+                    if (!err.empty()) break;
+                    if (eat_sym(",")) {
+                        if (is_sym("}")) break;
+                        continue;
+                    }
+                    break;
+                }
+                expect_sym("}");
+            } else {
+                pos++;
+            }
+            return ScriptValue::object(std::move(m));
         }
         if (arrow_ahead()) return parse_arrow_paren();
         if (eat_sym("(")) {
@@ -4256,6 +4339,12 @@ struct JsInterp {
                 if (base.type == ScriptValue::Arr && (prop == "x" || prop == "y" || prop == "z" || prop == "w")) {
                     const size_t ai = prop == "x" ? 0 : prop == "y" ? 1 : prop == "z" ? 2 : 3;
                     base = ai < base.arr.size() ? base.arr[ai] : ScriptValue();
+                    continue;
+                }
+                if (base.type == ScriptValue::Obj && base.obj) {
+                    /* M3.3h: plain object / VecN member read (missing keys -> undefined). */
+                    auto oit = base.obj->find(prop);
+                    base = oit == base.obj->end() ? ScriptValue() : oit->second;
                     continue;
                 }
                 if (base.type != ScriptValue::Builtin) {
@@ -4313,6 +4402,11 @@ struct JsInterp {
                             if (tm.id == id) tm.active = false;
                     }
                     base = ScriptValue();
+                } else if (base.type == ScriptValue::Builtin &&
+                           (base.s == "Vec2" || base.s == "Vec3" || base.s == "Vec4")) {
+                    /* M3.3h: Vec2(...)/Vec3(...)/Vec4(...) call form without `new`. */
+                    std::vector<ScriptValue> args = parse_args();
+                    base = call_builtin(base.s, "", args);
                 } else {
                     fail("unsupported function call");
                     break;
@@ -4457,6 +4551,17 @@ struct JsInterp {
                 return val;
             }
             ScriptValue base = get_var(objname);
+            if (base.type == ScriptValue::Obj && base.obj) {
+                /* M3.3h: object member write (reference semantics via shared map). */
+                ScriptValue val = rhs;
+                if (compound) {
+                    auto oit = base.obj->find(prop);
+                    ScriptValue oldv = oit == base.obj->end() ? ScriptValue() : oit->second;
+                    val = binary(op.substr(0, 1), oldv, rhs);
+                }
+                (*base.obj)[prop] = val;
+                return val;
+            }
             if (base.type == ScriptValue::Arr && (prop == "x" || prop == "y" || prop == "z" || prop == "w")) {
                 /* M3.3b: Vec-like array element assignment (value.x = ... on layer scripts). */
                 const size_t ai = prop == "x" ? 0 : prop == "y" ? 1 : prop == "z" ? 2 : 3;
@@ -4927,6 +5032,16 @@ static bool fb_script_to_num(const ScriptValue &v, double &out) {
 }
 
 static bool fb_script_to_vec(const ScriptValue &v, double *out, int n) {
+    if (v.type == ScriptValue::Obj && v.obj) {
+        /* M3.3h: Vec2/Vec3/Vec4 or plain {x,y,z} objects convert to component vectors. */
+        static const char *keys[4] = {"x", "y", "z", "w"};
+        for (int k = 0; k < n && k < 4; k++) {
+            auto it = v.obj->find(keys[k]);
+            if (it == v.obj->end()) return false;
+            if (!fb_script_to_num(it->second, out[k])) return false;
+        }
+        return true;
+    }
     if (v.type == ScriptValue::Arr) {
         if (v.arr.empty()) return false;
         std::vector<double> vals;
@@ -4970,6 +5085,8 @@ static bool fb_script_truthy(const ScriptValue &v, bool &out) {
     case ScriptValue::Bool: out = v.b; return true;
     case ScriptValue::Str: out = !v.s.empty(); return true;
     case ScriptValue::Arr: out = !v.arr.empty(); return true;
+    case ScriptValue::Obj: out = v.obj != nullptr; return true;
+    case ScriptValue::Func: out = v.fn != nullptr; return true;
     default: return false;
     }
 }
@@ -13831,6 +13948,55 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 fb_win_scene_close(fx);
             } else {
                 return -253;
+            }
+        }
+        /* M3.3h SceneScript plain objects, new Vec2/3/4, object literals and member writes. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-objects";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "ignored") != nullptr || strstr(diag, "unsupported") != nullptr ||
+                    !fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -256;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                    return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                           std::abs(at(x, y, 0) - B) <= tol;
+                };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -256;
+                }
+                /* lit @ (10,18): object literal + new Vec3 + Vec4() + member writes -> (102,115,26). */
+                if (!near3(10, 18, 102, 115, 26, 4)) {
+                    fb_win_scene_close(fx);
+                    return -257;
+                }
+                /* matvec @ (30,18): WEColor with Vec3/object args, returns new Vec3 -> (51,204,102). */
+                if (!near3(30, 18, 51, 204, 102, 4)) {
+                    fb_win_scene_close(fx);
+                    return -258;
+                }
+                /* sharedobj @ (50,18): first update count=1 -> [0.5,0.5,0.1] = (128,128,26). */
+                if (!near3(50, 18, 128, 128, 26, 4)) {
+                    fb_win_scene_close(fx);
+                    return -259;
+                }
+                /* second compose: object reference mutation 2+3=5 and persisted count=2 -> (128,128,51). */
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0 || !near3(50, 18, 128, 128, 51, 4)) {
+                    fb_win_scene_close(fx);
+                    return -260;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -256;
             }
         }
         return 0;

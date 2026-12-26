@@ -280,6 +280,10 @@ deferred (`docs/linux-status.md`).
 - **M3.4c multi-pass + multi-texture shader chains (DONE, 0.50.0)**: passes chained
   (pass N reads pass N-1 output), up to 4 sampler2D uniforms with extra textures from
   passes[].textures; fixture we-shaderchain (-253..-255) and GPU-vs-CPU compare (-59..-63).
+- **M3.3h SceneScript objects + Vec2/3/4 (DONE, 0.51.0)**: object literals, member
+  read/write/compound, new Vec2/Vec3/Vec4 and call forms, object return conversion,
+  Vec/object args for WEColor/WEVector; fixture we-objects (-256..-260) and hover script in
+  we-input GPU compare.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

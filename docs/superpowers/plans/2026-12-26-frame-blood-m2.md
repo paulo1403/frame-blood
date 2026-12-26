@@ -210,6 +210,12 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 52: M3.3h SceneScript objects + Vec2/Vec3/Vec4 (0.51.0)
+
+- [x] ScriptValue::Obj object literals, member read/write/compound, new Vec2/3/4 + call forms, object return conversion, WEColor/WEVector object args.
+- [x] Fixture tools/make_objects_fixture.ps1 + tests/fixtures/we-objects selftest -256..-260; hover script uses object literal/new Vec3 in we-input GPU compare.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smokes; docs+version 0.51.0; commit+push+CI.
+
 ### Task 51: M3.4c multi-pass custom shader chain + extra textures (0.50.0)
 
 - [x] Multi-sampler parser/HLSL emission/CPU samplers; extra textures from passes[].textures; LayerEffect.shader_passes chain.

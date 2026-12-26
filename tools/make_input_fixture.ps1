@@ -81,7 +81,9 @@ export function cursorMove(event) {
 export function update(value) {
   shared.enters = enter;
   const e = shared.enters || 0;
-  return [WEMath.mix(0, 1, e / 10), leave / 10, moves / 20];
+  const tint = { x: WEMath.mix(0, 1, e / 10), y: leave / 10, z: moves / 20 };
+  const out = new Vec3(tint.x, tint.y, tint.z);
+  return out;
 }
 '@
 $hvs = ConvertTo-Json $hoverScript -Compress
