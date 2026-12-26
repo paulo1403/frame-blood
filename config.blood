@@ -15,6 +15,11 @@ pub struct VideoConfig {
     volume: u64 = 0
 }
 
+@derive(std.Json)
+pub struct SceneConfig {
+    path: str
+}
+
 /// `%APPDATA%\frame-blood\<name>` on Windows, else `$HOME/.config/frame-blood/<name>`.
 fn config_file(name: str) -> str needs { std.sys.Env } {
     let appdata = std.sys.Env.var("APPDATA") ?? ""
@@ -35,6 +40,10 @@ fn config_path() -> str needs { std.sys.Env } {
 
 fn video_path() -> str needs { std.sys.Env } {
     config_file("video.json")
+}
+
+fn scene_path() -> str needs { std.sys.Env } {
+    config_file("scene.json")
 }
 
 /// Writes `cfg` as JSON, creating the config directory if needed.
@@ -83,6 +92,44 @@ pub fn load_video() -> Option<VideoConfig> needs { std.sys.Fs, std.sys.Env } {
         std.json.Bad { .. } => .None
     }
     loaded
+}
+
+/// Writes the last standalone scene as JSON, creating the config directory if needed.
+pub fn save_scene(cfg: SceneConfig) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let path = scene_path()
+    let dir = std.path.parent(path) ?? "."
+    std.sys.Fs.make_dir_all(dir)?
+    let text = std.json.encode(cfg)
+    std.sys.write_text(path, text)?
+}
+
+/// Loads the saved scene config, or `.None` if missing, unreadable or invalid.
+pub fn load_scene() -> Option<SceneConfig> needs { std.sys.Fs, std.sys.Env } {
+    let path = scene_path()
+    let exists = std.sys.Fs.exists(path) ?? false
+    if !exists { return .None }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => { return .None }
+        std.Malformed { .. } => { return .None }
+    }
+    let loaded: Option<SceneConfig> = try { .Some(std.json.decode<SceneConfig>(text)?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    loaded
+}
+
+test "scene config json round-trip" {
+    let cfg = SceneConfig { path: "C:/scenes/demo" }
+    let text = std.json.encode(cfg)
+    let back = std.json.decode<SceneConfig>(text) ?? SceneConfig { path: "" }
+    assert back.path == "C:/scenes/demo"
+}
+
+test "scene config json decode rejects invalid text" {
+    let bad: Option<bool> = (try { std.json.decode<SceneConfig>("not json")?; .Some(true) } catch {
+        std.json.Bad { .. } => .None
+    })
+    assert bad is .None
 }
 
 test "video config json round-trip" {

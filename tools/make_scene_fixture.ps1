@@ -181,7 +181,11 @@ $sceneJson = @'
   "general": {
     "clearenabled": true,
     "clearcolor": "0.1 0.2 0.3",
-    "orthogonalprojection": { "width": 64, "height": 36 }
+    "orthogonalprojection": { "width": 64, "height": 36 },
+    "cameraparallax": true,
+    "cameraparallaxamount": 1.0,
+    "cameraparallaxdelay": 0.0,
+    "cameraparallaxmouseinfluence": 1.0
   },
   "objects": [
     { "id": 1, "name": "panel", "solid": true, "origin": "52 10 0", "size": "20 12", "color": "0.2 0.4 0.6", "alpha": 1.0, "visible": true },
@@ -192,7 +196,8 @@ $sceneJson = @'
     { "id": 6, "name": "hidden", "image": "models/checker.json", "origin": "32 18 0", "size": "64 36", "visible": false },
     { "id": 7, "name": "missing", "image": "models/missing.json", "origin": "0 0 0", "size": "4 4", "visible": true },
     { "id": 8, "name": "parent-green", "solid": true, "origin": "56 30 0", "size": "4 4", "color": "0 1 0", "alpha": 1.0, "visible": true },
-    { "id": 9, "name": "child-magenta", "solid": true, "parent": 8, "origin": "2 -4 0", "size": "4 4", "color": "1 0 1", "alpha": 1.0, "visible": true }
+    { "id": 9, "name": "child-magenta", "solid": true, "parent": 8, "origin": "2 -4 0", "size": "4 4", "color": "1 0 1", "alpha": 1.0, "visible": true },
+    { "id": 10, "name": "parallax-marker", "solid": true, "origin": "10 4 0", "size": "4 4", "color": "1 0.5 0", "alpha": 1.0, "visible": true, "parallaxDepth": [0.1, 0] }
   ]
 }
 '@
@@ -224,7 +229,7 @@ $projectJson = @'
   "type": "scene",
   "file": "scene.json",
   "title": "frame-blood synthetic scene fixture",
-  "description": "Synthetic M3.0 test scene (solid fills, BC1+LZ4, RGBA8888, rotation, parent transform, one skipped particle layer, one missing asset). No Wallpaper Engine assets.",
+  "description": "Synthetic M3.0.1 test scene (solid fills, BC1+LZ4, RGBA8888, rotation, parent transform, one parallax layer, one skipped particle layer, one missing asset). No Wallpaper Engine assets.",
   "version": 1
 }
 '@

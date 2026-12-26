@@ -367,7 +367,7 @@ fn run_video_resume() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, fram
     }
 }
 
-fn run_scene(raw_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, frame_blood.win.Desktop } {
+fn run_scene(raw_path: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, frame_blood.win.Desktop } {
     if std.os.target() is .Windows {
         let exists = std.sys.Fs.exists(raw_path) ?? false
         if !exists {
@@ -396,6 +396,13 @@ fn run_scene(raw_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, frame_blood
             std.sys.Stdio.eprintln("frame-blood: Wallpaper Engine ${frame_blood.we.kind_name(project.kind)} project is not a scene: $resolved")
             return 1
         }
+        try {
+            frame_blood.config.save_scene(frame_blood.config.SceneConfig { path: resolved.clone() })?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("frame-blood: warning: could not save scene config")
+            }
+        }
         let host = frame_blood.win.live_create()
         if host == 0 {
             std.sys.Stdio.eprintln("frame-blood: could not attach a window behind the desktop icons")
@@ -412,9 +419,11 @@ fn run_scene(raw_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, frame_blood
             }
             m += 1
         }
-        while frame_blood.win.tick(host, 200) != 0 {
+        while frame_blood.win.tick(host, 33) != 0 {
             let action = frame_blood.win.poll_action(host)
-            if action == 3 {
+            if action == 1 {
+                frame_blood.win.toggle_pause(host)
+            } else if action == 3 {
                 frame_blood.win.live_destroy(host)
                 return 0
             }
@@ -424,6 +433,16 @@ fn run_scene(raw_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, frame_blood
     } else {
         std.sys.Stdio.eprintln("frame-blood: scene projects are Windows-only for now")
         1
+    }
+}
+
+fn run_scene_resume() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, frame_blood.win.Desktop } {
+    match frame_blood.config.load_scene() {
+        .Some(cfg) => run_scene(cfg.path),
+        .None => {
+            std.sys.Stdio.eprintln("frame-blood: no saved scene; run 'frame-blood scene <project-dir>' first")
+            1
+        }
     }
 }
 
@@ -438,6 +457,7 @@ fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs
         .Video { path, volume } => run_video(path, volume)
         .ResumeVideo => run_video_resume()
         .Scene { path } => run_scene(path)
+        .ResumeScene => run_scene_resume()
         .Unknown { arg } => {
             std.sys.Stdio.eprintln("frame-blood: unknown command or missing argument: $arg")
             let _ = write_line(frame_blood.cli.help_text())
