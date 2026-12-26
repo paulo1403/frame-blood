@@ -279,7 +279,9 @@ $sceneJson = @'
     { "id": 25, "name": "fx-glow", "solid": true, "origin": "58 6 0", "size": "4 4", "color": "0.9 0.8 0.3", "alpha": 1.0, "visible": true,
       "effects": [ { "file": "effects/glow/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_scale": "1 1", "ui_editor_properties_intensity": 0.8 } } ] } ] },
     { "id": 26, "name": "fx-bloom", "solid": true, "origin": "58 24 0", "size": "4 4", "color": "0.9 0.9 0.9", "alpha": 1.0, "visible": true,
-      "effects": [ { "file": "effects/bloom/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_scale": "1 1", "ui_editor_properties_intensity": 0.7, "ui_editor_properties_threshold": 0.5 } } ] } ] }
+      "effects": [ { "file": "effects/bloom/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_scale": "1 1", "ui_editor_properties_intensity": 0.7, "ui_editor_properties_threshold": 0.5 } } ] } ] },
+    { "id": 27, "name": "fx-pixel", "image": "models/checker.json", "origin": "48 8 0", "size": "16 8", "visible": true,
+      "effects": [ { "file": "effects/pixelate/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_scale": "1 1" } } ] } ] }
   ]
 }
 '@

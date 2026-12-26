@@ -240,6 +240,9 @@ deferred (`docs/linux-status.md`).
   intensity), ColorPost bright_pass stage (CPU + GPU cpad.w mode 2), blur + additive halo +
   sharp layer; fixture we-bloom (-190..-194) and we-scene fx-bloom (GPU compare); we-fx
   unsupported diagnostic now uses `waves`.
+- **M3.2z Pixelate (DONE, 0.40.0)**: block-centre snapping pass on the blur targets
+  (scale params → block px), CPU fb_pixelate + GPU ps_pixelate/cb_blur; fixture we-pixel
+  (-195..-198) and we-scene fx-pixel (GPU compare).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
   user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
   SceneScript (embedded QuickJS; property scripts, mouse/time/audio input); puppet `.mdl`

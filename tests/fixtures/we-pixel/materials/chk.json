@@ -1,0 +1,1 @@
+{ "passes": [ { "blending": "normal", "shader": "genericimage2", "textures": ["materials/chk.tex"], "combos": {}, "constantshadervalues": {} } ] }

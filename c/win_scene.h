@@ -73,6 +73,8 @@
  *     (scale/intensity constants; CPU blur+add and GPU blend_add composite).
  *   - M3.2y bloom: bright-pass threshold (ColorPost bright_pass / GPU cpad.w mode 2) before
  *     the blur, additive halo and sharp layer.
+ *   - M3.2z pixelate: block-centre snapping pass (CPU fb_pixelate, GPU ps_pixelate using
+ *     cb_blur block size) between the blur-target render and composite.
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes

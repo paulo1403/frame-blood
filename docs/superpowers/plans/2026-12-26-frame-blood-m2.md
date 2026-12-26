@@ -210,6 +210,13 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 41: M3.2z Pixelate (0.40.0)
+
+- [x] Pixelate kind/token/parse (scale vector → block px); LayerLook pixel fields; fb_layer_look case; CPU fb_pixelate + compose loop path.
+- [x] GPU ps_pixelate shader/cbuffer pass + DrawItem pixel fields + prepare/open handling.
+- [x] Fixture tools/make_pixel_fixture.ps1 + tests/fixtures/we-pixel selftest -195..-198; we-scene fx-pixel for GPU-vs-CPU.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smoke; docs+version 0.40.0; commit+push+CI.
+
 ### Task 40: M3.2y Bloom with bright-pass (0.39.0)
 
 - [x] Bloom kind/token/parse (threshold/scale/intensity); ColorPost bright_pass; LayerLook glow_bright_pass/threshold; fb_layer_look Bloom case; CPU blur_look bright-pass.
