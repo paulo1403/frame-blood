@@ -1,0 +1,44 @@
+/// Linux live host wrappers (X11 desktop windows via c/linux_desktop.cpp).
+namespace frame_blood.linux_host
+
+pub extern service Desktop {
+    @target(os: "linux")
+    fn fb_linux_desktop_create() -> u64 = "fb_linux_desktop_create";
+    @target(os: "linux")
+    fn fb_linux_desktop_count(handle: u64) -> i32 = "fb_linux_desktop_count";
+    @target(os: "linux")
+    fn fb_linux_desktop_present(handle: u64, monitor: u32, path: [u8]) -> i32 = "fb_linux_desktop_present";
+    @target(os: "linux")
+    fn fb_linux_desktop_pump(handle: u64, timeout_ms: u32) -> i32 = "fb_linux_desktop_pump";
+    @target(os: "linux")
+    fn fb_linux_desktop_destroy(handle: u64) = "fb_linux_desktop_destroy";
+}
+
+/// Creates one override-redirect DESKTOP window per XRandR monitor. Returns 0 on failure/non-Linux.
+pub fn live_create() -> u64 needs { Desktop } {
+    if std.os.target() is .Linux { Desktop.fb_linux_desktop_create() } else { 0 }
+}
+
+/// Number of monitor windows (1 fallback if the backend reports 0).
+pub fn live_count(handle: u64) -> u64 needs { Desktop } {
+    if std.os.target() is .Linux {
+        let n = Desktop.fb_linux_desktop_count(handle)
+        if n <= 0 { 1 } else { n.to_u64() }
+    } else {
+        1
+    }
+}
+
+/// Decodes and paints `path` on `monitor` (0-based). Returns 0 on success.
+pub fn live_present(handle: u64, monitor: u32, path: str) -> i32 needs { Desktop } {
+    if std.os.target() is .Linux { Desktop.fb_linux_desktop_present(handle, monitor, path) } else { -1 }
+}
+
+/// Pumps X11 events for up to `timeout_ms`. Returns 1 while the host should keep running.
+pub fn live_pump(handle: u64, timeout_ms: u32) -> i32 needs { Desktop } {
+    if std.os.target() is .Linux { Desktop.fb_linux_desktop_pump(handle, timeout_ms) } else { 0 }
+}
+
+pub fn live_destroy(handle: u64) needs { Desktop } {
+    if std.os.target() is .Linux { Desktop.fb_linux_desktop_destroy(handle) }
+}

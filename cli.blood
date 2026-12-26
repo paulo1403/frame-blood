@@ -1,7 +1,7 @@
 /// Command-line parsing for frame-blood. Pure functions, testable in the VM.
 namespace frame_blood.cli
 
-pub const VERSION: str = "0.3.0"
+pub const VERSION: str = "0.4.0"
 
 pub enum Command {
     Help
@@ -45,11 +45,11 @@ pub fn parse(args: Vec<str>) -> Command {
 }
 
 pub fn version_text() -> str {
-    "frame-blood 0.3.0\n"
+    "frame-blood 0.4.0\n"
 }
 
 pub fn help_text() -> str {
-    "frame-blood 0.3.0 - experimental live wallpaper engine in Blood\n\nUsage:\n  frame-blood --help                    Show this help\n  frame-blood --version                 Show the version\n  frame-blood doctor                    Show the detected platform and backend\n  frame-blood apply <image>             Set a static wallpaper image\n  frame-blood live <image|folder> [--every SECONDS] [--shuffle]\n                                        Show behind desktop icons until Ctrl+C (Windows, M1/M2)\n\nM0: static images on Windows (SystemParametersInfoW) and Linux (GNOME, KDE, Sway, X11/feh).\nM1: live host window behind desktop icons on Windows.\nM2: folder playlists in live mode (--every, --shuffle).\n"
+    "frame-blood 0.4.0 - experimental live wallpaper engine in Blood\n\nUsage:\n  frame-blood --help                    Show this help\n  frame-blood --version                 Show the version\n  frame-blood doctor                    Show the detected platform and backend\n  frame-blood apply <image>             Set a static wallpaper image\n  frame-blood live <image|folder> [--every SECONDS] [--shuffle]\n                                        Show behind desktop icons until Ctrl+C (Windows; Linux X11)\n\nM0: static images on Windows (SystemParametersInfoW) and Linux (GNOME, KDE, Sway, X11/feh).\nM1: live host window behind desktop icons on Windows.\nM2: folder playlists in live mode (--every, --shuffle), multi-monitor, Linux X11 host.\n"
 }
 
 test "no arguments shows help" {
@@ -100,5 +100,6 @@ test "help mentions apply, live and options" {
     assert help_text().contains("live <image|folder>")
     assert help_text().contains("--every")
     assert help_text().contains("--shuffle")
-    assert help_text().contains("0.3.0")
+    assert help_text().contains("0.4.0")
 }
+

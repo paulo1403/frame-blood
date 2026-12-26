@@ -29,7 +29,7 @@ jobs:
           blood_bin="$(dirname "$(find /tmp/blood -maxdepth 3 -type f -name blood | head -1)")"
           echo "$blood_bin" >> "$GITHUB_PATH"
           sudo apt-get update
-          sudo apt-get install -y clang lld
+          sudo apt-get install -y clang lld libx11-dev libxrandr-dev xvfb
 
       - name: Install Blood (Windows)
         if: runner.os == 'Windows'
@@ -58,6 +58,17 @@ jobs:
       - name: Build (Linux)
         if: runner.os == 'Linux'
         run: blood build frame_blood.main -o frame-blood
+
+      - name: Smoke test live host (Linux, Xvfb)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set +e
+          timeout 3 xvfb-run -a ./frame-blood live tests/fixtures/tiny.png
+          rc=$?
+          set -e
+          echo "live exit=$rc (124 = still running after 3s, expected)"
+          test "$rc" -eq 124
 
       - name: Build (Windows)
         if: runner.os == 'Windows'

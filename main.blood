@@ -15,7 +15,7 @@ fn doctor() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     if std.os.target() is .Windows {
         out.push("os: windows\n")
         out.push("backend: SystemParametersInfoW (static images)\n")
-        out.push("live: WorkerW host window + stb_image + StretchDIBits (static images, M1)\n")
+        out.push("live: one WorkerW/DirectComposition host window per monitor (M1/M2)\n")
     } else if std.os.target() is .Linux {
         let desktop = std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? ""
         let session = std.sys.Env.var("XDG_SESSION_TYPE") ?? ""
@@ -23,7 +23,7 @@ fn doctor() -> u8 needs { std.sys.Stdio, std.sys.Env } {
         out.push("XDG_CURRENT_DESKTOP: $desktop\n")
         out.push("XDG_SESSION_TYPE: $session\n")
         out.push("backend: ${frame_blood.linux.describe(desktop, session)}\n")
-        out.push("live: not implemented on Linux yet (use apply)\n")
+        out.push("live: X11 desktop window per monitor (XRandR); Wayland not supported yet\n")
     } else {
         out.push("os: unsupported\n")
     }
@@ -82,85 +82,134 @@ fn apply_wallpaper(raw_path: str) -> u8 needs { std.sys.Fs, std.sys.Process, std
     }
 }
 
-fn run_live(raw_path: str, every_secs: u64, shuffle: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, frame_blood.win.Desktop } {
-    if std.os.target() is .Windows {
-        let exists = std.sys.Fs.exists(raw_path) ?? false
-        if !exists {
-            std.sys.Stdio.eprintln("frame-blood: path not found: $raw_path")
-            return 1
-        }
-        let path = std.path.resolve(raw_path) ?? raw_path
-        let stat = try { std.sys.Fs.lstat(path)? } catch {
-            std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("frame-blood: cannot read '$path'")
+fn live_host_windows(paths: Vec<str>, every_secs: u64) -> u8 needs { std.sys.Stdio, frame_blood.win.Desktop } {
+    let host = frame_blood.win.live_create()
+    if host == 0 {
+        std.sys.Stdio.eprintln("frame-blood: could not attach a window behind the desktop icons")
+        return 1
+    }
+    let monitors = frame_blood.win.live_count(host)
+    let idx: u64 = 0
+    let running = true
+    while running {
+        let m: u64 = 0
+        while m < monitors {
+            let pi = frame_blood.playlist.monitor_index(idx, m, paths.len())
+            let rc = frame_blood.win.live_present(host, m.to_u32(), paths[pi])
+            if rc != 0 {
+                std.sys.Stdio.eprintln("frame-blood: could not show '${paths[pi]}' on monitor ${m + 1} (error $rc)")
+                frame_blood.win.live_destroy(host)
                 return 1
             }
+            m += 1
         }
-        let is_dir = stat.kind is .Dir
-        let paths = if is_dir {
-            if every_secs == 0 {
-                std.sys.Stdio.eprintln("frame-blood: '$path' is a directory; pass --every SECONDS to rotate images")
-                return 1
-            }
-            let seed = std.perf.now_ns()
-            frame_blood.playlist.images_in_folder(path, shuffle, seed) ?? Vec.new()
+        if every_secs == 0 || paths.len() == 1 {
+            while frame_blood.win.live_pump(host, 250) != 0 { }
+            running = false
         } else {
-            let one = Vec.new()
-            one.push(path.clone())
-            one
+            let interval_ns = every_secs * 1_000_000_000
+            let start = std.perf.now_ns()
+            let waiting = true
+            while waiting {
+                if std.perf.now_ns() - start >= interval_ns {
+                    waiting = false
+                    idx = frame_blood.playlist.next_index(idx, paths.len())
+                } else if frame_blood.win.live_pump(host, 200) == 0 {
+                    waiting = false
+                    running = false
+                }
+            }
         }
-        if paths.len() == 0 {
-            std.sys.Stdio.eprintln("frame-blood: no supported images found in '$path'")
-            return 1
-        }
+    }
+    frame_blood.win.live_destroy(host)
+    0
+}
 
-        let host = frame_blood.win.live_create()
-        if host == 0 {
-            std.sys.Stdio.eprintln("frame-blood: could not attach a window behind the desktop icons")
+fn live_host_linux(paths: Vec<str>, every_secs: u64) -> u8 needs { std.sys.Stdio, frame_blood.linux_host.Desktop } {
+    let host = frame_blood.linux_host.live_create()
+    if host == 0 {
+        std.sys.Stdio.eprintln("frame-blood: could not open an X11 desktop window (X11 session required; Wayland is not supported yet)")
+        return 1
+    }
+    let monitors = frame_blood.linux_host.live_count(host)
+    let idx: u64 = 0
+    let running = true
+    while running {
+        let m: u64 = 0
+        while m < monitors {
+            let pi = frame_blood.playlist.monitor_index(idx, m, paths.len())
+            let rc = frame_blood.linux_host.live_present(host, m.to_u32(), paths[pi])
+            if rc != 0 {
+                std.sys.Stdio.eprintln("frame-blood: could not show '${paths[pi]}' on monitor ${m + 1} (error $rc)")
+                frame_blood.linux_host.live_destroy(host)
+                return 1
+            }
+            m += 1
+        }
+        if every_secs == 0 || paths.len() == 1 {
+            while frame_blood.linux_host.live_pump(host, 250) != 0 { }
+            running = false
+        } else {
+            let interval_ns = every_secs * 1_000_000_000
+            let start = std.perf.now_ns()
+            let waiting = true
+            while waiting {
+                if std.perf.now_ns() - start >= interval_ns {
+                    waiting = false
+                    idx = frame_blood.playlist.next_index(idx, paths.len())
+                } else if frame_blood.linux_host.live_pump(host, 200) == 0 {
+                    waiting = false
+                    running = false
+                }
+            }
+        }
+    }
+    frame_blood.linux_host.live_destroy(host)
+    0
+}
+
+fn run_live(raw_path: str, every_secs: u64, shuffle: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, frame_blood.win.Desktop, frame_blood.linux_host.Desktop } {
+    let exists = std.sys.Fs.exists(raw_path) ?? false
+    if !exists {
+        std.sys.Stdio.eprintln("frame-blood: path not found: $raw_path")
+        return 1
+    }
+    let path = std.path.resolve(raw_path) ?? raw_path
+    let stat = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("frame-blood: cannot read '$path'")
             return 1
         }
-        let monitors = frame_blood.win.live_count(host)
-        let idx: u64 = 0
-        let running = true
-        while running {
-            let m: u64 = 0
-            while m < monitors {
-                let pi = frame_blood.playlist.monitor_index(idx, m, paths.len())
-                let rc = frame_blood.win.live_present(host, m.to_u32(), paths[pi])
-                if rc != 0 {
-                    std.sys.Stdio.eprintln("frame-blood: could not show '${paths[pi]}' on monitor ${m + 1} (error $rc)")
-                    frame_blood.win.live_destroy(host)
-                    return 1
-                }
-                m += 1
-            }
-            if every_secs == 0 || paths.len() == 1 {
-                while frame_blood.win.live_pump(host, 250) != 0 { }
-                running = false
-            } else {
-                let interval_ns = every_secs * 1_000_000_000
-                let start = std.perf.now_ns()
-                let waiting = true
-                while waiting {
-                    if std.perf.now_ns() - start >= interval_ns {
-                        waiting = false
-                        idx = frame_blood.playlist.next_index(idx, paths.len())
-                    } else if frame_blood.win.live_pump(host, 200) == 0 {
-                        waiting = false
-                        running = false
-                    }
-                }
-            }
+    }
+    let is_dir = stat.kind is .Dir
+    let paths = if is_dir {
+        if every_secs == 0 {
+            std.sys.Stdio.eprintln("frame-blood: '$path' is a directory; pass --every SECONDS to rotate images")
+            return 1
         }
-        frame_blood.win.live_destroy(host)
-        0
+        let seed = std.perf.now_ns()
+        frame_blood.playlist.images_in_folder(path, shuffle, seed) ?? Vec.new()
     } else {
-        std.sys.Stdio.eprintln("frame-blood: live mode is Windows-only in M1/M2; use 'apply' on Linux")
+        let one = Vec.new()
+        one.push(path.clone())
+        one
+    }
+    if paths.len() == 0 {
+        std.sys.Stdio.eprintln("frame-blood: no supported images found in '$path'")
+        return 1
+    }
+
+    if std.os.target() is .Windows {
+        live_host_windows(paths, every_secs)
+    } else if std.os.target() is .Linux {
+        live_host_linux(paths, every_secs)
+    } else {
+        std.sys.Stdio.eprintln("frame-blood: live mode supports Windows and Linux only")
         1
     }
 }
 
-fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, frame_blood.win.User32, frame_blood.win.Desktop } {
+fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, frame_blood.win.User32, frame_blood.win.Desktop, frame_blood.linux_host.Desktop } {
     match frame_blood.cli.parse(args) {
         .Help => write_line(frame_blood.cli.help_text())
         .Version => write_line(frame_blood.cli.version_text())
@@ -178,7 +227,9 @@ fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     provide { frame_blood.win.User32 } {
         provide { frame_blood.win.Desktop } {
-            dispatch(std.os.args())
+            provide { frame_blood.linux_host.Desktop } {
+                dispatch(std.os.args())
+            }
         }
     }
 }
