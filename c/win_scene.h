@@ -75,6 +75,8 @@
  *     the blur, additive halo and sharp layer.
  *   - M3.2z pixelate: block-centre snapping pass (CPU fb_pixelate, GPU ps_pixelate using
  *     cb_blur block size) between the blur-target render and composite.
+ *   - M3.3a chromatic aberration: radial R/B channel split pass (CPU fb_chroma bilinear
+ *     sampling, GPU ps_chroma with strength in cb_blur) on the blur targets.
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes

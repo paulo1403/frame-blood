@@ -210,6 +210,13 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 42: M3.3a Chromatic Aberration (0.41.0)
+
+- [x] ChromaticAberration kind/token/parse (strength); LayerLook chroma fields; fb_layer_look case; CPU fb_chroma + compose loop path.
+- [x] GPU ps_chroma shader/cbuffer pass + DrawItem chroma fields + prepare/open handling.
+- [x] Fixture tools/make_chroma_fixture.ps1 + tests/fixtures/we-chroma selftest -199..-202; we-scene fx-chroma for GPU-vs-CPU.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smoke; docs+version 0.41.0; commit+push+CI.
+
 ### Task 41: M3.2z Pixelate (0.40.0)
 
 - [x] Pixelate kind/token/parse (scale vector → block px); LayerLook pixel fields; fb_layer_look case; CPU fb_pixelate + compose loop path.

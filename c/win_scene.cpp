@@ -1804,7 +1804,7 @@ struct PropScript {
  * Built-in stock effect names recognised by path (effects/<kind>/effect.json) or by the
  * project-local effect definition/material text. Parameters are read from every pass's
  * constantshadervalues with the editor's ui_editor_properties_* uniforms. */
-enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19 };
+enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20 };
 
 constexpr double kBlurPxPerScale = 8.0;
 constexpr int kMaxBlurRadiusPx = 64;
@@ -1857,6 +1857,8 @@ struct LayerEffect {
     double glow_threshold = 0.5;           /* Bloom: bright-pass luma threshold (0..1) */
     /* M3.2z pixelate */
     double pixel_x = 1.0, pixel_y = 1.0;   /* Pixelate: block size = round(scale * 8) pixels */
+    /* M3.3a chromatic aberration */
+    double chroma_strength = 0.0;          /* radial R/B shift factor (0..0.5 of pixel distance) */
     /* M3.2b timelines on effect parameters (c0..) sampled at the scene clock */
     Timeline anim_color, anim_alpha, anim_brightness, anim_speed, anim_repeat, anim_blur;
     /* M3.2t timelines/scripts for the color effects */
@@ -4528,6 +4530,8 @@ static int fb_effect_kind_token(const std::string &text) {
     if (l.find("glow") != std::string::npos) return (int)EffectKind::Glow;
     if (l.find("bloom") != std::string::npos) return (int)EffectKind::Bloom;
     if (l.find("pixelate") != std::string::npos) return (int)EffectKind::Pixelate;
+    if (l.find("chromatic") != std::string::npos || l.find("aberration") != std::string::npos)
+        return (int)EffectKind::ChromaticAberration;
     return -1;
 }
 
@@ -4852,6 +4856,12 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, const std::st
             get_vec("ui_editor_properties_scale", sc, 2);
             le.pixel_x = std::clamp(std::fabs(sc[0]), 0.0, 8.0);
             le.pixel_y = std::clamp(std::fabs(sc[1]), 0.0, 8.0);
+            break;
+        }
+        case EffectKind::ChromaticAberration: {
+            double s = get_num("ui_editor_properties_strength", -1.0);
+            if (s < 0.0) s = get_num("ui_editor_properties_amount", 0.2);
+            le.chroma_strength = std::clamp(std::isfinite(s) ? s : 0.2, 0.0, 0.5);
             break;
         }
         }
@@ -7082,6 +7092,7 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             if (ef.kind == EffectKind::Bloom && (ef.glow_x > 1e-9 || ef.glow_y > 1e-9 || ef.glow_intensity > 1e-9))
                 has_blur = true;
             if (ef.kind == EffectKind::Pixelate && (ef.pixel_x > 1e-9 || ef.pixel_y > 1e-9)) has_blur = true;
+            if (ef.kind == EffectKind::ChromaticAberration && ef.chroma_strength > 1e-9) has_blur = true;
             auto animating = [](const Timeline &tl) { return tl.any() && !tl.paused; };
             if (animating(ef.anim_color) || animating(ef.anim_alpha) || animating(ef.anim_brightness) ||
                 animating(ef.anim_speed) || animating(ef.anim_repeat) || animating(ef.anim_blur) ||
@@ -7312,6 +7323,9 @@ struct LayerLook {
     /* M3.2z pixelate: snap each output pixel to its block-centre source pixel */
     bool pixelate = false;
     int pixel_bx = 1, pixel_by = 1;
+    /* M3.3a chromatic aberration: radial RGB channel split */
+    bool chroma = false;
+    double chroma_strength = 0.0;
 };
 
 static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook &lk) {
@@ -7677,6 +7691,11 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
             lk.pixel_by = by;
             break;
         }
+        case EffectKind::ChromaticAberration: {
+            lk.chroma = ef.chroma_strength > 0.0;
+            lk.chroma_strength = std::clamp(ef.chroma_strength, 0.0, 0.5);
+            break;
+        }
         }
     }
 }
@@ -7769,6 +7788,42 @@ static void fb_pixelate(const float *src, float *dst, int w, int h, int bx, int 
             const int sx = std::min((x / bx) * bx + bx / 2, w - 1);
             memcpy(dst + ((size_t)y * (size_t)w + (size_t)x) * 4, src + ((size_t)sy * (size_t)w + (size_t)sx) * 4,
                    4 * sizeof(float));
+        }
+    }
+}
+
+/* M3.3a chromatic aberration: sample R shifted radially outwards and B inwards by
+ * (pixel - centre) * strength with bilinear clamp (matching GPU linear clamp sampling);
+ * G stays at the pixel centre; alpha = max of the three sampled alphas. */
+static void fb_chroma(const float *src, float *dst, int w, int h, double strength) {
+    auto samp = [&](double fx, double fy, double out[4]) {
+        fx = std::clamp(fx, 0.0, (double)(w - 1));
+        fy = std::clamp(fy, 0.0, (double)(h - 1));
+        const int x0 = (int)std::floor(fx), y0 = (int)std::floor(fy);
+        const int x1 = std::min(x0 + 1, w - 1), y1 = std::min(y0 + 1, h - 1);
+        const double wx = fx - (double)x0, wy = fy - (double)y0;
+        const float *p00 = src + ((size_t)y0 * (size_t)w + (size_t)x0) * 4;
+        const float *p10 = src + ((size_t)y0 * (size_t)w + (size_t)x1) * 4;
+        const float *p01 = src + ((size_t)y1 * (size_t)w + (size_t)x0) * 4;
+        const float *p11 = src + ((size_t)y1 * (size_t)w + (size_t)x1) * 4;
+        const double w00 = (1.0 - wx) * (1.0 - wy), w10 = wx * (1.0 - wy);
+        const double w01 = (1.0 - wx) * wy, w11 = wx * wy;
+        for (int ch = 0; ch < 4; ch++)
+            out[ch] = p00[ch] * w00 + p10[ch] * w10 + p01[ch] * w01 + p11[ch] * w11;
+    };
+    const double cx = (double)(w - 1) * 0.5, cy = (double)(h - 1) * 0.5;
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            const double dx = ((double)x - cx) * strength, dy = ((double)y - cy) * strength;
+            double sr[4], sg[4], sb[4];
+            samp((double)x + dx, (double)y + dy, sr);
+            samp((double)x, (double)y, sg);
+            samp((double)x - dx, (double)y - dy, sb);
+            float *d = dst + ((size_t)y * (size_t)w + (size_t)x) * 4;
+            d[0] = (float)sr[0];
+            d[1] = (float)sg[1];
+            d[2] = (float)sb[2];
+            d[3] = (float)std::max(sr[3], std::max(sg[3], sb[3]));
         }
     }
 }
@@ -8304,7 +8359,8 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
             }
         }
         const bool do_px = look.pixelate && (look.pixel_bx > 1 || look.pixel_by > 1);
-        if (brx == 0 && bry == 0 && bdir == 0 && !look.glow && !do_px) {
+        const bool do_chroma = look.chroma && look.chroma_strength > 0.0;
+        if (brx == 0 && bry == 0 && bdir == 0 && !look.glow && !do_px && !do_chroma) {
             raster_layer(L, canvas.data(), look);
             continue;
         }
@@ -8323,6 +8379,9 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
         const float *result = nullptr;
         if (do_px) {
             fb_pixelate(sc.blur_a.data(), sc.blur_b.data(), ow, oh, look.pixel_bx, look.pixel_by);
+            result = sc.blur_b.data();
+        } else if (do_chroma) {
+            fb_chroma(sc.blur_a.data(), sc.blur_b.data(), ow, oh, look.chroma_strength);
             result = sc.blur_b.data();
         } else if (bdir > 0) {
             fb_dir_blur(sc.blur_a.data(), sc.blur_b.data(), ow, oh, bdx, bdy, bdir);
@@ -10762,6 +10821,50 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -195;
             }
         }
+        /* M3.3a Chromatic Aberration: radial R/B channel split on a white bar. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-chroma";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "ignored") != nullptr || strstr(diag, "unsupported") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -199;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -199;
+                }
+                /* interior col 49: R/B samples land outside the 4px bar, G stays -> pure green. */
+                if (!(at(49, 18, 1) > 230 && at(49, 18, 2) < 40 && at(49, 18, 0) < 40)) {
+                    fb_win_scene_close(fx);
+                    return -200;
+                }
+                /* left fringe col 47: R shifted into the bar -> red; right fringe col 52: B shifted
+                 * back into the bar edge -> blue. */
+                if (!(at(47, 18, 2) > 220 && at(47, 18, 1) < 40 && at(47, 18, 0) < 40)) {
+                    fb_win_scene_close(fx);
+                    return -201;
+                }
+                if (!(at(52, 18, 0) > 200 && at(52, 18, 2) < 40 && at(52, 18, 1) < 40)) {
+                    fb_win_scene_close(fx);
+                    return -201;
+                }
+                /* far from the bar the chroma buffer is empty -> clear background stays. */
+                if (at(30, 18, 2) > 45 || at(30, 18, 1) > 70 || at(30, 18, 0) > 100) {
+                    fb_win_scene_close(fx);
+                    return -202;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -199;
+            }
+        }
         return 0;
     }
     return 0;
@@ -10780,6 +10883,7 @@ struct FbGpu {
     ID3D11PixelShader *ps = nullptr;
     ID3D11PixelShader *ps_blur = nullptr; /* M3.2d separable box blur (one direction per pass) */
     ID3D11PixelShader *ps_pixelate = nullptr; /* M3.2z pixelate block snap pass */
+    ID3D11PixelShader *ps_chroma = nullptr;   /* M3.3a radial RGB channel split pass */
     ID3D11InputLayout *layout = nullptr;
     ID3D11BlendState *blend = nullptr;
     ID3D11BlendState *blend_add = nullptr; /* additive particle blending (ONE, ONE) */
@@ -10881,6 +10985,20 @@ const char kFbGpuPixelatePS[] =
     "    return tex0.Sample(smp0, (float2(c) + 0.5) / float2((float)tw, (float)th));\n"
     "}\n";
 
+/* M3.3a chromatic aberration: radial R/B shift around uv (0.5,0.5), bilinear clamp sampling. */
+const char kFbGpuChromaPS[] =
+    "cbuffer ChromaParams : register(b0) { float strength; float pad1; float pad2; float pad3; };\n"
+    "Texture2D tex0 : register(t0);\n"
+    "SamplerState smp0 : register(s0);\n"
+    "struct PSIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 col : COLOR0; };\n"
+    "float4 main(PSIn i) : SV_Target {\n"
+    "    float2 d = i.uv - float2(0.5, 0.5);\n"
+    "    float4 g = tex0.Sample(smp0, i.uv);\n"
+    "    float4 r = tex0.Sample(smp0, i.uv + d * strength);\n"
+    "    float4 b = tex0.Sample(smp0, i.uv - d * strength);\n"
+    "    return float4(r.r, g.g, b.b, max(r.a, max(g.a, b.a)));\n"
+    "}\n";
+
 static void fb_gpu_blur_release(FbGpu *g) {
     if (!g) return;
     if (g->blur_srv_a) g->blur_srv_a->Release();
@@ -10903,6 +11021,7 @@ static void fb_gpu_destroy(FbGpu *g) {
     if (g->cb_color) g->cb_color->Release();
     if (g->ps_blur) g->ps_blur->Release();
     if (g->ps_pixelate) g->ps_pixelate->Release();
+    if (g->ps_chroma) g->ps_chroma->Release();
     if (g->blend_none) g->blend_none->Release();
     if (g->vb) g->vb->Release();
     for (auto &kv : g->srvs)
@@ -11185,6 +11304,25 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
             d.add("CreatePixelShader (pixelate) failed (0x%08lx)", (unsigned long)hr);
             return fail(-3);
         }
+        /* M3.3a chromatic aberration pixel shader. */
+        hr = D3DCompile(kFbGpuChromaPS, sizeof(kFbGpuChromaPS) - 1, "fb_scene_chroma_ps", nullptr, nullptr,
+                        "main", "ps_4_0", 0, 0, &psb, &errb);
+        if (FAILED(hr) || !psb) {
+            const char *msg = errb ? reinterpret_cast<const char *>(errb->GetBufferPointer()) : "unknown error";
+            d.add("chroma pixel shader compile failed (0x%08lx): %.300s", (unsigned long)hr, msg);
+            return fail(-2);
+        }
+        if (errb) {
+            errb->Release();
+            errb = nullptr;
+        }
+        hr = dev->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, &g->ps_chroma);
+        psb->Release();
+        psb = nullptr;
+        if (FAILED(hr) || !g->ps_chroma) {
+            d.add("CreatePixelShader (chroma) failed (0x%08lx)", (unsigned long)hr);
+            return fail(-3);
+        }
 
         D3D11_BLEND_DESC bd = {};
         bd.AlphaToCoverageEnable = FALSE;
@@ -11305,6 +11443,13 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
                         const int by = std::clamp((int)std::llround(std::clamp(ef.pixel_y, 0.0, 8.0) * kBlurPxPerScale),
                                                   1, kMaxBlurRadiusPx);
                         if (bx > 1 || by > 1) {
+                            blur_quads++;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (ef.kind == EffectKind::ChromaticAberration) {
+                        if (ef.chroma_strength > 0.0) {
                             blur_quads++;
                             break;
                         }
@@ -11438,6 +11583,8 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         float bright_threshold = 0.5f;
         bool pixelate = false; /* M3.2z pixelate between the layer render and composite */
         int px_bx = 1, px_by = 1;
+        bool chroma = false; /* M3.3a radial chromatic aberration pass */
+        float chroma_strength = 0.0f;
     };
     try {
         fb_build_eval(*scene);
@@ -11757,11 +11904,12 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 }
             }
             const bool do_px = look.pixelate && (look.pixel_bx > 1 || look.pixel_by > 1);
+            const bool do_chroma = look.chroma && look.chroma_strength > 0.0;
             items.push_back({cursor, srv, point, look.has_scroll, 0,
-                             dir_blur || brx > 0 || bry > 0 || look.glow || do_px, brx, bry, 0, look.xf, look.post,
-                             dir_blur, dir_x, dir_y, dir_r, look.glow, (float)look.glow_intensity,
-                             look.glow_bright_pass, (float)look.glow_threshold, do_px, look.pixel_bx,
-                             look.pixel_by});
+                             dir_blur || brx > 0 || bry > 0 || look.glow || do_px || do_chroma, brx, bry, 0, look.xf,
+                             look.post, dir_blur, dir_x, dir_y, dir_r, look.glow, (float)look.glow_intensity,
+                             look.glow_bright_pass, (float)look.glow_threshold, do_px, look.pixel_bx, look.pixel_by,
+                             do_chroma, (float)look.chroma_strength});
             cursor += 6;
         }
         /* M3.2d: one fullscreen composite quad per blur layer (white, UV 0..1 top-left). */
@@ -11876,6 +12024,22 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                     ctx->Draw(6, it.comp);
                     ID3D11ShaderResourceView *ns_px = nullptr;
                     ctx->PSSetShaderResources(0, 1, &ns_px);
+                    src_a = false;
+                } else if (it.chroma) {
+                    ctx->PSSetShader(g->ps_chroma, nullptr, 0);
+                    D3D11_MAPPED_SUBRESOURCE ccm = {};
+                    if (FAILED(ctx->Map(g->cb_blur, 0, D3D11_MAP_WRITE_DISCARD, 0, &ccm)) || !ccm.pData) return -5;
+                    const float cp[4] = {it.chroma_strength, 0.0f, 0.0f, 0.0f};
+                    memcpy(ccm.pData, cp, sizeof(cp));
+                    ctx->Unmap(g->cb_blur, 0);
+                    ctx->PSSetConstantBuffers(0, 1, &g->cb_blur);
+                    ctx->PSSetSamplers(0, 1, &clamp_s);
+                    ctx->OMSetRenderTargets(1, &g->blur_rtv_b, nullptr);
+                    ID3D11ShaderResourceView *csrv_a = g->blur_srv_a;
+                    ctx->PSSetShaderResources(0, 1, &csrv_a);
+                    ctx->Draw(6, it.comp);
+                    ID3D11ShaderResourceView *ns_ch = nullptr;
+                    ctx->PSSetShaderResources(0, 1, &ns_ch);
                     src_a = false;
                 } else {
                     ctx->PSSetShader(g->ps_blur, nullptr, 0);

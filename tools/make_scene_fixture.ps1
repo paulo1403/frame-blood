@@ -281,7 +281,9 @@ $sceneJson = @'
     { "id": 26, "name": "fx-bloom", "solid": true, "origin": "58 24 0", "size": "4 4", "color": "0.9 0.9 0.9", "alpha": 1.0, "visible": true,
       "effects": [ { "file": "effects/bloom/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_scale": "1 1", "ui_editor_properties_intensity": 0.7, "ui_editor_properties_threshold": 0.5 } } ] } ] },
     { "id": 27, "name": "fx-pixel", "image": "models/checker.json", "origin": "48 8 0", "size": "16 8", "visible": true,
-      "effects": [ { "file": "effects/pixelate/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_scale": "1 1" } } ] } ] }
+      "effects": [ { "file": "effects/pixelate/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_scale": "1 1" } } ] } ] },
+    { "id": 28, "name": "fx-chroma", "solid": true, "origin": "34 26 0", "size": "4 4", "color": "1 1 1", "alpha": 1.0, "visible": true,
+      "effects": [ { "file": "effects/chromaticaberration/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_strength": 0.2 } } ] } ] }
   ]
 }
 '@

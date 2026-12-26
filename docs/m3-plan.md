@@ -243,6 +243,9 @@ deferred (`docs/linux-status.md`).
 - **M3.2z Pixelate (DONE, 0.40.0)**: block-centre snapping pass on the blur targets
   (scale params → block px), CPU fb_pixelate + GPU ps_pixelate/cb_blur; fixture we-pixel
   (-195..-198) and we-scene fx-pixel (GPU compare).
+- **M3.3a Chromatic Aberration (DONE, 0.41.0)**: radial R/B channel split pass on the blur
+  targets (strength param), bilinear clamp sampling CPU fb_chroma + GPU ps_chroma; fixture
+  we-chroma (-199..-202) and we-scene fx-chroma (GPU compare).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
   user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
   SceneScript (embedded QuickJS; property scripts, mouse/time/audio input); puppet `.mdl`
