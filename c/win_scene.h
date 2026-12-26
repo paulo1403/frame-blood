@@ -101,6 +101,8 @@
  *     reference interpreter for the CPU compositor.
  *   - M3.4b animated shader uniforms: constantshadervalues entries may bind timelines or
  *     SceneScript to shader uniforms (evaluated per frame for CPU reference and GPU cbuffer).
+ *   - M3.4c shader chains: effect passes chain (pass N reads pass N-1 output as its primary
+ *     sampler2D) and may bind up to 3 extra textures via passes[].textures.
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes

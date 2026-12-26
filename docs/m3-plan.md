@@ -277,6 +277,9 @@ deferred (`docs/linux-status.md`).
 - **M3.4b animated shader uniforms (DONE, 0.49.0)**: timeline + SceneScript bindings on
   custom shader uniforms (evaluated per frame in LayerLook, CPU+GPU upload, dynamic scene
   flag); fixture we-shaderanim (-249..-252) and GPU-vs-CPU animated compare (-54..-58).
+- **M3.4c multi-pass + multi-texture shader chains (DONE, 0.50.0)**: passes chained
+  (pass N reads pass N-1 output), up to 4 sampler2D uniforms with extra textures from
+  passes[].textures; fixture we-shaderchain (-253..-255) and GPU-vs-CPU compare (-59..-63).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

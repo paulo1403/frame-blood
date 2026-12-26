@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "chain", "solid": true, "origin": "32 18 0", "size": "12 6", "color": "0.8 0.4 0.2", "alpha": 1.0, "visible": true,
+      "effects": [ { "file": "effects/fxchain/effect.json", "passes": [
+        { "constantshadervalues": { "u_Gain": 1.5 } },
+        { "constantshadervalues": { "u_Mix": 0.5 } }
+      ] } ] }
+  ]
+}

@@ -1901,8 +1901,8 @@ struct LayerEffect {
     double pixel_x = 1.0, pixel_y = 1.0;   /* Pixelate: block size = round(scale * 8) pixels */
     /* M3.3a chromatic aberration */
     double chroma_strength = 0.0;          /* radial R/B shift factor (0..0.5 of pixel distance) */
-    /* M3.4a clean-room custom post-effect shader (GLSL subset translated to HLSL + CPU eval) */
-    std::shared_ptr<ShaderFx> shader;
+    /* M3.4a/c clean-room custom post-effect shader chain (GLSL subset translated to HLSL + CPU eval) */
+    std::vector<std::shared_ptr<ShaderFx>> shader_passes;
     /* M3.2b timelines on effect parameters (c0..) sampled at the scene clock */
     Timeline anim_color, anim_alpha, anim_brightness, anim_speed, anim_repeat, anim_blur;
     /* M3.2t timelines/scripts for the color effects */
@@ -5778,8 +5778,8 @@ struct GlslUniformDecl {
     int comps = 1;
 };
 struct GlslProgram {
-    bool has_sampler = false;
-    std::string sampler_name;
+    std::vector<std::string> samplers; /* M3.4c: sampler2D uniform names in declaration order */
+    std::map<std::string, int> sampler_index;
     std::vector<GlslUniformDecl> uniforms;
     std::vector<std::pair<std::string, std::string>> varyings; /* (type, name) */
     std::vector<GlslStmtP> body;
@@ -5791,12 +5791,17 @@ struct ShaderUniform {
     Timeline anim;   /* M3.4b optional timeline on the uniform value (c0..) */
     PropScript script; /* M3.4b optional SceneScript binding returning the value */
 };
+struct ShaderExtraTex {
+    std::string sampler;          /* sampler2D uniform name (e.g. g_Texture1) */
+    std::shared_ptr<Texture> tex; /* extra texture bound to that sampler */
+};
 struct ShaderFx {
     bool valid = false;
     std::string hlsl;
-    std::string sampler_name;
+    std::string sampler_name; /* primary sampler (first declared) = layer / previous pass */
     std::vector<ShaderUniform> uniforms;
     std::shared_ptr<GlslProgram> prog;
+    std::vector<ShaderExtraTex> extra_tex; /* M3.4c extra sampler textures */
 };
 
 static int glsl_type_comps(const std::string &t) {
@@ -6159,8 +6164,12 @@ static bool glsl_parse(const std::string &src, GlslProgram &prog, std::string &e
             const std::string name = p.cur().s;
             p.pos++;
             if (type == "sampler2D") {
-                prog.has_sampler = true;
-                prog.sampler_name = name;
+                if (prog.samplers.size() >= 4) {
+                    err = "too many sampler2D uniforms (max 4)";
+                    return false;
+                }
+                prog.sampler_index[name] = (int)prog.samplers.size();
+                prog.samplers.push_back(name);
             } else {
                 const int comps = glsl_type_comps(type);
                 if (comps < 0 || comps == 1 && (type == "int" || type == "bool")) {
@@ -6216,7 +6225,7 @@ static bool glsl_parse(const std::string &src, GlslProgram &prog, std::string &e
     return true;
 }
 
-static void glsl_emit_expr(const GlslExpr &e, std::string &out) {
+static void glsl_emit_expr(const GlslExpr &e, std::string &out, const GlslProgram *prog) {
     switch (e.kind) {
     case GlslExpr::Num: {
         char b[48];
@@ -6227,39 +6236,39 @@ static void glsl_emit_expr(const GlslExpr &e, std::string &out) {
     }
     case GlslExpr::Ident: out += (e.s == "gl_FragColor" ? "fb_out" : e.s); break;
     case GlslExpr::Member:
-        glsl_emit_expr(*e.args[0], out);
+        glsl_emit_expr(*e.args[0], out, prog);
         out += '.';
         out += e.s;
         break;
     case GlslExpr::Unary:
         out += e.s;
         out += '(';
-        glsl_emit_expr(*e.args[0], out);
+        glsl_emit_expr(*e.args[0], out, prog);
         out += ')';
         break;
     case GlslExpr::Binary:
         out += '(';
-        glsl_emit_expr(*e.args[0], out);
+        glsl_emit_expr(*e.args[0], out, prog);
         out += ' ';
         out += e.s;
         out += ' ';
-        glsl_emit_expr(*e.args[1], out);
+        glsl_emit_expr(*e.args[1], out, prog);
         out += ')';
         break;
     case GlslExpr::Ternary:
         out += '(';
-        glsl_emit_expr(*e.args[0], out);
+        glsl_emit_expr(*e.args[0], out, prog);
         out += " ? ";
-        glsl_emit_expr(*e.args[1], out);
+        glsl_emit_expr(*e.args[1], out, prog);
         out += " : ";
-        glsl_emit_expr(*e.args[2], out);
+        glsl_emit_expr(*e.args[2], out, prog);
         out += ')';
         break;
     case GlslExpr::Call: {
         if (e.s == "texture2D" && e.args.size() >= 2 && e.args[0]->kind == GlslExpr::Ident) {
             out += e.args[0]->s;
             out += ".Sample(smp0, ";
-            glsl_emit_expr(*e.args[1], out);
+            glsl_emit_expr(*e.args[1], out, prog);
             out += ')';
             break;
         }
@@ -6270,7 +6279,7 @@ static void glsl_emit_expr(const GlslExpr &e, std::string &out) {
             out += "((";
             out += ht;
             out += ")(";
-            glsl_emit_expr(*e.args[0], out);
+            glsl_emit_expr(*e.args[0], out, prog);
             out += "))";
             break;
         }
@@ -6284,7 +6293,7 @@ static void glsl_emit_expr(const GlslExpr &e, std::string &out) {
         out += '(';
         for (size_t i = 0; i < e.args.size(); i++) {
             if (i) out += ", ";
-            glsl_emit_expr(*e.args[i], out);
+            glsl_emit_expr(*e.args[i], out, prog);
         }
         out += ')';
         break;
@@ -6292,36 +6301,37 @@ static void glsl_emit_expr(const GlslExpr &e, std::string &out) {
     }
 }
 
-static void glsl_emit_stmt(const GlslStmt &st, std::string &out, const std::string &ind) {
+static void glsl_emit_stmt(const GlslStmt &st, std::string &out, const std::string &ind,
+                           const GlslProgram *prog) {
     switch (st.kind) {
     case GlslStmt::Decl:
         out += ind + glsl_hlsl_type(st.type) + " " + st.name;
         if (st.expr) {
             out += " = ";
-            glsl_emit_expr(*st.expr, out);
+            glsl_emit_expr(*st.expr, out, prog);
         }
         out += ";\n";
         break;
     case GlslStmt::Assign:
         out += ind + (st.name == "gl_FragColor" ? "fb_out" : st.name) + " " + st.op + " ";
-        glsl_emit_expr(*st.expr, out);
+        glsl_emit_expr(*st.expr, out, prog);
         out += ";\n";
         break;
     case GlslStmt::Return:
         out += ind + "return ";
-        if (st.expr) glsl_emit_expr(*st.expr, out);
+        if (st.expr) glsl_emit_expr(*st.expr, out, prog);
         else out += "fb_out";
         out += ";\n";
         break;
     case GlslStmt::If: {
         out += ind + "if (";
-        glsl_emit_expr(*st.expr, out);
+        glsl_emit_expr(*st.expr, out, prog);
         out += ") {\n";
-        for (const auto &s : st.a) glsl_emit_stmt(*s, out, ind + "    ");
+        for (const auto &s : st.a) glsl_emit_stmt(*s, out, ind + "    ", prog);
         out += ind + "}";
         if (!st.b.empty()) {
             out += " else {\n";
-            for (const auto &s : st.b) glsl_emit_stmt(*s, out, ind + "    ");
+            for (const auto &s : st.b) glsl_emit_stmt(*s, out, ind + "    ", prog);
             out += ind + "}";
         }
         out += "\n";
@@ -6329,7 +6339,7 @@ static void glsl_emit_stmt(const GlslStmt &st, std::string &out, const std::stri
     }
     case GlslStmt::Block:
         out += ind + "{\n";
-        for (const auto &s : st.a) glsl_emit_stmt(*s, out, ind + "    ");
+        for (const auto &s : st.a) glsl_emit_stmt(*s, out, ind + "    ", prog);
         out += ind + "}\n";
         break;
     }
@@ -6338,7 +6348,7 @@ static void glsl_emit_stmt(const GlslStmt &st, std::string &out, const std::stri
 static bool glsl_compile_shaderfx(const std::string &src, ShaderFx &fx, std::string &err) {
     GlslProgram prog;
     if (!glsl_parse(src, prog, err)) return false;
-    if (!prog.has_sampler) {
+    if (prog.samplers.empty()) {
         err = "missing uniform sampler2D";
         return false;
     }
@@ -6347,7 +6357,7 @@ static bool glsl_compile_shaderfx(const std::string &src, ShaderFx &fx, std::str
         return false;
     }
     ShaderFx out;
-    out.sampler_name = prog.sampler_name;
+    out.sampler_name = prog.samplers[0];
     for (const auto &u : prog.uniforms) {
         ShaderUniform su;
         su.name = u.name;
@@ -6358,7 +6368,10 @@ static bool glsl_compile_shaderfx(const std::string &src, ShaderFx &fx, std::str
     h += "cbuffer ShaderParams : register(b0) {\n";
     for (size_t i = 0; i < out.uniforms.size(); i++) h += "    float4 shu" + std::to_string(i) + ";\n";
     h += "};\n";
-    h += "Texture2D " + out.sampler_name + " : register(t0);\n";
+    if (!prog.samplers.empty()) {
+        for (size_t i = 0; i < prog.samplers.size(); i++)
+            h += "Texture2D " + prog.samplers[i] + " : register(t" + std::to_string(i) + ");\n";
+    }
     h += "SamplerState smp0 : register(s0);\n";
     h += "struct PSIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 col : COLOR0; };\n";
     h += "float4 main(PSIn i) : SV_Target {\n";
@@ -6370,7 +6383,7 @@ static bool glsl_compile_shaderfx(const std::string &src, ShaderFx &fx, std::str
         h += "    " + type + " " + u.name + " = shu" + std::to_string(i) + sw + ";\n";
     }
     h += "    float4 fb_out = float4(0.0, 0.0, 0.0, 0.0);\n";
-    for (const auto &st : prog.body) glsl_emit_stmt(*st, h, "    ");
+    for (const auto &st : prog.body) glsl_emit_stmt(*st, h, "    ", &prog);
     h += "    return fb_out;\n}\n";
     out.hlsl = h;
     out.prog = std::make_shared<GlslProgram>(std::move(prog));
@@ -6444,24 +6457,45 @@ static GlslVal glsl_construct(int n, const std::vector<GlslVal> &args) {
     for (int i = k; i < n; i++) r.v[i] = k > 0 ? r.v[k - 1] : 0.0f;
     return r;
 }
+struct GlslSampler {
+    const float *f = nullptr; /* float RGBA source (layer/pass buffer) */
+    int fw = 0, fh = 0;
+    const uint8_t *u8 = nullptr; /* byte RGBA extra texture */
+    int uw = 0, uh = 0;
+};
 struct GlslEvalEnv {
     std::map<std::string, GlslVal> vars;
-    const float *tex = nullptr;
-    int w = 0, h = 0;
+    std::map<std::string, GlslSampler> samplers; /* M3.4c: sampler2D name -> bound texture */
 };
-static GlslVal glsl_sample_tex(const float *tex, int w, int h, float u, float v) {
+static GlslVal glsl_sample_sampler(const GlslSampler &s, float u, float v) {
     GlslVal r;
     r.n = 4;
-    if (!tex || w <= 0 || h <= 0) return r;
-    const float x = std::clamp(u * (float)w - 0.5f, 0.0f, (float)(w - 1));
-    const float y = std::clamp(v * (float)h - 0.5f, 0.0f, (float)(h - 1));
-    const int x0 = (int)std::floor(x), y0 = (int)std::floor(y);
-    const int x1 = std::min(x0 + 1, w - 1), y1 = std::min(y0 + 1, h - 1);
-    const float fx = x - (float)x0, fy = y - (float)y0;
-    for (int c = 0; c < 4; c++) {
-        const float a = tex[((size_t)y0 * w + x0) * 4 + c] * (1 - fx) + tex[((size_t)y0 * w + x1) * 4 + c] * fx;
-        const float b = tex[((size_t)y1 * w + x0) * 4 + c] * (1 - fx) + tex[((size_t)y1 * w + x1) * 4 + c] * fx;
-        r.v[c] = a * (1 - fy) + b * fy;
+    if (s.f && s.fw > 0 && s.fh > 0) {
+        const float x = std::clamp(u * (float)s.fw - 0.5f, 0.0f, (float)(s.fw - 1));
+        const float y = std::clamp(v * (float)s.fh - 0.5f, 0.0f, (float)(s.fh - 1));
+        const int x0 = (int)std::floor(x), y0 = (int)std::floor(y);
+        const int x1 = std::min(x0 + 1, s.fw - 1), y1 = std::min(y0 + 1, s.fh - 1);
+        const float fx = x - (float)x0, fy = y - (float)y0;
+        for (int c = 0; c < 4; c++) {
+            const float a = s.f[((size_t)y0 * s.fw + x0) * 4 + c] * (1 - fx) +
+                            s.f[((size_t)y0 * s.fw + x1) * 4 + c] * fx;
+            const float b = s.f[((size_t)y1 * s.fw + x0) * 4 + c] * (1 - fx) +
+                            s.f[((size_t)y1 * s.fw + x1) * 4 + c] * fx;
+            r.v[c] = a * (1 - fy) + b * fy;
+        }
+    } else if (s.u8 && s.uw > 0 && s.uh > 0) {
+        const float x = std::clamp(u * (float)s.uw - 0.5f, 0.0f, (float)(s.uw - 1));
+        const float y = std::clamp(v * (float)s.uh - 0.5f, 0.0f, (float)(s.uh - 1));
+        const int x0 = (int)std::floor(x), y0 = (int)std::floor(y);
+        const int x1 = std::min(x0 + 1, s.uw - 1), y1 = std::min(y0 + 1, s.uh - 1);
+        const float fx = x - (float)x0, fy = y - (float)y0;
+        for (int c = 0; c < 4; c++) {
+            const float a = s.u8[((size_t)y0 * s.uw + x0) * 4 + c] * (1 - fx) +
+                            s.u8[((size_t)y0 * s.uw + x1) * 4 + c] * fx;
+            const float b = s.u8[((size_t)y1 * s.uw + x0) * 4 + c] * (1 - fx) +
+                            s.u8[((size_t)y1 * s.uw + x1) * 4 + c] * fx;
+            r.v[c] = (a * (1 - fy) + b * fy) / 255.0f;
+        }
     }
     return r;
 }
@@ -6572,7 +6606,14 @@ static bool glsl_eval_expr(const GlslExpr &e, GlslEvalEnv &env, GlslVal &out) {
             if (e.args.size() < 2) return false;
             GlslVal uv;
             if (!glsl_eval_expr(*e.args[1], env, uv)) return false;
-            out = glsl_sample_tex(env.tex, env.w, env.h, uv.v[0], uv.n > 1 ? uv.v[1] : 0.0f);
+            const std::string sname = e.args[0]->kind == GlslExpr::Ident ? e.args[0]->s : std::string();
+            auto sit = env.samplers.find(sname);
+            if (sit == env.samplers.end()) {
+                out = GlslVal();
+                out.n = 4;
+                return true;
+            }
+            out = glsl_sample_sampler(sit->second, uv.v[0], uv.n > 1 ? uv.v[1] : 0.0f);
             return true;
         }
         std::vector<GlslVal> a;
@@ -6667,9 +6708,21 @@ static void fb_shaderfx_apply_cpu(const float *src, float *dst, int w, int h, co
     }
     const std::vector<ShaderUniform> &uvals = uniform_values ? *uniform_values : fx.uniforms;
     GlslEvalEnv env;
-    env.tex = src;
-    env.w = w;
-    env.h = h;
+    {
+        GlslSampler primary;
+        primary.f = src;
+        primary.fw = w;
+        primary.fh = h;
+        if (fx.prog && !fx.prog->samplers.empty()) env.samplers[fx.prog->samplers[0]] = primary;
+        for (const ShaderExtraTex &et : fx.extra_tex) {
+            if (!et.tex) continue;
+            GlslSampler es;
+            es.u8 = et.tex->image_rgba(0);
+            es.uw = et.tex->image_w(0);
+            es.uh = et.tex->image_h(0);
+            if (es.u8 && es.uw > 0 && es.uh > 0) env.samplers[et.sampler] = es;
+        }
+    }
     for (int y = 0; y < h; y++) {
         for (int x = 0; x < w; x++) {
             env.vars.clear();
@@ -6749,8 +6802,8 @@ static int fb_detect_effect_kind(const std::string &file, const Vfs &vfs) {
     return -1;
 }
 
-static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, const std::string &label, Layer &L,
-                                   std::vector<std::string> &unsupported, int &unsupported_n, Diag &diag) {
+static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &texcache, const std::string &label,
+                                   Layer &L, std::vector<std::string> &unsupported, int &unsupported_n, Diag &diag) {
     if (!fx || fx->type != Json::Arr) return;
     for (const Json &ef : fx->a) {
         if (ef.type != Json::Obj) {
@@ -6983,82 +7036,112 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, const std::st
             break;
         }
         case EffectKind::CustomShader: {
-            /* M3.4a: project-local GLSL-subset fragment shader from passes[].shader. */
-            std::string shader_rel;
+            /* M3.4a/c: project-local GLSL-subset post-effect passes chained (passes[].shader;
+             * pass N>0 reads pass N-1 output as its primary sampler; passes[].textures maps
+             * extra sampler2D names to project textures). */
+            std::vector<std::shared_ptr<ShaderFx>> passes;
+            std::string fail_msg;
             if (def_passes && def_passes->type == Json::Arr) {
+                std::string effdir;
+                size_t sl = file.find_last_of('/');
+                if (sl != std::string::npos) effdir = file.substr(0, sl);
                 for (const Json &p : def_passes->a) {
                     if (p.type != Json::Obj) continue;
-                    if (p.get("shader") && fb_json_str(p.get("shader"), shader_rel) && !shader_rel.empty()) break;
-                    shader_rel.clear();
+                    std::string shader_rel;
+                    if (!p.get("shader") || !fb_json_str(p.get("shader"), shader_rel) || shader_rel.empty()) continue;
+                    std::vector<std::string> cands;
+                    auto addc = [&](const std::string &s) {
+                        if (!s.empty() && std::find(cands.begin(), cands.end(), s) == cands.end()) cands.push_back(s);
+                    };
+                    addc(shader_rel);
+                    if (!effdir.empty()) addc(effdir + "/" + shader_rel);
+                    addc("shaders/" + shader_rel);
+                    std::string src, got_path;
+                    for (const auto &c : cands) {
+                        std::vector<uint8_t> bytes;
+                        std::string rerr;
+                        if (fb_vfs_read(vfs, c, bytes, rerr)) {
+                            src.assign(bytes.begin(), bytes.end());
+                            got_path = c;
+                            break;
+                        }
+                    }
+                    if (src.empty()) {
+                        fail_msg = "shader '" + shader_rel + "' not found";
+                        break;
+                    }
+                    auto fx = std::make_shared<ShaderFx>();
+                    std::string serr;
+                    if (!glsl_compile_shaderfx(src, *fx, serr)) {
+                        fail_msg = "shader '" + got_path + "' ignored (" + serr + ")";
+                        break;
+                    }
+                    for (ShaderUniform &u : fx->uniforms) {
+                        const std::string alt = "ui_editor_properties_" + u.name;
+                        const char *keys[2] = {u.name.c_str(), alt.c_str()};
+                        bool got = false;
+                        for (int pass_sel = 0; pass_sel < 2 && !got; pass_sel++) {
+                            const Json *ps = pass_sel == 0 ? inst_passes : def_passes;
+                            for (int ki = 0; ki < 2 && !got; ki++) {
+                                double v[4] = {0.0, 0.0, 0.0, 0.0};
+                                if (fb_passes_const_vec(ps, keys[ki], v, u.comps)) {
+                                    for (int k = 0; k < u.comps && k < 4; k++) u.val[k] = (float)v[k];
+                                    got = true;
+                                } else {
+                                    double s = 0.0;
+                                    if (u.comps == 1 && fb_passes_const_num(ps, keys[ki], s)) {
+                                        u.val[0] = (float)s;
+                                        got = true;
+                                    }
+                                }
+                            }
+                        }
+                        /* M3.4b: optional timeline / SceneScript binding on the uniform constant. */
+                        const Json *raw = nullptr;
+                        for (int pass_sel = 0; pass_sel < 2 && !raw; pass_sel++) {
+                            const Json *ps = pass_sel == 0 ? inst_passes : def_passes;
+                            for (int ki = 0; ki < 2 && !raw; ki++) raw = fb_passes_const_raw(ps, keys[ki]);
+                        }
+                        if (const Json *anim = fb_prop_animation(raw)) {
+                            Timeline tl;
+                            if (fb_parse_timeline(anim, label, u.name.c_str(), tl, diag)) u.anim = std::move(tl);
+                        }
+                        if (fb_prop_script_src(raw))
+                            (void)fb_compile_script(raw, label, u.name.c_str(), u.script, diag);
+                    }
+                    if (fx->prog && fx->prog->samplers.size() > 1) {
+                        const Json *ptex = p.get("textures");
+                        for (size_t si = 1; si < fx->prog->samplers.size(); si++) {
+                            const std::string &sname = fx->prog->samplers[si];
+                            std::string tref;
+                            if (ptex && ptex->type == Json::Obj && ptex->get(sname.c_str()))
+                                fb_json_str(ptex->get(sname.c_str()), tref);
+                            if (tref.empty()) {
+                                fail_msg = "pass sampler '" + sname + "' has no textures entry";
+                                break;
+                            }
+                            std::string terr;
+                            auto tex = fb_load_texture(texcache, tref, file, terr);
+                            if (!tex || !tex->valid_image(0)) {
+                                fail_msg = "pass texture '" + tref + "' missing";
+                                break;
+                            }
+                            fx->extra_tex.push_back({sname, tex});
+                        }
+                        if (!fail_msg.empty()) break;
+                    }
+                    passes.push_back(fx);
                 }
             }
-            if (shader_rel.empty()) {
+            if (!fail_msg.empty()) {
+                diag.add("%s: custom shader %s; effect ignored", label.c_str(), fail_msg.c_str());
+                break;
+            }
+            if (passes.empty()) {
                 diag.add("%s: custom shader effect has no passes[].shader; effect ignored", label.c_str());
                 break;
             }
-            std::string effdir;
-            size_t sl = file.find_last_of('/');
-            if (sl != std::string::npos) effdir = file.substr(0, sl);
-            std::vector<std::string> cands;
-            auto addc = [&](const std::string &s) {
-                if (!s.empty() && std::find(cands.begin(), cands.end(), s) == cands.end()) cands.push_back(s);
-            };
-            addc(shader_rel);
-            if (!effdir.empty()) addc(effdir + "/" + shader_rel);
-            addc("shaders/" + shader_rel);
-            std::string src, got_path;
-            for (const auto &c : cands) {
-                std::vector<uint8_t> bytes;
-                std::string rerr;
-                if (fb_vfs_read(vfs, c, bytes, rerr)) {
-                    src.assign(bytes.begin(), bytes.end());
-                    got_path = c;
-                    break;
-                }
-            }
-            if (src.empty()) {
-                diag.add("%s: custom shader '%s' not found; effect ignored", label.c_str(), shader_rel.c_str());
-                break;
-            }
-            auto fx = std::make_shared<ShaderFx>();
-            std::string serr;
-            if (!glsl_compile_shaderfx(src, *fx, serr)) {
-                diag.add("%s: custom shader '%s' ignored (%s)", label.c_str(), got_path.c_str(), serr.c_str());
-                break;
-            }
-            for (ShaderUniform &u : fx->uniforms) {
-                const std::string alt = "ui_editor_properties_" + u.name;
-                const char *keys[2] = {u.name.c_str(), alt.c_str()};
-                bool got = false;
-                for (int pass_sel = 0; pass_sel < 2 && !got; pass_sel++) {
-                    const Json *ps = pass_sel == 0 ? inst_passes : def_passes;
-                    for (int ki = 0; ki < 2 && !got; ki++) {
-                        double v[4] = {0.0, 0.0, 0.0, 0.0};
-                        if (fb_passes_const_vec(ps, keys[ki], v, u.comps)) {
-                            for (int k = 0; k < u.comps && k < 4; k++) u.val[k] = (float)v[k];
-                            got = true;
-                        } else {
-                            double s = 0.0;
-                            if (u.comps == 1 && fb_passes_const_num(ps, keys[ki], s)) {
-                                u.val[0] = (float)s;
-                                got = true;
-                            }
-                        }
-                    }
-                }
-                /* M3.4b: optional timeline / SceneScript binding on the uniform constant. */
-                const Json *raw = nullptr;
-                for (int pass_sel = 0; pass_sel < 2 && !raw; pass_sel++) {
-                    const Json *ps = pass_sel == 0 ? inst_passes : def_passes;
-                    for (int ki = 0; ki < 2 && !raw; ki++) raw = fb_passes_const_raw(ps, keys[ki]);
-                }
-                if (const Json *anim = fb_prop_animation(raw)) {
-                    Timeline tl;
-                    if (fb_parse_timeline(anim, label, u.name.c_str(), tl, diag)) u.anim = std::move(tl);
-                }
-                if (fb_prop_script_src(raw)) (void)fb_compile_script(raw, label, u.name.c_str(), u.script, diag);
-            }
-            le.shader = fx;
+            le.shader_passes = std::move(passes);
             break;
         }
         }
@@ -9015,7 +9098,7 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             parse_prop_script("alpha", L.sc_alpha);
             parse_prop_script("brightness", L.sc_brightness);
             parse_prop_script("visible", L.sc_visible);
-            fb_parse_layer_effects(obj.get("effects"), vfs, label, L, unsupported_fx, unsupported_fx_n, diag);
+            fb_parse_layer_effects(obj.get("effects"), vfs, cache, label, L, unsupported_fx, unsupported_fx_n, diag);
             if (L.kind == LayerKind::Puppet) {
                 for (const LayerEffect &ef : L.effects) {
                     if (ef.kind != EffectKind::Tint && ef.kind != EffectKind::Opacity &&
@@ -9303,7 +9386,9 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                 has_blur = true;
             if (ef.kind == EffectKind::Pixelate && (ef.pixel_x > 1e-9 || ef.pixel_y > 1e-9)) has_blur = true;
             if (ef.kind == EffectKind::ChromaticAberration && ef.chroma_strength > 1e-9) has_blur = true;
-            if (ef.kind == EffectKind::CustomShader && ef.shader && ef.shader->valid) has_blur = true;
+            if (ef.kind == EffectKind::CustomShader && !ef.shader_passes.empty() && ef.shader_passes[0] &&
+                ef.shader_passes[0]->valid)
+                has_blur = true;
             auto animating = [](const Timeline &tl) { return tl.any() && !tl.paused; };
             if (animating(ef.anim_color) || animating(ef.anim_alpha) || animating(ef.anim_brightness) ||
                 animating(ef.anim_speed) || animating(ef.anim_repeat) || animating(ef.anim_blur) ||
@@ -9316,10 +9401,13 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                 ef.sc_contrast.has() || ef.sc_colorize.has() || ef.sc_amount.has() || ef.sc_invert.has() ||
                 ef.sc_vibrance.has())
                 fx_playing = true;
-            if (ef.kind == EffectKind::CustomShader && ef.shader) {
-                for (const ShaderUniform &u : ef.shader->uniforms) {
-                    if (animating(u.anim)) fx_playing = true;
-                    if (u.script.has()) fx_playing = true;
+            if (ef.kind == EffectKind::CustomShader) {
+                for (const auto &fx : ef.shader_passes) {
+                    if (!fx) continue;
+                    for (const ShaderUniform &u : fx->uniforms) {
+                        if (animating(u.anim)) fx_playing = true;
+                        if (u.script.has()) fx_playing = true;
+                    }
                 }
             }
         }
@@ -9519,6 +9607,10 @@ static inline void fb_xf_premul(const ColorXf &xf, const ColorPost &post, double
 
 /* Effective per-layer look: timeline state is already in L; effects fold into color/alpha
  * multipliers, a 3x4 color transform, a UV scroll affine and blur radii. */
+struct ShaderPassLook {
+    std::shared_ptr<ShaderFx> fx;
+    std::vector<ShaderUniform> uniforms; /* M3.4b evaluated per-pass uniform values */
+};
 struct LayerLook {
     double tint_r = 1.0, tint_g = 1.0, tint_b = 1.0;
     double alpha_mul = 1.0;
@@ -9543,10 +9635,9 @@ struct LayerLook {
     /* M3.3a chromatic aberration: radial RGB channel split */
     bool chroma = false;
     double chroma_strength = 0.0;
-    /* M3.4a custom shader pass */
+    /* M3.4a/c custom shader pass chain */
     bool shader = false;
-    std::shared_ptr<ShaderFx> shader_fx;
-    std::vector<ShaderUniform> shader_uniforms; /* M3.4b evaluated uniform values */
+    std::vector<ShaderPassLook> shader_passes;
 };
 
 static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook &lk) {
@@ -9918,11 +10009,12 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
             break;
         }
         case EffectKind::CustomShader: {
-            if (ef.shader && ef.shader->valid) {
-                lk.shader = true;
-                lk.shader_fx = ef.shader;
-                lk.shader_uniforms = ef.shader->uniforms;
-                for (ShaderUniform &u : lk.shader_uniforms) {
+            for (const auto &fx : ef.shader_passes) {
+                if (!fx || !fx->valid) continue;
+                ShaderPassLook pl;
+                pl.fx = fx;
+                pl.uniforms = fx->uniforms;
+                for (ShaderUniform &u : pl.uniforms) {
                     if (u.anim.any()) {
                         double base[4] = {u.val[0], u.val[1], u.val[2], u.val[3]};
                         double outv[4] = {base[0], base[1], base[2], base[3]};
@@ -9943,7 +10035,9 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
                         }
                     }
                 }
+                lk.shader_passes.push_back(std::move(pl));
             }
+            lk.shader = !lk.shader_passes.empty();
             break;
         }
         }
@@ -10625,7 +10719,7 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
         }
         const bool do_px = look.pixelate && (look.pixel_bx > 1 || look.pixel_by > 1);
         const bool do_chroma = look.chroma && look.chroma_strength > 0.0;
-        const bool do_shader = look.shader && look.shader_fx && look.shader_fx->valid;
+        const bool do_shader = look.shader && !look.shader_passes.empty();
         if (brx == 0 && bry == 0 && bdir == 0 && !look.glow && !do_px && !do_chroma && !do_shader) {
             raster_layer(L, canvas.data(), look);
             continue;
@@ -10650,9 +10744,15 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
             fb_chroma(sc.blur_a.data(), sc.blur_b.data(), ow, oh, look.chroma_strength);
             result = sc.blur_b.data();
         } else if (do_shader) {
-            fb_shaderfx_apply_cpu(sc.blur_a.data(), sc.blur_b.data(), ow, oh, *look.shader_fx,
-                                  &look.shader_uniforms);
-            result = sc.blur_b.data();
+            /* M3.4c: chain of custom shader passes, ping-ponging between blur_a and blur_b. */
+            const int np = (int)look.shader_passes.size();
+            for (int pi = 0; pi < np; pi++) {
+                const float *psrc = (pi % 2 == 0) ? sc.blur_a.data() : sc.blur_b.data();
+                float *pdst = (pi % 2 == 0) ? sc.blur_b.data() : sc.blur_a.data();
+                const ShaderPassLook &pl = look.shader_passes[(size_t)pi];
+                fb_shaderfx_apply_cpu(psrc, pdst, ow, oh, *pl.fx, &pl.uniforms);
+            }
+            result = (np % 2 == 0) ? sc.blur_a.data() : sc.blur_b.data();
         } else if (bdir > 0) {
             fb_dir_blur(sc.blur_a.data(), sc.blur_b.data(), ow, oh, bdx, bdy, bdir);
             result = sc.blur_b.data();
@@ -13695,6 +13795,44 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -249;
             }
         }
+        /* M3.4c multi-pass custom shader chain + extra sampler texture (mask). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-shaderchain";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "ignored") != nullptr || strstr(diag, "unsupported") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -253;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -253;
+                }
+                /* pass0 gain 1.5 clamps c to (1,0.6,0.3); pass1 mixes with bilinear mask at
+                 * uv (0.5078,0.5139) ~ (0.501,0.516,0.256) by 0.5 -> ~(191,142,71). */
+                if (std::abs(at(32, 18, 2) - 191) > 6 || std::abs(at(32, 18, 1) - 142) > 6 ||
+                    std::abs(at(32, 18, 0) - 71) > 6) {
+                    fb_win_scene_close(fx);
+                    return -254;
+                }
+                /* transparent background outside the layer stays clear (25,51,76): shader RGB at
+                 * alpha 0 must not leak into the canvas. */
+                if (at(10, 10, 2) < 21 || at(10, 10, 2) > 29 || at(10, 10, 1) < 47 || at(10, 10, 1) > 55 ||
+                    at(10, 10, 0) < 72 || at(10, 10, 0) > 80) {
+                    fb_win_scene_close(fx);
+                    return -255;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -253;
+            }
+        }
         return 0;
     }
     return 0;
@@ -14304,7 +14442,7 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
                         continue;
                     }
                     if (ef.kind == EffectKind::CustomShader) {
-                        if (ef.shader && ef.shader->valid) {
+                        if (!ef.shader_passes.empty() && ef.shader_passes[0] && ef.shader_passes[0]->valid) {
                             blur_quads++;
                             break;
                         }
@@ -14440,9 +14578,8 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         int px_bx = 1, px_by = 1;
         bool chroma = false; /* M3.3a radial chromatic aberration pass */
         float chroma_strength = 0.0f;
-        bool shader = false; /* M3.4a custom GLSL-subset post-effect shader */
-        std::shared_ptr<ShaderFx> sfx;
-        std::vector<ShaderUniform> sh_uniforms; /* M3.4b evaluated uniform values */
+        bool shader = false; /* M3.4a/c custom GLSL-subset post-effect shader chain */
+        std::vector<ShaderPassLook> sh_passes; /* M3.4b/c evaluated per-pass uniforms */
     };
     try {
         fb_scene_set_view(*scene, (double)out_w, (double)out_h);
@@ -14765,13 +14902,13 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
             }
             const bool do_px = look.pixelate && (look.pixel_bx > 1 || look.pixel_by > 1);
             const bool do_chroma = look.chroma && look.chroma_strength > 0.0;
-            const bool do_shader = look.shader && look.shader_fx && look.shader_fx->valid;
+            const bool do_shader = look.shader && !look.shader_passes.empty();
             items.push_back({cursor, srv, point, look.has_scroll, 0,
                              dir_blur || brx > 0 || bry > 0 || look.glow || do_px || do_chroma || do_shader, brx,
                              bry, 0, look.xf, look.post, dir_blur, dir_x, dir_y, dir_r, look.glow,
                              (float)look.glow_intensity, look.glow_bright_pass, (float)look.glow_threshold, do_px,
                              look.pixel_bx, look.pixel_by, do_chroma, (float)look.chroma_strength, do_shader,
-                             look.shader_fx, look.shader_uniforms});
+                             look.shader_passes});
             cursor += 6;
         }
         /* M3.2d: one fullscreen composite quad per blur layer (white, UV 0..1 top-left). */
@@ -14903,48 +15040,80 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                     ID3D11ShaderResourceView *ns_ch = nullptr;
                     ctx->PSSetShaderResources(0, 1, &ns_ch);
                     src_a = false;
-                } else if (it.shader && it.sfx) {
-                    /* M3.4a: custom GLSL-subset shader compiled from translated HLSL. */
-                    ID3D11PixelShader *cps = nullptr;
-                    auto itps = g->custom_ps.find(it.sfx.get());
-                    if (itps == g->custom_ps.end()) {
-                        ID3DBlob *cpsb = nullptr, *cerrb = nullptr;
-                        HRESULT chr = D3DCompile(it.sfx->hlsl.data(), it.sfx->hlsl.size(), "fb_scene_custom_ps",
-                                                 nullptr, nullptr, "main", "ps_4_0", 0, 0, &cpsb, &cerrb);
-                        if (FAILED(chr) || !cpsb) {
-                            fprintf(stderr, "custom shader D3DCompile failed: %.400s\n",
-                                    (cerrb && cerrb->GetBufferPointer()) ? (const char *)cerrb->GetBufferPointer()
-                                                                          : "(no message)");
+                } else if (it.shader && !it.sh_passes.empty()) {
+                    /* M3.4a/c: chain of custom GLSL-subset passes (HLSL compiled per pass). Pass 0
+                     * reads the layer render in blur_srv_a; later passes read the previous
+                     * pass output; extra sampler2D textures bind at t1..t3. */
+                    for (size_t pi = 0; pi < it.sh_passes.size(); pi++) {
+                        const ShaderPassLook &pl = it.sh_passes[pi];
+                        if (!pl.fx || !pl.fx->valid) return -6;
+                        const ShaderFx &pfx = *pl.fx;
+                        ID3D11PixelShader *cps = nullptr;
+                        auto itps = g->custom_ps.find(&pfx);
+                        if (itps == g->custom_ps.end()) {
+                            ID3DBlob *cpsb = nullptr, *cerrb = nullptr;
+                            HRESULT chr = D3DCompile(pfx.hlsl.data(), pfx.hlsl.size(), "fb_scene_custom_ps",
+                                                     nullptr, nullptr, "main", "ps_4_0", 0, 0, &cpsb, &cerrb);
+                            if (FAILED(chr) || !cpsb) {
+                                fprintf(stderr, "custom shader D3DCompile failed: %.400s\n",
+                                        (cerrb && cerrb->GetBufferPointer())
+                                            ? (const char *)cerrb->GetBufferPointer()
+                                            : "(no message)");
+                                if (cerrb) cerrb->Release();
+                                return -6;
+                            }
                             if (cerrb) cerrb->Release();
-                            return -6;
+                            hr = g->device->CreatePixelShader(cpsb->GetBufferPointer(), cpsb->GetBufferSize(), nullptr,
+                                                              &cps);
+                            cpsb->Release();
+                            if (FAILED(hr) || !cps) return -6;
+                            g->custom_ps[&pfx] = cps;
+                        } else {
+                            cps = itps->second;
                         }
-                        if (cerrb) cerrb->Release();
-                        hr = g->device->CreatePixelShader(cpsb->GetBufferPointer(), cpsb->GetBufferSize(), nullptr, &cps);
-                        cpsb->Release();
-                        if (FAILED(hr) || !cps) return -6;
-                        g->custom_ps[it.sfx.get()] = cps;
-                    } else {
-                        cps = itps->second;
+                        ctx->PSSetShader(cps, nullptr, 0);
+                        D3D11_MAPPED_SUBRESOURCE scm = {};
+                        if (FAILED(ctx->Map(g->cb_shader, 0, D3D11_MAP_WRITE_DISCARD, 0, &scm)) || !scm.pData)
+                            return -5;
+                        memset(scm.pData, 0, 256);
+                        float *ud = reinterpret_cast<float *>(scm.pData);
+                        const std::vector<ShaderUniform> &suv =
+                            pl.uniforms.empty() ? pfx.uniforms : pl.uniforms;
+                        for (size_t ui = 0; ui < suv.size() && ui < 16; ui++)
+                            for (int c = 0; c < 4; c++) ud[ui * 4 + (size_t)c] = suv[ui].val[c];
+                        ctx->Unmap(g->cb_shader, 0);
+                        ctx->PSSetConstantBuffers(0, 1, &g->cb_shader);
+                        ctx->PSSetSamplers(0, 1, &clamp_s);
+                        ID3D11RenderTargetView *dstv = src_a ? g->blur_rtv_b : g->blur_rtv_a;
+                        ctx->OMSetRenderTargets(1, &dstv, nullptr);
+                        ID3D11ShaderResourceView *tsrvs[4] = {nullptr, nullptr, nullptr, nullptr};
+                        tsrvs[0] = src_a ? g->blur_srv_a : g->blur_srv_b;
+                        const int nsamp = pfx.prog ? std::min(4, (int)pfx.prog->samplers.size()) : 1;
+                        for (int si = 1; si < nsamp; si++) {
+                            const std::string &sname = pfx.prog->samplers[(size_t)si];
+                            for (const ShaderExtraTex &et : pfx.extra_tex) {
+                                if (et.sampler != sname || !et.tex) continue;
+                                std::pair<const Texture *, int> key(et.tex.get(), 0);
+                                auto sit = g->srvs.find(key);
+                                if (sit == g->srvs.end()) {
+                                    ID3D11ShaderResourceView *texsrv = nullptr;
+                                    Diag udg;
+                                    if (fb_gpu_upload_texture(g->device, et.tex->image_rgba(0), et.tex->image_w(0),
+                                                              et.tex->image_h(0), &texsrv, "shader texture", udg)) {
+                                        g->srvs[key] = texsrv;
+                                        sit = g->srvs.find(key);
+                                    }
+                                }
+                                if (sit != g->srvs.end()) tsrvs[si] = sit->second;
+                                break;
+                            }
+                        }
+                        ctx->PSSetShaderResources(0, (UINT)std::max(1, nsamp), tsrvs);
+                        ctx->Draw(6, it.comp);
+                        ID3D11ShaderResourceView *nulls[4] = {nullptr, nullptr, nullptr, nullptr};
+                        ctx->PSSetShaderResources(0, 4, nulls);
+                        src_a = !src_a;
                     }
-                    ctx->PSSetShader(cps, nullptr, 0);
-                    D3D11_MAPPED_SUBRESOURCE scm = {};
-                    if (FAILED(ctx->Map(g->cb_shader, 0, D3D11_MAP_WRITE_DISCARD, 0, &scm)) || !scm.pData) return -5;
-                    memset(scm.pData, 0, 256);
-                    float *ud = reinterpret_cast<float *>(scm.pData);
-                    const std::vector<ShaderUniform> &suv =
-                        it.sh_uniforms.empty() ? it.sfx->uniforms : it.sh_uniforms;
-                    for (size_t ui = 0; ui < suv.size() && ui < 16; ui++)
-                        for (int c = 0; c < 4; c++) ud[ui * 4 + (size_t)c] = suv[ui].val[c];
-                    ctx->Unmap(g->cb_shader, 0);
-                    ctx->PSSetConstantBuffers(0, 1, &g->cb_shader);
-                    ctx->PSSetSamplers(0, 1, &clamp_s);
-                    ctx->OMSetRenderTargets(1, &g->blur_rtv_b, nullptr);
-                    ID3D11ShaderResourceView *ssrv_a = g->blur_srv_a;
-                    ctx->PSSetShaderResources(0, 1, &ssrv_a);
-                    ctx->Draw(6, it.comp);
-                    ID3D11ShaderResourceView *ns_sh = nullptr;
-                    ctx->PSSetShaderResources(0, 1, &ns_sh);
-                    src_a = false;
                 } else {
                     ctx->PSSetShader(g->ps_blur, nullptr, 0);
                     ctx->PSSetConstantBuffers(0, 1, &g->cb_blur);
@@ -15453,6 +15622,62 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(as);
                 fb_win_scene_close(as);
+            }
+        }
+        /* M3.4c: multi-pass custom shader chain + extra mask texture GPU vs CPU at 256x144. */
+        if (result == 0) {
+            const char *cdir = "tests/fixtures/we-shaderchain";
+            FbScene *cs = nullptr;
+            if (fb_win_scene_open((const uint8_t *)cdir, strlen(cdir), &cs, nullptr, 0) != 0 || !cs) {
+                result = -59;
+            } else {
+                if (fb_win_scene_gpu_prepare(cs, dev, ctx, nullptr, 0) != 0) {
+                    result = -59;
+                } else {
+                    fb_win_scene_set_time(cs, 0.0);
+                    if (fb_win_scene_gpu_draw(cs, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -60;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE m6 = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &m6);
+                        if (FAILED(hr) || !m6.pData) {
+                            result = -60;
+                        } else {
+                            if (fb_win_scene_compose(cs, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -61;
+                            } else {
+                                size_t bad6 = 0;
+                                int md6 = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(m6.pData), m6.RowPitch,
+                                                    cpu.data(), W, H, &bad6, &md6)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-shaderchain: %zu/%d pixels exceed "
+                                            "tolerance (max diff %d)\n",
+                                            bad6, W * H, md6);
+                                    result = -62;
+                                } else {
+                                    /* chain layer world (32,18) -> pixel (128,72): ~(191,142,71). */
+                                    const uint8_t *gr =
+                                        reinterpret_cast<const uint8_t *>(m6.pData) + (size_t)72 * m6.RowPitch;
+                                    const uint8_t *crr = cpu.data() + (size_t)72 * (size_t)W * 4;
+                                    auto close_to = [](int v, int e) { return v >= e - 6 && v <= e + 6; };
+                                    if (!close_to(gr[128 * 4 + 0], 191) || !close_to(gr[128 * 4 + 1], 142) ||
+                                        !close_to(gr[128 * 4 + 2], 71) || !close_to(crr[128 * 4 + 2], 191) ||
+                                        !close_to(crr[128 * 4 + 1], 142) || !close_to(crr[128 * 4 + 0], 71)) {
+                                        fprintf(stderr, "gpu_selftest shaderchain pixel: gpu=(%d,%d,%d) cpu=(%d,%d,%d)\n",
+                                                gr[128 * 4 + 0], gr[128 * 4 + 1], gr[128 * 4 + 2], crr[128 * 4 + 2],
+                                                crr[128 * 4 + 1], crr[128 * 4 + 0]);
+                                        result = -63;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(cs);
+                fb_win_scene_close(cs);
             }
         }
     } while (0);

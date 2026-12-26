@@ -1,0 +1,7 @@
+{
+  "name": "fxchain",
+  "passes": [
+    { "shader": "shaders/fxpass1.frag", "blending": "normal" },
+    { "shader": "shaders/fxpass2.frag", "blending": "normal", "textures": { "g_Texture1": "materials/mask.tex" } }
+  ]
+}

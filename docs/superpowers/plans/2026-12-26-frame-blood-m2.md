@@ -210,6 +210,12 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 51: M3.4c multi-pass custom shader chain + extra textures (0.50.0)
+
+- [x] Multi-sampler parser/HLSL emission/CPU samplers; extra textures from passes[].textures; LayerEffect.shader_passes chain.
+- [x] CPU ping-pong pass chain and GPU per-pass render loop with t1.. texture binding; fixture tools/make_shaderchain_fixture.ps1 + tests/fixtures/we-shaderchain selftest -253..-255, GPU selftest -59..-63.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smokes; docs+version 0.50.0; commit+push+CI.
+
 ### Task 50: M3.4b animated/scripted custom shader uniforms (0.49.0)
 
 - [x] Parse timeline/script bindings on shader uniforms; per-frame uniform evaluation in LayerLook for CPU and GPU upload; dynamic detection.
