@@ -27,12 +27,13 @@ frame-blood live <image|folder> [--every SECONDS] [--shuffle]
   - KDE Plasma: `plasma-apply-wallpaperimage`
   - Sway: `swaybg`
   - X11 fallback: `feh --bg-fill`
+  - `live` (X11 sessions only): one override-redirect `_NET_WM_WINDOW_TYPE_DESKTOP` window per XRandR monitor, rendered with Xlib + `stb_image`; playlists and per-monitor rotation work the same as on Windows. Wayland sessions are not supported yet (`apply` falls back to the commands above).
 
 ## Build & test
 
 Requires Blood `0.0.23` (or newer compatible) and:
 
-- Linux x86-64: Clang 16+ (glibc 2.27+)
+- Linux x86-64: Clang 16+ (glibc 2.27+), libX11 + libXrandr headers (`libx11-dev libxrandr-dev`) for `live`
 - Windows x86-64: Clang 16+ / `lld-link`, MSVC C++ Build Tools and Windows SDK (Blood 0.x Windows support is experimental)
 
 ```sh
@@ -47,7 +48,7 @@ CI runs check, VM tests and native builds on `ubuntu-latest` and `windows-latest
 
 - **M0 (done)**: CLI + static wallpaper on Windows & Linux, with tests.
 - **M1 (done, Windows)**: host window behind desktop icons (`frame-blood live <image>`) rendering a static image; DirectComposition path for Win11 24H2+/25H2. Linux live window still pending.
-- **M2 (in progress)**: done — playlists (`live <folder> --every N [--shuffle]`, `playlist.blood`) and multi-monitor (one host window + swapchain per monitor, per-monitor cover fit, different image per monitor in rotation). Pending — animated/video wallpapers (mpv render API / Media Foundation / GStreamer), Linux X11/Wayland live host, pause on fullscreen/battery, config file.
+- **M2 (in progress)**: done — playlists (`live <folder> --every N [--shuffle]`, `playlist.blood`), multi-monitor (one host window + swapchain per monitor, per-monitor cover fit, different image per monitor in rotation), Linux X11 live host (XRandR per-monitor desktop windows, CI build + Xvfb smoke test). Pending — animated/video wallpapers (mpv render API / Media Foundation / GStreamer), Wayland live host, pause on fullscreen/battery, config file.
 - **M3**: Wallpaper Engine scene compatibility, Live2D, web wallpapers (long term; only if Blood and the project grow enough).
 
 ## License

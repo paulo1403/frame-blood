@@ -51,6 +51,15 @@
 - [x] FFI: `fb_win_desktop_count`, `fb_win_desktop_present(handle, monitor, path)`.
 - [x] `run_live`: per-monitor present with `monitor_index(idx, m, count)`; interval loop with `std.perf.now_ns()`; folder requires `--every > 0`; friendly errors.
 
+### Task 5: Linux X11 live host (M2 part 2)
+
+**Files:** `c/linux_desktop.cpp`, `linux_host.blood`, `main.blood`, `package.blood`, `cli.blood` (0.4.0), `.github/workflows/ci.yml`, `tests/fixtures/tiny.png`
+
+- [x] Xlib + XRandR per-monitor override-redirect desktop windows, stb_image decode, bilinear cover scale, visual-mask pixel pack, Pixmap background + Expose clear.
+- [x] FFI service `frame_blood.linux_host.Desktop`; `live_host_linux` loop in Blood with same playlist/rotation semantics; Windows only needs services provided in `main` (both compiled via `@target` pruning).
+- [x] CI Ubuntu: `libx11-dev libxrandr-dev xvfb`, link `X11`/`Xrandr`, Xvfb smoke test (`timeout 3 ... live tests/fixtures/tiny.png`, expects 124).
+- [x] Pushed commit `bfdc9ca`; CI run `51959186531` green on ubuntu-latest + windows-latest.
+
 ### Task 4: Verify + docs + push
 
 - [x] Local: two-screen screenshot — secondary DISPLAY2 shows `01-horizon`, primary DISPLAY1 shows `02-peak`, icons visible; rotation confirmed with 2s interval.

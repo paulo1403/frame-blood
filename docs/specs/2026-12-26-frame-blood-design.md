@@ -72,7 +72,12 @@ Every invocation must exit zero; otherwise the error names the program and its s
   - Classic layout (Win10 / Win11 ≤ 23H2): GDI child of the top-level `WorkerW` behind `SHELLDLL_DefView`.
   - `0x052C` is sent to `Progman` with `(0xD, 1)` and `(0, 0)` to make Explorer rebuild the wallpaper layer.
   - Pixel convention: decode RGBA → premultiplied BGRA for both DIB and swapchain; cover crop centered.
-- **Linux**: still M0 only (`apply`); `live` prints unsupported and exits 1. Planned in M2: X11 override-redirect/desktop-type window with Xlib/XRender or wgpu Vulkan; Wayland compositor-specific notes.
+- **Linux X11 live host (`c/linux_desktop.cpp`, Linux only)**:
+  - One override-redirect window per XRandR monitor (`XRRGetMonitors`, fallback single root-size monitor), `_NET_WM_WINDOW_TYPE_DESKTOP`, lowered; image cover-scaled bilinearly into `XImage` pixels packed from the visual's RGB masks, put into a `Pixmap` set as window background (repaints on Expose).
+  - FFI: `fb_linux_desktop_create/count/present/pump/destroy`; Blood wrappers in `linux_host.blood` (namespace `frame_blood.linux_host`, service `Desktop`, `@target(os: "linux")`).
+  - X11 sessions only; Wayland is not supported yet. Playlist/multi-monitor loop in `main.blood` is shared shape with Windows (`live_host_linux`).
+  - CI: Ubuntu installs `libx11-dev libxrandr-dev xvfb`; build links `X11` + `Xrandr`; Xvfb smoke test runs `live tests/fixtures/tiny.png` for 3s and expects timeout 124.
+- **Linux**: `apply` remains M0 (gsettings/plasma/swaybg/feh). Wayland live host planned later (layer-shell / compositor-specific).
 
 ## M2 implementation notes (part 1: playlists + multi-monitor)
 
