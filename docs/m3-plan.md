@@ -187,6 +187,11 @@ deferred (`docs/linux-status.md`).
   to layer scripts, effect scripts and particle override scripts; scriptproperties {user:key}
   binding; builtins engine.userProperties/userProperties/thisLayer/thisScene; fixtures we-props
   (-106..-112) and we-scene script-prop (GPU compare). GPU-vs-CPU selftest green.
+- **M3.2m audio reactivity WASAPI loopback + FFT (DONE, 0.27.0)**: 1024-pt radix-2 FFT,
+  Hann windows, bass/mid/treble/level bands with rise/decay; WASAPI loopback capture
+  thread (default render endpoint, float32/PCM16); audio.foo/engine.audio.foo in scripts;
+  audio_feed/audio_get for deterministic tests; host starts capture for scenes. Fixture
+  we-audio (-113..-120); we-scene script-prop uses audio.level in GPU-vs-CPU selftest.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
   user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
   SceneScript (embedded QuickJS; property scripts, mouse/time/audio input); puppet `.mdl`

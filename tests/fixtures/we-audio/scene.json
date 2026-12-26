@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "bass-bar", "solid": true, "origin": "10 18 0", "size": "6 6", "alpha": 1.0, "visible": true,
+      "color": { "value": "0 0 0", "script": "export function update(value) { return [audio.bass, 0.1, 0.1]; }" } },
+    { "id": 2, "name": "mid-bar", "solid": true, "origin": "32 18 0", "size": "6 6", "alpha": 1.0, "visible": true,
+      "color": { "value": "0 0 0", "script": "export function update(value) { return [0.1, audio.mid, 0.1]; }" } },
+    { "id": 3, "name": "treble-bar", "solid": true, "origin": "54 18 0", "size": "6 6", "alpha": 1.0, "visible": true,
+      "color": { "value": "0 0 0", "script": "export function update(value) { return [0.1, 0.1, audio.treble]; }" } },
+    { "id": 4, "name": "lvl-bar", "solid": true, "origin": "32 6 0", "size": "6 6", "alpha": 1.0, "visible": true,
+      "color": { "value": "0 0 0", "script": "export function update(value) { return [engine.audio.level, engine.audio.level, engine.audio.level]; }" } },
+    { "id": 5, "name": "key-bar", "solid": true, "origin": "10 6 0", "size": "6 6", "alpha": 1.0, "visible": true,
+      "color": { "value": "0 0 0", "script": "export function update(value) { return [audio[\"bass\"], audio[\"mid\"], audio[\"treble\"]]; }" } }
+  ]
+}

@@ -46,6 +46,8 @@
  *     with origin/scale/angles transforms, family stepping and recursive CPU/GPU rendering.
  *   - M3.2l SceneScript context: project.json userProperties, scriptproperties user binding,
  *     thisLayer/thisScene in layer, effect and particle override scripts.
+ *   - M3.2m audio reactivity: WASAPI loopback capture + 1024-pt FFT, bands bass/mid/
+ *     treble/level exposed to SceneScript as audio.* / engine.audio.*.
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes
@@ -141,6 +143,24 @@ double fb_win_scene_get_time(const FbScene *scene);
  * should then present every frame even without cursor movement), 0 for static scenes and
  * scenes whose only timelines are start-paused (they hold frame 0). */
 int32_t fb_win_scene_is_animated(const FbScene *scene);
+
+/* ---- M3.2m audio reactivity (WASAPI loopback + FFT) --------------------------------
+ * Bands: bass (20-200 Hz), mid (200-2000 Hz), treble (2000-12000 Hz) and level (2*RMS),
+ * each clamped to [0,1]; exposed to SceneScript as audio.bass/mid/treble/level and
+ * engine.audio.* (in layer scripts, effect scripts and particle override scripts).
+ * fb_win_scene_audio_feed: analyze interleaved float PCM (channels averaged to mono;
+ *   one Hann-windowed 1024-sample FFT per complete window; immediate rise, 0.8 per-window
+ *   decay). Deterministic; returns 0 or negative on invalid arguments.
+ * fb_win_scene_audio_get: copy current smoothed bands into out4 = {bass,mid,treble,level}.
+ * fb_win_scene_audio_start: start the background WASAPI loopback capture thread on the
+ *   default render endpoint (shared mode, mix format float32 or PCM16). Returns 0 when
+ *   the thread started (capture failures just leave bands at 0); idempotent.
+ * fb_win_scene_audio_stop: stop and join the capture thread (fb_win_scene_close does too). */
+int32_t fb_win_scene_audio_feed(FbScene *scene, const float *interleaved, int32_t frames, int32_t channels,
+                                int32_t sample_rate);
+int32_t fb_win_scene_audio_get(const FbScene *scene, double *out4);
+int32_t fb_win_scene_audio_start(FbScene *scene);
+void fb_win_scene_audio_stop(FbScene *scene);
 
 /* ---- M3.1a GPU scene renderer (Direct3D 11) --------------------------------------
  * Opaque pointers keep this header independent of d3d11.h:

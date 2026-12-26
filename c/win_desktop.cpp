@@ -889,6 +889,7 @@ extern "C" int32_t fb_win_desktop_scene_show(uint64_t handle, uint32_t monitor_i
             if (diag[0] != '\0') fprintf(stderr, "frame-blood: scene: %s\n", diag);
             m->scene = scene;
             m->scene_gpu = 1;
+            fb_win_scene_audio_start(scene);
             int32_t grc = fb_gpu_present_scene(m, 0.0, 0.0);
             if (grc == 0) return 0;
             fb_scene_gpu_off(m, grc);
@@ -917,6 +918,7 @@ extern "C" int32_t fb_win_desktop_scene_show(uint64_t handle, uint32_t monitor_i
     }
     m->scene = scene;
     m->scene_gpu = 0;
+    fb_win_scene_audio_start(scene);
     m->pixels = pixels;
     m->img_w = w;
     m->img_h = hgt;

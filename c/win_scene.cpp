@@ -8,9 +8,12 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
+#include <audioclient.h>
+#include <mmdeviceapi.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -22,7 +25,9 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1100,6 +1105,7 @@ struct ScriptCtx {
     const std::map<std::string, ScriptValue> *user = nullptr;
     const std::map<std::string, ScriptValue> *layer = nullptr;
     const std::map<std::string, ScriptValue> *scene = nullptr;
+    const std::array<double, 4> *audio = nullptr; /* M3.2m bass, mid, treble, level */
 };
 struct ScriptPropBinding {
     std::string name;
@@ -1307,6 +1313,10 @@ struct TexCache {
 } // namespace
 
 struct FbGpu;
+struct FbAudioCapture {
+    std::thread thread;
+    std::atomic<bool> stop{false};
+};
 
 /* Cached decoded scene state; composited on demand with a cursor parallax offset. */
 struct FbScene {
@@ -1329,6 +1339,13 @@ struct FbScene {
     std::vector<Layer> eval_layers; /* per-frame evaluated layers when animated */
     std::vector<int> order;         /* layer indices parent-before-child */
     FbGpu *gpu = nullptr; /* M3.1a D3D11 state, created lazily by fb_win_scene_gpu_prepare */
+    /* M3.2m audio reactivity: bands analyzed from WASAPI loopback (or fed PCM), read by scripts. */
+    std::atomic<float> audio_bands[4] = {}; /* 0 bass, 1 mid, 2 treble, 3 level */
+    mutable std::array<double, 4> audio_view = {0.0, 0.0, 0.0, 0.0};
+    std::mutex audio_mutex;
+    std::vector<float> audio_pending; /* mono samples awaiting a 1024-sample window */
+    double audio_cur[4] = {0.0, 0.0, 0.0, 0.0}; /* smoothed band values under audio_mutex */
+    FbAudioCapture *audio_cap = nullptr;
 };
 
 namespace {
@@ -1879,7 +1896,14 @@ struct JsInterp {
             if (prop == "runtime" || prop == "time") return ScriptValue::number(now);
             if (prop == "frametime") return ScriptValue::number(1.0 / 60.0);
             if (prop == "userProperties") return ScriptValue::builtin("userProperties");
+            if (prop == "audio") return ScriptValue::builtin("audio");
             fail("unsupported engine." + prop);
+            return ScriptValue();
+        }
+        if (obj == "audio") {
+            int idx = prop == "bass" ? 0 : prop == "mid" ? 1 : prop == "treble" ? 2 : prop == "level" ? 3 : -1;
+            if (idx >= 0) return ScriptValue::number((ctx && ctx->audio) ? (*ctx->audio)[(size_t)idx] : 0.0);
+            fail("unsupported audio." + prop);
             return ScriptValue();
         }
         if (obj == "thisLayer" || obj == "thisScene" || obj == "userProperties") {
@@ -1918,7 +1942,7 @@ struct JsInterp {
                 return name == "NaN" ? ScriptValue::number(std::nan("")) : ScriptValue();
             }
             if (name == "Math" || name == "engine" || name == "WEMath" || name == "thisLayer" ||
-                name == "thisScene" || name == "userProperties") {
+                name == "thisScene" || name == "userProperties" || name == "audio") {
                 pos++;
                 return ScriptValue::builtin(name);
             }
@@ -1996,7 +2020,11 @@ struct JsInterp {
                     if (base.s == "userProperties") base = lookup_map(ctx ? ctx->user : nullptr, idx.s);
                     else if (base.s == "thisLayer") base = lookup_map(ctx ? ctx->layer : nullptr, idx.s);
                     else if (base.s == "thisScene") base = lookup_map(ctx ? ctx->scene : nullptr, idx.s);
-                    else base = ScriptValue();
+                    else if (base.s == "audio") {
+                        const std::string &k = idx.s;
+                        int ai = k == "bass" ? 0 : k == "mid" ? 1 : k == "treble" ? 2 : k == "level" ? 3 : -1;
+                        base = ScriptValue::number((ai >= 0 && ctx && ctx->audio) ? (*ctx->audio)[(size_t)ai] : 0.0);
+                    } else base = ScriptValue();
                 } else if (base.type == ScriptValue::Arr && std::isfinite(iv)) {
                     int i = (int)iv;
                     base = (i >= 0 && i < (int)base.arr.size()) ? base.arr[(size_t)i] : ScriptValue();
@@ -2498,6 +2526,11 @@ static void fb_script_scene_props(const FbScene &sc, double t, std::map<std::str
     sp["runtime"] = ScriptValue::number(t);
 }
 
+static const std::array<double, 4> &fb_audio_view(const FbScene &sc) {
+    for (int i = 0; i < 4; i++) sc.audio_view[(size_t)i] = (double)sc.audio_bands[i].load(std::memory_order_relaxed);
+    return sc.audio_view;
+}
+
 static ScriptCtx fb_make_script_ctx(const FbScene &sc, const Layer &L, double t,
                                    std::map<std::string, ScriptValue> &lp,
                                    std::map<std::string, ScriptValue> &sp) {
@@ -2507,6 +2540,7 @@ static ScriptCtx fb_make_script_ctx(const FbScene &sc, const Layer &L, double t,
     c.user = &sc.user_props;
     c.layer = &lp;
     c.scene = &sp;
+    c.audio = &fb_audio_view(sc);
     return c;
 }
 
@@ -5727,7 +5761,215 @@ static void fb_dump_ppm(const uint8_t *bgra, int w, int h) {
     std::fclose(f);
 }
 
+/* ---------------- M3.2m audio reactivity: PCM analysis + WASAPI loopback ---------------- */
+
+constexpr int kAudioN = 1024;
+constexpr double kAudioBandDecay = 0.8;
+
+/* In-place iterative radix-2 FFT (kAudioN real inputs in re[], im[] zeroed). */
+static void fb_audio_fft(double *re, double *im) {
+    const int n = kAudioN;
+    for (int i = 1, j = 0; i < n; i++) {
+        int bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) {
+            std::swap(re[i], re[j]);
+            std::swap(im[i], im[j]);
+        }
+    }
+    for (int len = 2; len <= n; len <<= 1) {
+        const double ang = -2.0 * 3.14159265358979323846 / (double)len;
+        const double wr = std::cos(ang), wi = std::sin(ang);
+        for (int i = 0; i < n; i += len) {
+            double cr = 1.0, ci = 0.0;
+            for (int k = 0; k < len / 2; k++) {
+                const int a = i + k, b = a + len / 2;
+                const double xr = re[b] * cr - im[b] * ci;
+                const double xi = re[b] * ci + im[b] * cr;
+                re[b] = re[a] - xr;
+                im[b] = im[a] - xi;
+                re[a] += xr;
+                im[a] += xi;
+                const double nr = cr * wr - ci * wi;
+                ci = cr * wi + ci * wr;
+                cr = nr;
+            }
+        }
+    }
+}
+
+/* One Hann-windowed 1024-sample window -> bass (20-200 Hz), mid (200-2k), treble (2k-12k),
+ * level (2*RMS); rise immediately, decay by kAudioBandDecay per window. */
+static void fb_audio_analyze_window(FbScene &sc, const float *w, int rate) {
+    double re[kAudioN], im[kAudioN];
+    double sumsq = 0.0;
+    for (int i = 0; i < kAudioN; i++) {
+        const double win = 0.5 - 0.5 * std::cos(2.0 * 3.14159265358979323846 * (double)i / (double)(kAudioN - 1));
+        re[i] = (double)w[i] * win;
+        im[i] = 0.0;
+        sumsq += (double)w[i] * (double)w[i];
+    }
+    const double rms = std::sqrt(sumsq / (double)kAudioN);
+    fb_audio_fft(re, im);
+    double band[3] = {0.0, 0.0, 0.0};
+    if (rate > 0) {
+        for (int k = 1; k < kAudioN / 2; k++) {
+            const double f = (double)k * (double)rate / (double)kAudioN;
+            const double amp = 4.0 * std::hypot(re[k], im[k]) / (double)kAudioN;
+            const int bi = (f >= 20.0 && f < 200.0) ? 0 : (f >= 200.0 && f < 2000.0) ? 1 : (f >= 2000.0 && f < 12000.0) ? 2 : -1;
+            if (bi >= 0) band[bi] += amp * amp;
+        }
+    }
+    double raw[4];
+    for (int i = 0; i < 3; i++) raw[i] = std::sqrt(band[i]);
+    raw[3] = rms * 2.0;
+    std::lock_guard<std::mutex> lk(sc.audio_mutex);
+    for (int i = 0; i < 4; i++) {
+        raw[i] = std::clamp(raw[i], 0.0, 1.0);
+        sc.audio_cur[i] = raw[i] > sc.audio_cur[i] ? raw[i] : sc.audio_cur[i] * kAudioBandDecay;
+        if (sc.audio_cur[i] < 0.0005) sc.audio_cur[i] = 0.0;
+        sc.audio_bands[i].store((float)sc.audio_cur[i], std::memory_order_relaxed);
+    }
+}
+
+/* Appends mono samples and analyzes every complete 1024-sample window. */
+static void fb_audio_ingest(FbScene &sc, const float *mono, size_t n, int rate) {
+    if (!mono || n == 0) return;
+    {
+        std::lock_guard<std::mutex> lk(sc.audio_mutex);
+        sc.audio_pending.insert(sc.audio_pending.end(), mono, mono + n);
+    }
+    std::vector<float> win;
+    for (;;) {
+        {
+            std::lock_guard<std::mutex> lk(sc.audio_mutex);
+            if (sc.audio_pending.size() < (size_t)kAudioN) break;
+            win.assign(sc.audio_pending.begin(), sc.audio_pending.begin() + kAudioN);
+            sc.audio_pending.erase(sc.audio_pending.begin(), sc.audio_pending.begin() + kAudioN);
+        }
+        fb_audio_analyze_window(sc, win.data(), rate);
+    }
+}
+
+/* Loopback capture thread: default render endpoint, shared mode, mix format (float32/PCM16). */
+static void fb_audio_loop(FbScene *sc) {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    IMMDeviceEnumerator *en = nullptr;
+    IMMDevice *dev = nullptr;
+    IAudioClient *client = nullptr;
+    IAudioCaptureClient *cap = nullptr;
+    WAVEFORMATEX *fmt = nullptr;
+    bool started = false;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                   __uuidof(IMMDeviceEnumerator), (void **)&en)) && en &&
+        SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) && dev &&
+        SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void **)&client)) && client &&
+        SUCCEEDED(client->GetMixFormat(&fmt)) && fmt &&
+        SUCCEEDED(client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 1000000, 0, fmt,
+                                     nullptr)) &&
+        SUCCEEDED(client->GetService(__uuidof(IAudioCaptureClient), (void **)&cap)) && cap &&
+        SUCCEEDED(client->Start()))
+        started = true;
+    const int rate = (started && fmt) ? (int)fmt->nSamplesPerSec : 48000;
+    const int ch = (started && fmt && fmt->nChannels > 0) ? (int)fmt->nChannels : 2;
+    const bool is_float =
+        started && fmt && (fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT ||
+                           (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmt->wBitsPerSample == 32));
+    const bool is_pcm16 = started && fmt && fmt->wFormatTag == WAVE_FORMAT_PCM && fmt->wBitsPerSample == 16;
+    std::vector<float> mono;
+    while (started && !sc->audio_cap->stop.load(std::memory_order_relaxed)) {
+        Sleep(10);
+        UINT32 pkt = 0;
+        while (SUCCEEDED(cap->GetNextPacketSize(&pkt)) && pkt > 0) {
+            BYTE *data = nullptr;
+            UINT32 frames = 0;
+            DWORD flags = 0;
+            if (FAILED(cap->GetBuffer(&data, &frames, &flags, nullptr, nullptr))) break;
+            if (frames > 0) {
+                mono.assign((size_t)frames, 0.0f);
+                if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT) && data) {
+                    if (is_float) {
+                        const float *p = (const float *)data;
+                        for (UINT32 f = 0; f < frames; f++) {
+                            float s = 0.0f;
+                            for (int c = 0; c < ch; c++) s += p[(size_t)f * (size_t)ch + (size_t)c];
+                            mono[(size_t)f] = s / (float)ch;
+                        }
+                    } else if (is_pcm16) {
+                        const int16_t *p = (const int16_t *)data;
+                        for (UINT32 f = 0; f < frames; f++) {
+                            float s = 0.0f;
+                            for (int c = 0; c < ch; c++) s += p[(size_t)f * (size_t)ch + (size_t)c] / 32768.0f;
+                            mono[(size_t)f] = s / (float)ch;
+                        }
+                    }
+                }
+                if (is_float || is_pcm16) fb_audio_ingest(*sc, mono.data(), mono.size(), rate);
+            }
+            cap->ReleaseBuffer(frames);
+        }
+    }
+    if (client) client->Stop();
+    if (cap) cap->Release();
+    if (client) client->Release();
+    if (fmt) CoTaskMemFree(fmt);
+    if (dev) dev->Release();
+    if (en) en->Release();
+    CoUninitialize();
+}
+
+static int32_t fb_audio_start(FbScene *sc) {
+    if (!sc) return -1;
+    if (sc->audio_cap) return 0;
+    FbAudioCapture *cap = nullptr;
+    try {
+        cap = new FbAudioCapture();
+        cap->thread = std::thread(fb_audio_loop, sc);
+    } catch (...) {
+        delete cap;
+        return -2;
+    }
+    sc->audio_cap = cap;
+    return 0;
+}
+
+static void fb_audio_stop(FbScene *sc) {
+    if (!sc || !sc->audio_cap) return;
+    sc->audio_cap->stop.store(true, std::memory_order_relaxed);
+    if (sc->audio_cap->thread.joinable()) sc->audio_cap->thread.join();
+    delete sc->audio_cap;
+    sc->audio_cap = nullptr;
+}
+
 } // namespace
+
+extern "C" int32_t fb_win_scene_audio_feed(FbScene *scene, const float *interleaved, int32_t frames, int32_t channels,
+                                           int32_t sample_rate) {
+    if (!scene || !interleaved || frames < 0 || channels <= 0 || channels > 8 || sample_rate < 1000) return -1;
+    if (frames == 0) return 0;
+    try {
+        std::vector<float> mono((size_t)frames);
+        for (int32_t f = 0; f < frames; f++) {
+            float s = 0.0f;
+            for (int32_t c = 0; c < channels; c++) s += interleaved[(size_t)f * (size_t)channels + (size_t)c];
+            mono[(size_t)f] = s / (float)channels;
+        }
+        fb_audio_ingest(*scene, mono.data(), mono.size(), (int)sample_rate);
+    } catch (...) {
+        return -5;
+    }
+    return 0;
+}
+
+extern "C" int32_t fb_win_scene_audio_get(const FbScene *scene, double *out4) {
+    if (!scene || !out4) return -1;
+    for (int i = 0; i < 4; i++) out4[i] = (double)scene->audio_bands[i].load(std::memory_order_relaxed);
+    return 0;
+}
+
+extern "C" int32_t fb_win_scene_audio_start(FbScene *scene) { return fb_audio_start(scene); }
+extern "C" void fb_win_scene_audio_stop(FbScene *scene) { fb_audio_stop(scene); }
 
 extern "C" int32_t fb_win_scene_open(const uint8_t *project_dir, size_t dir_len, FbScene **out_scene,
                                      char *diag, size_t diag_len) {
@@ -5758,6 +6000,7 @@ extern "C" int32_t fb_win_scene_open(const uint8_t *project_dir, size_t dir_len,
 
 extern "C" void fb_win_scene_close(FbScene *scene) {
     if (!scene) return;
+    fb_audio_stop(scene);
     fb_win_scene_gpu_release(scene);
     delete scene;
 }
@@ -6847,6 +7090,126 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -106;
             }
         }
+        /* M3.2m audio reactivity: PCM feed -> FFT bands -> audio.bass/mid/treble/level scripts. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-audio";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "script ignored") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -113;
+                }
+                const int W = 64, H = 36;
+                const int rate = 48000;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto compose = [&]() {
+                    fb_win_scene_set_time(fx, 0.0);
+                    return fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H);
+                };
+                /* stereo interleaved sine at 100 Hz, amplitude 0.5, 4096 frames (4 windows) */
+                auto feed_sine = [&](double hz, double amp, int frames, int channels) {
+                    std::vector<float> pcm((size_t)frames * (size_t)channels);
+                    for (int f = 0; f < frames; f++) {
+                        float s = (float)(amp * std::sin(2.0 * 3.14159265358979323846 * hz * (double)f / (double)rate));
+                        for (int c = 0; c < channels; c++) pcm[(size_t)f * (size_t)channels + (size_t)c] = s;
+                    }
+                    return fb_win_scene_audio_feed(fx, pcm.data(), frames, channels, rate);
+                };
+                auto feed_silence = [&](int frames) {
+                    std::vector<float> pcm((size_t)frames, 0.0f);
+                    return fb_win_scene_audio_feed(fx, pcm.data(), frames, 1, rate);
+                };
+                if (fb_win_scene_audio_feed(fx, nullptr, 16, 1, rate) == 0) {
+                    fb_win_scene_close(fx);
+                    return -113;
+                }
+                if (feed_sine(100.0, 0.5, 4096, 2) != 0) {
+                    fb_win_scene_close(fx);
+                    return -113;
+                }
+                double got[4] = {0, 0, 0, 0};
+                if (fb_win_scene_audio_get(fx, got) != 0) {
+                    fb_win_scene_close(fx);
+                    return -113;
+                }
+                /* 100 Hz: bass ~0.5, level ~0.707 -> (B=?) bands in 0..1 */
+                if (got[0] < 0.3 || got[0] > 0.8 || got[1] > 0.1 || got[2] > 0.1 || got[3] < 0.55 || got[3] > 0.85) {
+                    fb_win_scene_close(fx);
+                    return -119;
+                }
+                if (compose() != 0) {
+                    fb_win_scene_close(fx);
+                    return -113;
+                }
+                /* bass-bar at (10,18): red channel from audio.bass (~128), G/B from 0.1 (~26) */
+                if (!(at(10, 18, 2) > 70 && at(10, 18, 1) < 60 && at(10, 18, 0) < 60)) {
+                    fb_win_scene_close(fx);
+                    return -114;
+                }
+                /* mid/treble bars dark */
+                if (at(32, 18, 1) > 60 || at(54, 18, 0) > 60) {
+                    fb_win_scene_close(fx);
+                    return -115;
+                }
+                /* lvl-bar at pixel (32,30) [world 32,6]: engine.audio.level ~0.69 -> grey ~176 */
+                for (int ch = 0; ch < 3; ch++) {
+                    if (at(32, 30, ch) < 150 || at(32, 30, ch) > 210) {
+                        fb_win_scene_close(fx);
+                        return -117;
+                    }
+                }
+                /* key-bar at pixel (10,30) [world 10,6]: audio["bass"] in red channel */
+                if (!(at(10, 30, 2) > 70 && at(10, 30, 1) < 60 && at(10, 30, 0) < 60)) {
+                    fb_win_scene_close(fx);
+                    return -120;
+                }
+                /* 1 kHz, 8192 frames: mid rises, bass decays below threshold */
+                if (feed_sine(1000.0, 0.5, 8192, 1) != 0 || compose() != 0) {
+                    fb_win_scene_close(fx);
+                    return -113;
+                }
+                if (!(at(32, 18, 1) > 70 && at(32, 18, 2) < 60 && at(32, 18, 0) < 60)) {
+                    fb_win_scene_close(fx);
+                    return -115;
+                }
+                if (at(10, 18, 2) > 65 || at(54, 18, 0) > 65) {
+                    fb_win_scene_close(fx);
+                    return -116;
+                }
+                /* 6 kHz, 8192 frames: treble rises, mid decays */
+                if (feed_sine(6000.0, 0.5, 8192, 1) != 0 || compose() != 0) {
+                    fb_win_scene_close(fx);
+                    return -113;
+                }
+                if (!(at(54, 18, 0) > 70 && at(54, 18, 1) < 60 && at(54, 18, 2) < 60)) {
+                    fb_win_scene_close(fx);
+                    return -116;
+                }
+                if (at(32, 18, 1) > 65 || at(10, 18, 2) > 65) {
+                    fb_win_scene_close(fx);
+                    return -118;
+                }
+                /* silence, 8192 frames: all bands and level decay to near zero */
+                if (feed_silence(8192) != 0 || compose() != 0) {
+                    fb_win_scene_close(fx);
+                    return -113;
+                }
+                if (at(54, 18, 0) > 60 || at(10, 18, 2) > 60 || at(32, 30, 1) > 80) {
+                    fb_win_scene_close(fx);
+                    return -118;
+                }
+                if (fb_win_scene_audio_get(fx, got) != 0 || got[3] > 0.2) {
+                    fb_win_scene_close(fx);
+                    return -118;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -113;
+            }
+        }
         return 0;
     }
     return 0;
@@ -7743,6 +8106,17 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
     if (!project_dir || dir_len == 0) return -1;
     FbScene *scene = nullptr;
     if (fb_win_scene_open(project_dir, dir_len, &scene, nullptr, 0) != 0 || !scene) return -2;
+    /* M3.2m: feed a deterministic 100 Hz stereo tone so audio-reactive scripts (audio.bass/level)
+     * participate in the GPU-vs-CPU comparison. */
+    {
+        std::vector<float> pcm((size_t)4096 * 2);
+        for (int f = 0; f < 4096; f++) {
+            const float s = (float)(0.5 * std::sin(2.0 * 3.14159265358979323846 * 100.0 * (double)f / 48000.0));
+            pcm[(size_t)f * 2] = s;
+            pcm[(size_t)f * 2 + 1] = s;
+        }
+        fb_win_scene_audio_feed(scene, pcm.data(), 4096, 2, 48000);
+    }
 
     ID3D11Device *dev = nullptr;
     ID3D11DeviceContext *ctx = nullptr;

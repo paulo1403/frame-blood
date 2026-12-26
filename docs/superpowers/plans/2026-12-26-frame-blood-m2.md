@@ -210,6 +210,13 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 28: M3.2m audio reactivity (0.27.0)
+
+- [x] FFT + band analyzer + WASAPI loopback capture thread in win_scene.cpp; public audio feed/get/start/stop API; host starts capture in win_desktop.cpp.
+- [x] SceneScript audio.bass/mid/treble/level, engine.audio.*, audio["key"]; ScriptCtx.audio snapshot.
+- [x] Fixture tests/fixtures/we-audio (tools/make_audio_fixture.ps1); selftests -113..-120; we-scene script-prop audio.level + GPU selftest tone feed.
+- [x] Verification: probe scene rc=0/gpu rc=0; loopback start/stop live check; live smoke we-audio + we-scene; blood check/lint/test/build; docs+version 0.27.0; commit+push+CI.
+
 ### Task 27: M3.2l SceneScript context (0.26.0)
 
 - [x] project.json general.properties -> scene user_props; ScriptCtx/fb_make_script_ctx; JsInterp builtins engine.userProperties/userProperties/thisLayer/thisScene; scriptproperties {user} binding; particle override ctx via fb_p_advance_to.
