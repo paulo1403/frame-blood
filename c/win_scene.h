@@ -48,6 +48,8 @@
  *     thisLayer/thisScene in layer, effect and particle override scripts.
  *   - M3.2m audio reactivity: WASAPI loopback capture + 1024-pt FFT, bands bass/mid/
  *     treble/level exposed to SceneScript as audio.* / engine.audio.*.
+ *   - M3.2n puppet .mdl warp meshes: MDLV/MDLS parser, default-pose bone skinning and
+ *     CPU/GPU textured triangle rendering for model JSON "puppet" layers (no MDLA yet).
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes

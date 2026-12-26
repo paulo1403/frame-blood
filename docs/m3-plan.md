@@ -192,6 +192,10 @@ deferred (`docs/linux-status.md`).
   thread (default render endpoint, float32/PCM16); audio.foo/engine.audio.foo in scripts;
   audio_feed/audio_get for deterministic tests; host starts capture for scenes. Fixture
   we-audio (-113..-120); we-scene script-prop uses audio.level in GPU-vs-CPU selftest.
+- **M3.2n puppet .mdl warp meshes (DONE, 0.28.0)**: MDLV/ MDLS parser, default-pose bone
+  skinning (4 weights, hierarchy), LayerKind::Puppet, CPU triangle raster + GPU per-triangle
+  quad emission, fixtures we-puppet (-121..-124) and we-scene twist.mdl (GPU compare). MDLA
+  animation/attachments/channelmap submeshes not applied yet.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
   user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
   SceneScript (embedded QuickJS; property scripts, mouse/time/audio input); puppet `.mdl`

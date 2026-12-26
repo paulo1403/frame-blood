@@ -251,7 +251,8 @@ $sceneJson = @'
     { "id": 19, "name": "comet", "particle": "particles/comet.json", "visible": true,
       "instanceoverride": { "size": { "value": 1.0, "script": "export function update(value) { return 0.8 + 0.3 * Math.sin(engine.runtime * 4.0); }" } } },
     { "id": 20, "name": "script-prop", "solid": true, "origin": { "value": "60 4 0", "script": "export function update(value) { const k = thisScene.width / 640; return [thisLayer.origin[0] + k, thisLayer.origin[1], 0]; }" }, "size": "2 2", "color": "1 1 1", "alpha": 1.0, "visible": true,
-      "effects": [ { "file": "effects/tint/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_color": { "value": "1 1 1", "script": "export function update(value) { const p = userProperties.accent; const a = 0.6 + 0.4 * audio.level; return [p[0] / 255 * a, p[1] / 255 * a, p[2] / 255 * a]; }" } } } ] } ] }
+      "effects": [ { "file": "effects/tint/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_color": { "value": "1 1 1", "script": "export function update(value) { const p = userProperties.accent; const a = 0.6 + 0.4 * audio.level; return [p[0] / 255 * a, p[1] / 255 * a, p[2] / 255 * a]; }" } } } ] } ] },
+    { "id": 21, "name": "puppet", "image": "models/twist.json", "origin": "50 10 0", "visible": true }
   ]
 }
 '@
@@ -423,6 +424,74 @@ $projectJson = @'
 }
 '@
 
+# M3.2n puppet: MDLV0019 mesh + MDLS0002 two-bone skeleton (root + hand default pose +3,+2)
+# with material materials/twist.json and an 8x4 red/green texture.
+function TwistMdl([string]$mat) {
+    $ms = New-Object System.IO.MemoryStream
+    $bw = New-Object System.IO.BinaryWriter($ms)
+    Put $ms (Magic9 "MDLV0019")
+    $bw.Write([uint32]0x01800009); $bw.Write([uint32]1); $bw.Write([uint32]1)
+    Put $ms ([Text.Encoding]::UTF8.GetBytes($mat)); $bw.Write([byte]0)
+    $bw.Write([uint32]0)
+    for ($i = 0; $i -lt 6; $i++) { $bw.Write([single]0) }
+    $bw.Write([uint32]0x01800009)
+    $verts = @(
+        @(-6.0,-3.0,0,0.0,1.0), @(0.0,-3.0,0,0.5,1.0), @(0.0,3.0,0,0.5,0.0), @(-6.0,3.0,0,0.0,0.0),
+        @(0.0,-3.0,1,0.5,1.0), @(6.0,-3.0,1,1.0,1.0), @(6.0,3.0,1,1.0,0.0), @(0.0,3.0,1,0.5,0.0)
+    )
+    $bw.Write([uint32]($verts.Count * 52))
+    foreach ($v in $verts) {
+        $bw.Write([single]$v[0]); $bw.Write([single]$v[1]); $bw.Write([single]0)
+        $bw.Write([uint32]$v[2]); $bw.Write([uint32]0); $bw.Write([uint32]0); $bw.Write([uint32]0)
+        $bw.Write([single]1); $bw.Write([single]0); $bw.Write([single]0); $bw.Write([single]0)
+        $bw.Write([single]$v[3]); $bw.Write([single]$v[4])
+    }
+    $idx = @(0,1,2, 0,2,3, 4,5,6, 4,6,7)
+    $bw.Write([uint32]($idx.Count * 2))
+    foreach ($i in $idx) { $bw.Write([uint16]$i) }
+    $bw.Flush()
+    $meshBytes = $ms.ToArray()
+    $ms = New-Object System.IO.MemoryStream
+    $bw = New-Object System.IO.BinaryWriter($ms)
+    Put $ms (Magic9 "MDLS0002")
+    $bw.Write([uint32]0); $bw.Write([uint32]2)
+    $ident = @(1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 0.0,0.0,0.0,1.0)
+    Put $ms ([Text.Encoding]::UTF8.GetBytes("root")); $bw.Write([byte]0)
+    $bw.Write([uint32]0); $bw.Write([int32]-1); $bw.Write([uint32]64)
+    foreach ($f in $ident) { $bw.Write([single]$f) }
+    Put $ms ([Text.Encoding]::UTF8.GetBytes("{}")); $bw.Write([byte]0)
+    Put $ms ([Text.Encoding]::UTF8.GetBytes("hand")); $bw.Write([byte]0)
+    $bw.Write([uint32]0); $bw.Write([int32]0); $bw.Write([uint32]64)
+    foreach ($f in $ident) { $bw.Write([single]$f) }
+    Put $ms ([Text.Encoding]::UTF8.GetBytes("{}")); $bw.Write([byte]0)
+    $bw.Write([byte]0); $bw.Write([byte]0); $bw.Write([byte]1)
+    foreach ($f in $ident) { $bw.Write([single]$f) }
+    $hand = @(1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 3.0,2.0,0.0,1.0)
+    foreach ($f in $hand) { $bw.Write([single]$f) }
+    $bw.Flush()
+    $skelBytes = $ms.ToArray()
+    [BitConverter]::GetBytes([uint32]($meshBytes.Length + $skelBytes.Length)).CopyTo($skelBytes, 9)
+    return ($meshBytes + $skelBytes + [byte[]]@(0))
+}
+$twistMdl = TwistMdl "materials/twist.json"
+$twistModel = '{ "puppet": "models/twist.mdl", "width": 12, "height": 6 }'
+$twistMat = '{ "passes": [ { "blending": "translucent", "shader": "genericimage2", "textures": ["materials/twist.tex"], "combos": {}, "constantshadervalues": {} } ] }'
+$tms = New-Object System.IO.MemoryStream
+Put $tms (Magic9 "TEXV0005"); Put $tms (Magic9 "TEXI0001")
+$tbw = New-Object System.IO.BinaryWriter($tms)
+$tbw.Write([uint32]0); $tbw.Write([uint32]0)
+$tbw.Write([uint32]8); $tbw.Write([uint32]4); $tbw.Write([uint32]8); $tbw.Write([uint32]4); $tbw.Write([uint32]0)
+Put $tms (Magic9 "TEXB0001")
+$tbw.Write([uint32]1); $tbw.Write([uint32]1); $tbw.Write([uint32]8); $tbw.Write([uint32]4)
+$traw = New-Object byte[] (8 * 4 * 4)
+for ($y = 0; $y -lt 4; $y++) { for ($x = 0; $x -lt 8; $x++) {
+    $o = ($y * 8 + $x) * 4
+    if ($x -lt 4) { $traw[$o] = 255 } else { $traw[$o+1] = 255 }
+    $traw[$o+3] = 255
+} }
+$tbw.Write([uint32]$traw.Length); Put $tms $traw; $tbw.Flush()
+$twistTex = $tms.ToArray()
+
 $entries = @(
     @{ Path = "scene.json"; Data = (JsonBytes $sceneJson) },
     @{ Path = "models/checker.json"; Data = (JsonBytes $checkerModel) },
@@ -445,7 +514,11 @@ $entries = @(
     @{ Path = "materials/sparks.tex"; Data = $sparksTex },
     @{ Path = "particles/swirl.json"; Data = (JsonBytes $swirlJson) },
     @{ Path = "particles/swirlkid.json"; Data = (JsonBytes $swirlKidJson) },
-    @{ Path = "particles/comet.json"; Data = (JsonBytes $cometJson) }
+    @{ Path = "particles/comet.json"; Data = (JsonBytes $cometJson) },
+    @{ Path = "models/twist.json"; Data = (JsonBytes $twistModel) },
+    @{ Path = "models/twist.mdl"; Data = $twistMdl },
+    @{ Path = "materials/twist.json"; Data = (JsonBytes $twistMat) },
+    @{ Path = "materials/twist.tex"; Data = $twistTex }
 )
 $pkg = New-Pkg $entries
 

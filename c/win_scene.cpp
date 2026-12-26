@@ -1035,7 +1035,322 @@ static bool fb_mat_finite(const Mat2 &m) {
            std::isfinite(m.tx) && std::isfinite(m.ty);
 }
 
-enum class LayerKind { Solid, Image, Particle };
+/* ---- M3.2n .mdl puppet warp mesh (clean-room parser from docs/formats/mdl.md notes) ----
+ * Supports MDLV#### mesh submeshes (interleaved position/normal/tangent/blend index+weight/
+ * uv/uv4, u16 indices), MDLS#### skeleton (bind matrices, optional default assembled pose),
+ * rest-pose skinning: M_skin[i] = W_pose[i] * inverse(W_bind[i]). MDLA animations, MDAT
+ * attachments and channelmap submeshes are parsed around/skipped (not rendered yet). */
+struct Mat4 {
+    double m[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}; /* column-major */
+};
+static Mat4 fb_m4_mul(const Mat4 &a, const Mat4 &b) {
+    Mat4 r;
+    for (int col = 0; col < 4; col++)
+        for (int row = 0; row < 4; row++) {
+            double s = 0.0;
+            for (int k = 0; k < 4; k++) s += a.m[k * 4 + row] * b.m[col * 4 + k];
+            r.m[col * 4 + row] = s;
+        }
+    return r;
+}
+static bool fb_m4_inv(const Mat4 &in, Mat4 &out) {
+    double a[4][8];
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 8; c++) a[r][c] = c < 4 ? in.m[c * 4 + r] : (c - 4 == r ? 1.0 : 0.0);
+    for (int col = 0; col < 4; col++) {
+        int piv = col;
+        for (int r = col + 1; r < 4; r++)
+            if (std::fabs(a[r][col]) > std::fabs(a[piv][col])) piv = r;
+        if (!(std::fabs(a[piv][col]) > 1e-12) || !std::isfinite(a[piv][col])) return false;
+        if (piv != col)
+            for (int c = 0; c < 8; c++) std::swap(a[col][c], a[piv][c]);
+        const double d = a[col][col];
+        for (int c = 0; c < 8; c++) a[col][c] /= d;
+        for (int r = 0; r < 4; r++) {
+            if (r == col) continue;
+            const double f = a[r][col];
+            if (f == 0.0) continue;
+            for (int c = 0; c < 8; c++) a[r][c] -= f * a[col][c];
+        }
+    }
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++) out.m[c * 4 + r] = a[r][c + 4];
+    return true;
+}
+struct MdlCursor {
+    const uint8_t *p = nullptr;
+    size_t n = 0, o = 0;
+    bool need(size_t k) const { return o <= n && k <= n - o; }
+    bool u8(uint8_t &v) { if (!need(1)) return false; v = p[o++]; return true; }
+    bool u16(uint16_t &v) { if (!need(2)) return false; v = (uint16_t)(p[o] | (p[o + 1] << 8)); o += 2; return true; }
+    bool u32(uint32_t &v) {
+        if (!need(4)) return false;
+        v = (uint32_t)p[o] | ((uint32_t)p[o + 1] << 8) | ((uint32_t)p[o + 2] << 16) | ((uint32_t)p[o + 3] << 24);
+        o += 4;
+        return true;
+    }
+    bool i32(int32_t &v) { uint32_t u = 0; if (!u32(u)) return false; v = (int32_t)u; return true; }
+    bool f32(float &v) { uint32_t u = 0; if (!u32(u)) return false; std::memcpy(&v, &u, 4); return true; }
+    bool fd(double &v) { float f = 0; if (!f32(f)) return false; v = (double)f; return true; }
+    bool cstr(std::string &s) {
+        s.clear();
+        for (size_t i = 0; i < 1024; i++) {
+            uint8_t c = 0;
+            if (!u8(c)) return false;
+            if (c == 0) return true;
+            s.push_back((char)c);
+        }
+        return false;
+    }
+    bool magic9(char out[10]) {
+        if (!need(9)) return false;
+        std::memcpy(out, p + o, 9);
+        out[9] = '\0';
+        o += 9;
+        return out[8] == '\0';
+    }
+};
+struct PuppetVertex {
+    float x = 0.0f, y = 0.0f; /* current local position (after skinning, scene units, y up) */
+    float u = 0.0f, v = 0.0f; /* normalized texture coordinates */
+    int bone[4] = {0, 0, 0, 0};
+    float weight[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    bool skinned = false;
+};
+struct PuppetMesh {
+    std::string material;          /* primary submesh material path from MDLV (may be empty) */
+    std::vector<PuppetVertex> verts;
+    std::vector<uint32_t> indices; /* triangle list */
+    int bone_count = 0;
+    bool has_skin = false;
+    bool has_animation_section = false;
+};
+
+static bool fb_mdl_parse(const uint8_t *data, size_t size, const std::string &label, PuppetMesh &out, Diag &diag) {
+    out = PuppetMesh();
+    auto bad = [&](const char *why) {
+        diag.add("%s: puppet .mdl skipped (%s)", label.c_str(), why);
+        return false;
+    };
+    if (!data || size < 9 + 12) return bad("file too small");
+    MdlCursor r;
+    r.p = data;
+    r.n = size;
+    char magic[10];
+    if (!r.magic9(magic) || std::memcmp(magic, "MDLV", 4) != 0) return bad("missing MDLV header");
+    int ver = 0;
+    for (int i = 4; i < 8; i++) {
+        if (magic[i] < '0' || magic[i] > '9') return bad("bad MDLV version");
+        ver = ver * 10 + (magic[i] - '0');
+    }
+    uint32_t model_flags = 0, material_count = 0, submesh_count = 0;
+    if (!r.u32(model_flags) || !r.u32(material_count) || !r.u32(submesh_count)) return bad("truncated header");
+    if (submesh_count == 0 || submesh_count > 64) return bad("bad submesh count");
+    const uint32_t kKnownFlags = 0x00000001u | 0x00000002u | 0x00000004u | 0x00800000u | 0x01000000u | 0x00000008u |
+                                0x00000020u;
+    bool got_mesh = false;
+    for (uint32_t si = 0; si < submesh_count; si++) {
+        const uint32_t mc = std::max<uint32_t>(material_count, 1u);
+        std::string mat0;
+        for (uint32_t mi = 0; mi < mc; mi++) {
+            std::string mp;
+            if (!r.cstr(mp)) return bad("truncated material path");
+            if (mi == 0) mat0 = mp;
+        }
+        uint32_t kind = 0;
+        if (!r.u32(kind)) return bad("truncated submesh kind");
+        if (kind != 0 && kind != 2) return bad("unknown submesh kind");
+        if (kind == 2) {
+            uint32_t blend_count = 0;
+            if (!r.u32(blend_count)) return bad("truncated channelmap submesh");
+        }
+        uint32_t vflags = model_flags;
+        if (ver >= 17) {
+            for (int k = 0; k < 6; k++) {
+                float f = 0;
+                if (!r.f32(f)) return bad("truncated submesh bounds");
+            }
+            if (!r.u32(vflags)) return bad("truncated vertex flags");
+        }
+        if (vflags & ~kKnownFlags) {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "unsupported vertex flags 0x%08x", vflags);
+            return bad(buf);
+        }
+        uint32_t vbl = 0, ibl = 0;
+        if (!r.u32(vbl)) return bad("truncated vertex byte length");
+        size_t stride = 0;
+        if (vflags & 0x1u) stride += 12;        /* position */
+        if (vflags & 0x2u) stride += 12;        /* normal */
+        if (vflags & 0x4u) stride += 16;        /* tangent4 */
+        if (vflags & 0x800000u) stride += 16;   /* blend indices (u32 x4) */
+        if (vflags & 0x1000000u) stride += 16;  /* blend weights (f32 x4) */
+        if (vflags & 0x8u) stride += 8;         /* texcoord */
+        if (vflags & 0x20u) stride += 16;       /* texcoord vec4 */
+        if (stride == 0 || (vbl % stride) != 0) return bad("bad vertex buffer size");
+        const size_t vcount = vbl / stride;
+        if (vcount == 0 || vcount > 20000) return bad("too many or no vertices");
+        if (!r.need(vbl)) return bad("truncated vertex data");
+        const size_t vstart = r.o;
+        r.o += vbl;
+        if (!r.u32(ibl)) return bad("truncated index byte length");
+        if ((ibl % 2) != 0 || ((ibl / 2) % 3) != 0) return bad("bad index buffer size");
+        const size_t icount = ibl / 2;
+        if (icount > 120000) return bad("too many indices");
+        if (!r.need(ibl)) return bad("truncated index data");
+        const size_t istart = r.o;
+        r.o += ibl;
+        if (ver >= 23) {
+            uint32_t pad = 0;
+            if (!r.u32(pad)) return bad("truncated MDLV trailer");
+            uint16_t pad2 = 0;
+            if (!r.u16(pad2)) return bad("truncated MDLV trailer");
+        }
+        if (got_mesh || kind == 2) continue; /* ponytail: only the first renderable submesh renders */
+        if (!(vflags & 0x1u)) return bad("puppet mesh has no positions");
+        if (!(vflags & 0x8u)) return bad("puppet mesh has no texcoords");
+        const uint8_t *vb = data + vstart;
+        for (size_t vi = 0; vi < vcount; vi++) {
+            const uint8_t *vp = vb + vi * stride;
+            size_t vo = 0;
+            auto rf = [&]() {
+                float f = 0;
+                std::memcpy(&f, vp + vo, 4);
+                vo += 4;
+                return f;
+            };
+            auto ru = [&]() {
+                uint32_t u = 0;
+                std::memcpy(&u, vp + vo, 4);
+                vo += 4;
+                return u;
+            };
+            PuppetVertex pvx;
+            pvx.x = rf();
+            pvx.y = rf();
+            (void)rf(); /* z */
+            if (vflags & 0x2u) vo += 12;
+            if (vflags & 0x4u) vo += 16;
+            if (vflags & 0x800000u) {
+                for (int k = 0; k < 4; k++) pvx.bone[k] = (int)ru();
+            }
+            if (vflags & 0x1000000u) {
+                for (int k = 0; k < 4; k++) pvx.weight[k] = rf();
+                pvx.skinned = true;
+            }
+            if (vflags & 0x8u) {
+                pvx.u = rf();
+                pvx.v = rf();
+            }
+            if (vflags & 0x20u) vo += 16;
+            if (!std::isfinite(pvx.x) || !std::isfinite(pvx.y) || !std::isfinite(pvx.u) || !std::isfinite(pvx.v))
+                return bad("non-finite vertex");
+            out.verts.push_back(pvx);
+        }
+        out.indices.resize(icount);
+        for (size_t ii = 0; ii < icount; ii++) {
+            uint16_t idx = (uint16_t)(data[istart + ii * 2] | (data[istart + ii * 2 + 1] << 8));
+            if ((size_t)idx >= vcount) return bad("index out of range");
+            out.indices[ii] = idx;
+        }
+        out.material = mat0;
+        got_mesh = true;
+    }
+    if (!got_mesh) return bad("no renderable submesh");
+
+    /* Optional MDLS skeleton section. */
+    const size_t after_mesh = r.o;
+    if (r.need(9)) {
+        char sm[10];
+        r.magic9(sm);
+        if (std::memcmp(sm, "MDLS", 4) == 0) {
+            uint32_t sec_end = 0, bone_count = 0;
+            if (!r.u32(sec_end) || !r.u32(bone_count)) return bad("truncated skeleton header");
+            if (bone_count == 0 || bone_count > 256 || sec_end > size || sec_end < r.o)
+                return bad("invalid skeleton header");
+            std::vector<int> parent(bone_count, -1);
+            std::vector<Mat4> bind_local(bone_count), bind_world(bone_count), pose_local(bone_count),
+                pose_world(bone_count), skin(bone_count);
+            for (uint32_t bi = 0; bi < bone_count; bi++) {
+                std::string bname, constraints;
+                uint32_t flags = 0, mbytes = 0;
+                int32_t par = -1;
+                if (!r.cstr(bname) || !r.u32(flags) || !r.i32(par) || !r.u32(mbytes)) return bad("truncated bone");
+                if (mbytes != 64) return bad("bone matrix is not 4x4");
+                for (int k = 0; k < 16; k++)
+                    if (!r.fd(bind_local[bi].m[k])) return bad("truncated bone matrix");
+                if (!r.cstr(constraints)) return bad("truncated bone constraints");
+                if (par < -1 || par >= (int32_t)bone_count || par == (int32_t)bi) return bad("bad bone parent");
+                parent[bi] = par;
+            }
+            uint8_t f0 = 0, f1 = 0, has_default = 0;
+            if (!r.u8(f0) || !r.u8(f1) || !r.u8(has_default)) return bad("truncated skeleton tail");
+            for (uint32_t bi = 0; bi < bone_count; bi++) pose_local[bi] = bind_local[bi];
+            if (has_default) {
+                for (uint32_t bi = 0; bi < bone_count; bi++)
+                    for (int k = 0; k < 16; k++)
+                        if (!r.fd(pose_local[bi].m[k])) return bad("truncated default pose");
+            }
+            if (r.o > sec_end) return bad("skeleton overruns section");
+            r.o = sec_end;
+            out.bone_count = (int)bone_count;
+            std::vector<char> done_b(bone_count, 0), done_p(bone_count, 0);
+            auto resolve = [&](auto &&self, int i, const std::vector<Mat4> &loc, std::vector<Mat4> &world,
+                               std::vector<char> &done, int depth) -> bool {
+                if (i < 0) return false;
+                if (done[(size_t)i]) return true;
+                if (depth > 128) return false;
+                const int p = parent[(size_t)i];
+                if (p < 0) world[(size_t)i] = loc[(size_t)i];
+                else {
+                    if (!self(self, p, loc, world, done, depth + 1)) return false;
+                    world[(size_t)i] = fb_m4_mul(world[(size_t)p], loc[(size_t)i]);
+                }
+                done[(size_t)i] = 1;
+                return true;
+            };
+            for (uint32_t bi = 0; bi < bone_count; bi++) {
+                if (!resolve(resolve, (int)bi, bind_local, bind_world, done_b, 0) ||
+                    !resolve(resolve, (int)bi, pose_local, pose_world, done_p, 0))
+                    return bad("invalid bone hierarchy");
+                if (!fb_m4_inv(bind_world[bi], skin[bi])) return bad("singular bind matrix");
+                skin[bi] = fb_m4_mul(pose_world[bi], skin[bi]);
+            }
+            out.has_skin = true;
+            for (PuppetVertex &pvx : out.verts) {
+                if (!pvx.skinned) continue;
+                double wsum = 0.0;
+                for (int k = 0; k < 4; k++) wsum += (double)pvx.weight[k];
+                if (!(wsum > 1e-9)) continue; /* zero weights keep the rest position */
+                double sx = 0.0, sy = 0.0, sw = 0.0;
+                for (int k = 0; k < 4; k++) {
+                    const double wk = (double)pvx.weight[k];
+                    if (wk == 0.0) continue;
+                    const int bi = pvx.bone[k];
+                    if (bi < 0 || (uint32_t)bi >= bone_count) return bad("blend index out of range");
+                    const Mat4 &M = skin[(size_t)bi];
+                    sx += wk * (M.m[0] * pvx.x + M.m[4] * pvx.y + M.m[12]);
+                    sy += wk * (M.m[1] * pvx.x + M.m[5] * pvx.y + M.m[13]);
+                    sw += wk;
+                }
+                pvx.x = (float)(sx / sw);
+                pvx.y = (float)(sy / sw);
+                if (!std::isfinite(pvx.x) || !std::isfinite(pvx.y)) return bad("non-finite skinned vertex");
+            }
+        } else {
+            r.o = after_mesh; /* unknown/other section: stop parsing sections */
+        }
+    }
+    if (r.need(9)) {
+        char nm[10];
+        std::memcpy(nm, data + r.o, 9);
+        nm[9] = '\0';
+        if (std::memcmp(nm, "MDLA", 4) == 0) out.has_animation_section = true;
+    }
+    return true;
+}
+
+enum class LayerKind { Solid, Image, Particle, Puppet };
 
 /* ---- M3.1b timeline animation (clean-room keyframe playback from scene.json) ---- */
 struct AnimKey {
@@ -1298,6 +1613,7 @@ struct Layer {
     bool visible_default = true;
     std::vector<LayerEffect> effects;      /* whitelisted visible effects, in list order */
     std::shared_ptr<ParticleSystem> particle; /* M3.1c particle layer (kind == Particle) */
+    std::shared_ptr<PuppetMesh> puppet;       /* M3.2n .mdl puppet warp mesh (kind == Puppet) */
     std::shared_ptr<Texture> tex;
     Mat2 local;
     Mat2 world;
@@ -4661,6 +4977,8 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             }
 
             bool added = false;
+            double puppet_w = 0.0, puppet_h = 0.0;
+            std::shared_ptr<PuppetMesh> puppet_mesh;
             if (is_solid || (fullscreen && image_path.empty() && material_path.empty())) {
                 L.kind = LayerKind::Solid;
                 if (has_size && size[0] > 0 && size[1] > 0) {
@@ -4697,16 +5015,42 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                     }
                     std::string mmaterial;
                     if (mj.get("material")) fb_json_str(mj.get("material"), mmaterial);
+                    if (mj.get("width")) {
+                        double wv = 0.0;
+                        if (fb_json_num(mj.get("width"), wv) && wv > 0.0) puppet_w = wv;
+                    }
+                    if (mj.get("height")) {
+                        double hv = 0.0;
+                        if (fb_json_num(mj.get("height"), hv) && hv > 0.0) puppet_h = hv;
+                    }
+                    if (mj.get("puppet")) {
+                        std::string pup;
+                        if (!fb_json_str(mj.get("puppet"), pup) || pup.empty()) {
+                            diag.add("%s: model '%s' has an invalid puppet path; layer skipped", label.c_str(),
+                                     mpath.c_str());
+                            continue;
+                        }
+                        std::vector<uint8_t> pbytes;
+                        std::string perr;
+                        if (!fb_vfs_read(vfs, pup, pbytes, perr)) {
+                            diag.add("%s: %s; layer skipped", label.c_str(), perr.c_str());
+                            continue;
+                        }
+                        puppet_mesh = std::make_shared<PuppetMesh>();
+                        if (!fb_mdl_parse(pbytes.data(), pbytes.size(), label, *puppet_mesh, diag)) {
+                            puppet_mesh.reset();
+                            continue;
+                        }
+                        if (mmaterial.empty()) mmaterial = puppet_mesh->material;
+                        if (puppet_mesh->has_animation_section)
+                            diag.add("%s: puppet MDLA animations are not applied yet; using the rest pose",
+                                     label.c_str());
+                    }
                     if (mmaterial.empty()) {
                         diag.add("%s: model '%s' has no material; layer skipped", label.c_str(), mpath.c_str());
                         continue;
                     }
                     mat_path = mmaterial;
-                    if (mj.get("puppet")) {
-                        std::string pup;
-                        if (fb_json_str(mj.get("puppet"), pup) && !pup.empty())
-                            diag.add("%s: puppet model '%s' close_toimated as a static quad", label.c_str(), mpath.c_str());
-                    }
                 }
                 std::vector<uint8_t> matbytes;
                 std::string materr;
@@ -4779,16 +5123,33 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                                  label.c_str(), tex->frames.size());
                     }
                 }
-                L.kind = LayerKind::Image;
                 L.tex = tex;
-                if (has_size && size[0] > 0 && size[1] > 0) {
-                    L.w = size[0];
-                    L.h = size[1];
+                if (puppet_mesh) {
+                    L.kind = LayerKind::Puppet;
+                    L.puppet = puppet_mesh;
+                    L.sprite = false;
+                    if (has_size && size[0] > 0 && size[1] > 0) {
+                        L.w = size[0];
+                        L.h = size[1];
+                    } else if (puppet_w > 0.0 && puppet_h > 0.0) {
+                        L.w = puppet_w;
+                        L.h = puppet_h;
+                    } else {
+                        L.w = (double)tex->w;
+                        L.h = (double)tex->h;
+                    }
+                    added = true;
                 } else {
-                    L.w = (double)tex->w;
-                    L.h = (double)tex->h;
+                    L.kind = LayerKind::Image;
+                    if (has_size && size[0] > 0 && size[1] > 0) {
+                        L.w = size[0];
+                        L.h = size[1];
+                    } else {
+                        L.w = (double)tex->w;
+                        L.h = (double)tex->h;
+                    }
+                    added = true;
                 }
-                added = true;
             } else if (copybg) {
                 diag.add("%s: copybackground layer skipped (unsupported)", label.c_str());
             } else if (!particle.empty()) {
@@ -4888,6 +5249,15 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             parse_prop_script("brightness", L.sc_brightness);
             parse_prop_script("visible", L.sc_visible);
             fb_parse_layer_effects(obj.get("effects"), vfs, label, L, unsupported_fx, unsupported_fx_n, diag);
+            if (L.kind == LayerKind::Puppet) {
+                for (const LayerEffect &ef : L.effects) {
+                    if (ef.kind != EffectKind::Tint && ef.kind != EffectKind::Opacity && ef.kind != EffectKind::Brightness) {
+                        diag.add("%s: only tint/opacity/brightness effects apply to puppet layers; other effects ignored",
+                                 label.c_str());
+                        break;
+                    }
+                }
+            }
             layers.push_back(std::move(L));
         }
     }
@@ -5322,6 +5692,39 @@ static void fb_box_blur_v(const float *src, float *dst, int w, int h, int r) {
     }
 }
 
+/* Premultiplied RGBA texel sample at normalized (u,v) (nearest or bilinear, clamp-to-edge). */
+static inline void fb_texel_premul(const uint8_t *trgba, int tw, int th, bool nearest, double u, double v,
+                                   double &r, double &g, double &b, double &a) {
+    if (nearest) {
+        int tx = std::clamp((int)std::floor(u * tw), 0, tw - 1);
+        int ty = std::clamp((int)std::floor(v * th), 0, th - 1);
+        const uint8_t *p = trgba + ((size_t)ty * (size_t)tw + (size_t)tx) * 4;
+        a = p[3] / 255.0;
+        r = (p[0] / 255.0) * a;
+        g = (p[1] / 255.0) * a;
+        b = (p[2] / 255.0) * a;
+        return;
+    }
+    const double fx = u * tw - 0.5, fy = v * th - 0.5;
+    const double flx = std::floor(fx), fly = std::floor(fy);
+    const double wx = fx - flx, wy = fy - fly;
+    int ix0 = (int)flx, iy0 = (int)fly, ix1 = ix0 + 1, iy1 = iy0 + 1;
+    ix0 = std::clamp(ix0, 0, tw - 1);
+    ix1 = std::clamp(ix1, 0, tw - 1);
+    iy0 = std::clamp(iy0, 0, th - 1);
+    iy1 = std::clamp(iy1, 0, th - 1);
+    const uint8_t *p00 = trgba + ((size_t)iy0 * (size_t)tw + (size_t)ix0) * 4;
+    const uint8_t *p10 = trgba + ((size_t)iy0 * (size_t)tw + (size_t)ix1) * 4;
+    const uint8_t *p01 = trgba + ((size_t)iy1 * (size_t)tw + (size_t)ix0) * 4;
+    const uint8_t *p11 = trgba + ((size_t)iy1 * (size_t)tw + (size_t)ix1) * 4;
+    const double w00 = (1 - wx) * (1 - wy), w10 = wx * (1 - wy), w01 = (1 - wx) * wy, w11 = wx * wy;
+    const double a00 = p00[3] / 255.0, a10 = p10[3] / 255.0, a01 = p01[3] / 255.0, a11 = p11[3] / 255.0;
+    r = (p00[0] * a00 * w00 + p10[0] * a10 * w10 + p01[0] * a01 * w01 + p11[0] * a11 * w11) / 255.0;
+    g = (p00[1] * a00 * w00 + p10[1] * a10 * w10 + p01[1] * a01 * w01 + p11[1] * a11 * w11) / 255.0;
+    b = (p00[2] * a00 * w00 + p10[2] * a10 * w10 + p01[2] * a01 * w01 + p11[2] * a11 * w11) / 255.0;
+    a = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
+}
+
 /* Composites cached layers over the clear color, premultiplied source-over. */
 static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out, int ow, int oh) {
     if (!out || ow <= 0 || oh <= 0) return -1;
@@ -5690,6 +6093,75 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
         render_sys(render_sys, ps, Mat2());
     };
 
+    /* M3.2n: rasterizes a skinned .mdl puppet mesh (textured triangles, premultiplied over). */
+    auto raster_puppet = [&](const Layer &L, float *dst_canvas, const LayerLook &look) {
+        if (!L.puppet) return;
+        const Texture *tex = L.tex.get();
+        if (!tex || !tex->valid_image(0)) return;
+        const uint8_t *trgba = tex->image_rgba(0);
+        const int tw = tex->image_w(0), th = tex->image_h(0);
+        if (!trgba || tw <= 0 || th <= 0) return;
+        double off_x = 0.0, off_y = 0.0;
+        fb_parallax_offset(sc, L, cx, cy, off_x, off_y);
+        Mat2 W = L.world;
+        W.tx += off_x;
+        W.ty += off_y;
+        if (!fb_mat_finite(W)) return;
+        const double br = std::clamp(L.brightness, 0.0, 1.0);
+        const double cr = std::clamp(L.cr * br * look.tint_r, 0.0, 1.0);
+        const double cg = std::clamp(L.cg * br * look.tint_g, 0.0, 1.0);
+        const double cb = std::clamp(L.cb * br * look.tint_b, 0.0, 1.0);
+        const double la = std::clamp(std::clamp(L.alpha, 0.0, 1.0) * look.alpha_mul, 0.0, 1.0);
+        if (la <= 0.0) return;
+        const std::vector<PuppetVertex> &vs = L.puppet->verts;
+        const std::vector<uint32_t> &is = L.puppet->indices;
+        for (size_t ti = 0; ti + 2 < is.size(); ti += 3) {
+            const PuppetVertex &a = vs[is[ti]], &b = vs[is[ti + 1]], &c = vs[is[ti + 2]];
+            auto proj = [&](const PuppetVertex &v, double &px, double &py) {
+                const double sx = W.a * v.x + W.b * v.y + W.tx;
+                const double sy = W.c * v.x + W.d * v.y + W.ty;
+                px = (sx - scene_left) * cover;
+                py = (scene_top - sy) * cover;
+            };
+            double ax = 0, ay = 0, bx = 0, by = 0, cx2 = 0, cy2 = 0;
+            proj(a, ax, ay);
+            proj(b, bx, by);
+            proj(c, cx2, cy2);
+            const double det = (bx - ax) * (cy2 - ay) - (cx2 - ax) * (by - ay);
+            if (!std::isfinite(det) || std::fabs(det) < 1e-9) continue;
+            const double inv = 1.0 / det;
+            const int px0 = std::max(0, (int)std::floor(std::min({ax, bx, cx2})));
+            const int px1 = std::min(ow, (int)std::ceil(std::max({ax, bx, cx2})));
+            const int py0 = std::max(0, (int)std::floor(std::min({ay, by, cy2})));
+            const int py1 = std::min(oh, (int)std::ceil(std::max({ay, by, cy2})));
+            if (px0 >= px1 || py0 >= py1) continue;
+            for (int y = py0; y < py1; y++) {
+                const double sy = (double)y + 0.5;
+                float *row = dst_canvas + ((size_t)y * (size_t)ow) * 4;
+                for (int x = px0; x < px1; x++) {
+                    const double sx = (double)x + 0.5;
+                    const double w0 = ((bx - sx) * (cy2 - sy) - (cx2 - sx) * (by - sy)) * inv;
+                    const double w1 = ((cx2 - sx) * (ay - sy) - (ax - sx) * (cy2 - sy)) * inv;
+                    const double w2 = 1.0 - w0 - w1;
+                    if (w0 < -1e-6 || w1 < -1e-6 || w2 < -1e-6) continue;
+                    const double u = w0 * a.u + w1 * b.u + w2 * c.u;
+                    const double v = w0 * a.v + w1 * b.v + w2 * c.v;
+                    if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) continue;
+                    double sr = 0, sg = 0, sb = 0, sa = 0;
+                    fb_texel_premul(trgba, tw, th, tex->nearest, u, v, sr, sg, sb, sa);
+                    if (sa <= 0.0) continue;
+                    const double outa = sa * la;
+                    float *dst = row + (size_t)x * 4;
+                    const float invf = (float)(1.0 - outa);
+                    dst[0] = (float)(sr * cr * la + dst[0] * invf);
+                    dst[1] = (float)(sg * cg * la + dst[1] * invf);
+                    dst[2] = (float)(sb * cb * la + dst[2] * invf);
+                    dst[3] = (float)(outa + dst[3] * invf);
+                }
+            }
+        }
+    };
+
     for (const Layer &L : layers_now) {
         if (L.skip) continue;
         if (L.w <= 0 || L.h <= 0) continue;
@@ -5697,6 +6169,10 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
         fb_layer_look(sc, L, sc.anim_time, look);
         if (L.kind == LayerKind::Particle) {
             if (L.particle) raster_particles(L, *L.particle, look);
+            continue;
+        }
+        if (L.kind == LayerKind::Puppet) {
+            raster_puppet(L, canvas.data(), look);
             continue;
         }
         int brx = 0, bry = 0;
@@ -7210,6 +7686,52 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -113;
             }
         }
+        /* M3.2n .mdl puppet warp mesh: rest-pose skinning (root stays, hand bone +3,+2). */
+        {
+            PuppetMesh badpm;
+            Diag bd;
+            const uint8_t junk[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+            if (fb_mdl_parse(junk, sizeof(junk), "junk", badpm, bd)) return -121;
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-puppet";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "puppet") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -121;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -121;
+                }
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                /* left half (root bone, unmoved): world x 26..32, y 15..21 -> pixel (29,18) red */
+                if (!(at(29, 18, 2) > 220 && at(29, 18, 1) < 40 && at(29, 18, 0) < 40)) {
+                    fb_win_scene_close(fx);
+                    return -122;
+                }
+                /* right half (hand bone, +3,+2): world x 35..41, y 17..23 -> pixel (38,16) green */
+                if (!(at(38, 16, 1) > 220 && at(38, 16, 2) < 40 && at(38, 16, 0) < 40)) {
+                    fb_win_scene_close(fx);
+                    return -123;
+                }
+                /* gap between the halves and the raised right half's old footprint stay clear */
+                auto clear_at = [&](int x, int y) {
+                    return at(x, y, 2) < 45 && at(x, y, 1) < 75 && at(x, y, 0) < 105;
+                };
+                if (!clear_at(33, 18) || !clear_at(36, 20)) {
+                    fb_win_scene_close(fx);
+                    return -124;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -121;
+            }
+        }
         return 0;
     }
     return 0;
@@ -7645,6 +8167,7 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
 
         UINT active = 0;
         UINT particle_verts = 0;
+        UINT puppet_verts = 0;
         UINT blur_quads = 0;
         for (const Layer &L : scene->layers) {
             if (L.skip || L.w <= 0 || L.h <= 0) continue;
@@ -7680,7 +8203,9 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
                 continue;
             }
             const Texture *t = nullptr;
-            if (L.kind == LayerKind::Image) t = L.tex.get();
+            if (L.kind == LayerKind::Image || L.kind == LayerKind::Puppet) t = L.tex.get();
+            if (L.kind == LayerKind::Puppet && L.puppet)
+                puppet_verts += (UINT)(L.puppet->indices.size() / 3) * 6; /* one 4-vertex quad per triangle */
             if (!t) continue;
             for (int img = 0; img < t->image_count(); img++) {
                 if (!t->valid_image(img)) continue;
@@ -7693,7 +8218,7 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
                 g->srvs[key] = srv;
             }
         }
-        UINT cap = std::max<UINT>(1, active) * 6 + particle_verts + blur_quads * 6;
+        UINT cap = std::max<UINT>(1, active) * 6 + particle_verts + puppet_verts + blur_quads * 6;
         if (cap > 1200000) cap = 1200000; /* ponytail: rope particles reserve 32 quads each; cap ~38 MB */
         D3D11_BUFFER_DESC vbd = {};
         vbd.ByteWidth = cap * (UINT)sizeof(FbGpuVertex);
@@ -7879,6 +8404,56 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                     }
                 };
                 emit_sys(emit_sys, ps, Mat2());
+                if (overflow) break;
+                continue;
+            }
+            if (L.kind == LayerKind::Puppet) {
+                if (!L.puppet || !L.tex || !L.tex->valid_image(0)) continue;
+                const Texture *ptx = L.tex.get();
+                auto pit = g->srvs.find(std::make_pair(ptx, 0));
+                if (pit == g->srvs.end()) continue;
+                double poff_x = 0.0, poff_y = 0.0;
+                fb_parallax_offset(*scene, L, nx, ny, poff_x, poff_y);
+                Mat2 PW = L.world;
+                PW.tx += poff_x;
+                PW.ty += poff_y;
+                if (!fb_mat_finite(PW)) continue;
+                LayerLook plook;
+                fb_layer_look(*scene, L, scene->anim_time, plook);
+                const double pbr = std::clamp(L.brightness, 0.0, 1.0);
+                const double pla = std::clamp(std::clamp(L.alpha, 0.0, 1.0) * plook.alpha_mul, 0.0, 1.0);
+                const float pcr = (float)(std::clamp(L.cr * pbr * plook.tint_r, 0.0, 1.0) * pla);
+                const float pcg = (float)(std::clamp(L.cg * pbr * plook.tint_g, 0.0, 1.0) * pla);
+                const float pcb = (float)(std::clamp(L.cb * pbr * plook.tint_b, 0.0, 1.0) * pla);
+                const float pca = (float)pla;
+                const std::vector<PuppetVertex> &pvs = L.puppet->verts;
+                const std::vector<uint32_t> &pis = L.puppet->indices;
+                const int order[6] = {0, 1, 2, 0, 2, 3};
+                for (size_t ti = 0; ti + 2 < pis.size() && !overflow; ti += 3) {
+                    if (cursor + 6 > g->vb_verts) {
+                        overflow = true;
+                        break;
+                    }
+                    FbGpuVertex corner[4];
+                    for (int k = 0; k < 4; k++) {
+                        const PuppetVertex &v = pvs[pis[ti + (size_t)(k < 3 ? k : 2)]];
+                        const double sx = PW.a * v.x + PW.b * v.y + PW.tx;
+                        const double sy = PW.c * v.x + PW.d * v.y + PW.ty;
+                        const double px = (sx - scene_left) * cover;
+                        const double py = (scene_top - sy) * cover;
+                        corner[k].x = (float)((px / (double)out_w) * 2.0 - 1.0);
+                        corner[k].y = (float)(1.0 - (py / (double)out_h) * 2.0);
+                        corner[k].u = v.u;
+                        corner[k].v = v.v;
+                        corner[k].r = pcr;
+                        corner[k].g = pcg;
+                        corner[k].b = pcb;
+                        corner[k].a = pca;
+                    }
+                    for (int k = 0; k < 6; k++) verts[cursor + k] = corner[order[k]];
+                    items.push_back({cursor, pit->second, ptx->nearest, false, 0, false, 0, 0, 0});
+                    cursor += 6;
+                }
                 if (overflow) break;
                 continue;
             }

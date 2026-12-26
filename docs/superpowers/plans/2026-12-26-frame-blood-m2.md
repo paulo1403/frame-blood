@@ -210,6 +210,13 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 29: M3.2n puppet .mdl warp meshes (0.28.0)
+
+- [x] Clean-room MDLV/MDLS parser + rest-pose skinning (hierarchy, default pose, inv bind, 4 weights) in win_scene.cpp; corrupt files refused with diag.
+- [x] LayerKind::Puppet, model JSON "puppet" wiring + material/size fallbacks, effect notes; CPU raster_puppet + GPU per-triangle quad emission and prepare texture/budget.
+- [x] Fixtures: tools/make_puppet_fixture.ps1 + tests/fixtures/we-puppet selftest -121..-124; we-scene twist.mdl puppet for GPU-vs-CPU compare.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smoke; docs+version 0.28.0; commit+push+CI.
+
 ### Task 28: M3.2m audio reactivity (0.27.0)
 
 - [x] FFT + band analyzer + WASAPI loopback capture thread in win_scene.cpp; public audio feed/get/start/stop API; host starts capture in win_desktop.cpp.
