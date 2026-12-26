@@ -56,6 +56,7 @@ typedef struct FbMonitor {
     FbDcomp *dcomp; /* non-NULL on the raised-desktop path */
     /* Wallpaper Engine scene (M3.0.1): cached handle + parallax cursor state */
     FbScene *scene;
+    int scene_gpu;         /* 1 = GPU scene path active (M3.1a); 0 = CPU compositor */
     double scene_cursor_x; /* last composited normalized cursor (-0.5..0.5) */
     double scene_cursor_y;
     double scene_last_ms;  /* fb_now_ms() of last recomposite, 0 = none yet */
@@ -149,10 +150,12 @@ static void fb_free_pixels(FbMonitor *h) {
 }
 
 static void fb_close_scene(FbMonitor *h) {
-    if (h && h->scene) {
-        fb_win_scene_close(h->scene);
+    if (!h) return;
+    if (h->scene) {
+        fb_win_scene_close(h->scene); /* also calls fb_win_scene_gpu_release */
         h->scene = NULL;
     }
+    h->scene_gpu = 0;
 }
 
 static void fb_cover_rect(FbMonitor *h, int *sx, int *sy, int *sw, int *sh) {
@@ -422,6 +425,69 @@ static int fb_dcomp_present(FbMonitor *h) {
     hr = d->swapchain->Present(0, 0);
     backbuffer->Release();
     if (FAILED(hr)) return -5;
+    return 0;
+}
+
+/* ---- M3.1a GPU scene path (D3D11 straight into the DComp swapchain backbuffer) ---- */
+
+/* Draws the monitor's GPU-prepared scene into the current backbuffer and presents.
+ * Returns 0 on success, negative if any step fails (nothing is left bound/referenced). */
+static int32_t fb_gpu_present_scene(FbMonitor *m, double nx, double ny) {
+    FbDcomp *d = m->dcomp;
+    if (!d || !m->scene || !m->scene_gpu) return -1;
+
+    ID3D11Texture2D *backbuffer = NULL;
+    HRESULT hr = d->swapchain->GetBuffer(0, IID_ID3D11Texture2D, (void **)&backbuffer);
+    if (FAILED(hr) || !backbuffer) return -2;
+
+    ID3D11RenderTargetView *rtv = NULL;
+    hr = d->device->CreateRenderTargetView((ID3D11Resource *)backbuffer, NULL, &rtv);
+    backbuffer->Release();
+    if (FAILED(hr) || !rtv) return -3;
+
+    d->context->OMSetRenderTargets(1, &rtv, NULL);
+    D3D11_VIEWPORT vp;
+    ZeroMemory(&vp, sizeof(vp));
+    vp.Width = (FLOAT)m->width;
+    vp.Height = (FLOAT)m->height;
+    vp.MaxDepth = 1.0f;
+    d->context->RSSetViewports(1, &vp);
+
+    int32_t rc = fb_win_scene_gpu_draw(m->scene, d->context, rtv, m->width, m->height, nx, ny);
+    /* Flip-model Present needs the backbuffer unbound first. */
+    d->context->OMSetRenderTargets(0, NULL, NULL);
+    rtv->Release();
+    if (rc != 0) return -4;
+
+    hr = d->swapchain->Present(0, 0);
+    if (FAILED(hr)) return -5;
+    return 0;
+}
+
+/* Turns the GPU scene path off for this monitor (logged once per scene) so callers
+ * fall through to the CPU compositor. */
+static void fb_scene_gpu_off(FbMonitor *m, int32_t rc) {
+    if (!m->scene_gpu) return;
+    fprintf(stderr, "frame-blood: scene: GPU present failed (%d); falling back to CPU\n", rc);
+    m->scene_gpu = 0;
+}
+
+/* CPU path for the monitor's current scene: composes into pixels (allocating them if the
+ * GPU path never did) and presents via DComp or GDI repaint. Returns 0 on success. */
+static int32_t fb_present_scene_cpu(FbMonitor *m, double nx, double ny) {
+    if (!m->scene) return -1;
+    if (!m->pixels) {
+        m->pixels = (unsigned char *)malloc((size_t)m->width * (size_t)m->height * 4);
+        if (!m->pixels) return -5;
+    }
+    int32_t rc = fb_win_scene_compose(m->scene, nx, ny, m->pixels, m->width, m->height);
+    if (rc != 0) return rc;
+    m->img_w = m->width;
+    m->img_h = m->height;
+    m->has_image = 1;
+    if (m->dcomp) return fb_dcomp_present(m);
+    InvalidateRect(m->hwnd, NULL, FALSE);
+    UpdateWindow(m->hwnd);
     return 0;
 }
 
@@ -786,6 +852,48 @@ extern "C" int32_t fb_win_desktop_scene_show(uint64_t handle, uint32_t monitor_i
     int32_t rc = fb_win_scene_open(dir, dir_len, &scene, diag, sizeof(diag));
     if (diag[0] != '\0') fprintf(stderr, "frame-blood: scene: %s\n", diag);
     if (rc != 0) return rc;
+
+    /* Switching from video/image/scene to a new scene stops the previous source. */
+    if (m->video) {
+        fb_video_close(m->video);
+        m->video = NULL;
+    }
+    if (m->frame) {
+        free(m->frame);
+        m->frame = NULL;
+    }
+    fb_close_scene(m);
+    fb_free_pixels(m);
+
+    m->scene_cursor_x = 0.0;
+    m->scene_cursor_y = 0.0;
+    m->scene_last_ms = 0.0;
+
+    /* Raised-desktop monitors draw the scene on the GPU; GDI monitors and any GPU
+     * failure fall back to the CPU compositor + pixels path. */
+    if (m->dcomp) {
+        diag[0] = '\0';
+        int32_t prc = fb_win_scene_gpu_prepare(scene, m->dcomp->device, m->dcomp->context,
+                                               diag, sizeof(diag));
+        if (prc == 0) {
+            if (diag[0] != '\0') fprintf(stderr, "frame-blood: scene: %s\n", diag);
+            m->scene = scene;
+            m->scene_gpu = 1;
+            int32_t grc = fb_gpu_present_scene(m, 0.0, 0.0);
+            if (grc == 0) return 0;
+            fb_scene_gpu_off(m, grc);
+            grc = fb_present_scene_cpu(m, 0.0, 0.0);
+            if (grc != 0) {
+                fprintf(stderr, "frame-blood: scene: CPU fallback present failed (%d)\n", grc);
+                fb_close_scene(m);
+                return grc;
+            }
+            return 0;
+        }
+        fprintf(stderr, "frame-blood: scene: GPU renderer unavailable (%d)%s%s; using CPU\n",
+                prc, diag[0] != '\0' ? ": " : "", diag[0] != '\0' ? diag : "");
+    }
+
     unsigned char *pixels = (unsigned char *)malloc((size_t)w * (size_t)hgt * 4);
     if (!pixels) {
         fb_win_scene_close(scene);
@@ -797,26 +905,12 @@ extern "C" int32_t fb_win_desktop_scene_show(uint64_t handle, uint32_t monitor_i
         fb_win_scene_close(scene);
         return rc;
     }
-
-    /* Switching from video/image to a scene stops the previous source on this monitor. */
-    if (m->video) {
-        fb_video_close(m->video);
-        m->video = NULL;
-    }
-    if (m->frame) {
-        free(m->frame);
-        m->frame = NULL;
-    }
-    fb_close_scene(m);
-    fb_free_pixels(m);
     m->scene = scene;
+    m->scene_gpu = 0;
     m->pixels = pixels;
     m->img_w = w;
     m->img_h = hgt;
     m->has_image = 1;
-    m->scene_cursor_x = 0.0;
-    m->scene_cursor_y = 0.0;
-    m->scene_last_ms = 0.0;
     if (m->dcomp) {
         return fb_dcomp_present(m);
     }
@@ -827,16 +921,13 @@ extern "C" int32_t fb_win_desktop_scene_show(uint64_t handle, uint32_t monitor_i
 
 /* Recomposites the monitor's cached scene for the current cursor and presents it. */
 static void fb_present_scene(FbMonitor *m, double nx, double ny) {
-    if (!m->scene || !m->pixels) return;
-    int rc = fb_win_scene_compose(m->scene, nx, ny, m->pixels, m->width, m->height);
-    if (rc != 0) return;
-    m->has_image = 1;
-    if (m->dcomp) {
-        fb_dcomp_present(m);
-        return;
+    if (!m->scene) return;
+    if (m->scene_gpu && m->dcomp) {
+        int32_t rc = fb_gpu_present_scene(m, nx, ny);
+        if (rc == 0) return;
+        fb_scene_gpu_off(m, rc);
     }
-    InvalidateRect(m->hwnd, NULL, FALSE);
-    UpdateWindow(m->hwnd);
+    fb_present_scene_cpu(m, nx, ny);
 }
 
 /* Pumps messages for up to timeout_ms. Returns 0 once the host should exit, 1 otherwise. */
