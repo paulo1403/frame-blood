@@ -49,7 +49,7 @@
 
 - [x] Local screenshot with desktop visible: image drawn behind icons.
 - [x] Update README + spec M1 notes; bump version to 0.2.0.
-- [ ] Commit, push to `paulo1403/frame-blood`, CI green on ubuntu-latest + windows-latest.
+- [x] Commit, push to `paulo1403/frame-blood`, CI green on ubuntu-latest + windows-latest (run 51955080176).
 
 ## M1 implementation notes (Windows 11 24H2+/25H2)
 
