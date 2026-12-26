@@ -133,6 +133,16 @@
 - [x] `m31a/host-gpu` (`b58b57d`): `win_desktop.cpp` GPU present path, `scene_gpu` state, one-time fallback to CPU, leak-safe RTV/backbuffer handling; mock-harness validated GPU/fallback paths.
 - [x] Orchestrator merged both clean; check/lint/build/55 tests; live `scene` smoke: no fallback warning, GPU-rendered behind icons on both monitors; version 0.13.0; docs updated; CI; cleanup.
 
+### Task 15: M3.1b TEXS spritesheets + timeline animation (0.14.0)
+
+- [x] Decoder: multi-image TEXB (mip 0 per image) + TEXS0001/0002/0003 frame table (corner/across/down normalized); malformed TEXS leaves still texture; removed flags 0x10/0x40 rejection (TEXB header carries video/embedded-image flags).
+- [x] Timelines: `fb_parse_timeline` (fps/length/mode/wraploop/startpaused/relative; c0..c3 keys with enabled/magic/xy handles; chord/through/dragged slopes; wrap-through slopes), `fb_tl_frame_at` (loop/single/mirror), `fb_tl_sample_channel` (Hermite + wrap gap), `fb_tl_eval` (base/relative/channels).
+- [x] Playback: `fb_build_eval` samples origin/scale/angles/color/alpha/brightness per frame, rebuilds local/world transforms parent-first; sprite frame selection `fb_sprite_frame_at`; CPU compose and GPU draw both use frame state + TEXS UV mapping (GPU SRVs per texture+image, all images uploaded at prepare).
+- [x] Clock/API: `fb_win_scene_set_time/get_time`, `fb_win_scene_is_animated` (dynamic flag: sprites or non-paused timelines); host `scene_animated`/`scene_time_ms`/`scene_clock_ms`; `tick` advances only while playing and presents <=30 fps while dynamic or cursor moved.
+- [x] Fixture: mover origin timeline (6->22 linear, 10 fps 10 frames loop), fade alpha timeline (1->0.25), sprite-check 2-image TEXS0002 red->green 0.5s, material SPRITESHEET:1; fixture project.json description updated.
+- [x] Verification: `fb_win_scene_selftest` extended (wrap slopes 0.5, linear/single/mirror/loop, relative/channels, malformed refused, smoothstep 1.5625, TEXS0001-3 decode incl turned frame, sprite timing [0,0,1,1,2,2,0,0,2], fixture pixel checks mover (6,6)/(15,6), sprite (44,5) red->green, fade (29,7) 51,153,255 -> ~40,107,175, t=1.0 == t=0 within 1 LSB): rc=0. `fb_win_scene_gpu_selftest` (times 0/0.25/0.6/1.3 x cursors 0,0/0.5,-0.5): rc=0. Live smoke 2 monitors: sprite toggled (220,30,30)<->(30,200,60), fade RGB changed, mover strip moved; no GPU fallback warning. `blood check/lint/test --engine vm` (55) + build OK.
+- [x] Version 0.14.0, README/spec/m3-plan/plan updated, commit + push + CI watch.
+
 ### Task 4: Verify + docs + push
 
 - [x] Local: two-screen screenshot — secondary DISPLAY2 shows `01-horizon`, primary DISPLAY1 shows `02-peak`, icons visible; rotation confirmed with 2s interval.

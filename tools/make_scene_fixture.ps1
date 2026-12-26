@@ -174,6 +174,31 @@ $barRaw = New-Object byte[] 16
 for ($i = 0; $i -lt 4; $i++) { $barRaw[$i * 4 + 0] = 255; $barRaw[$i * 4 + 1] = 255; $barRaw[$i * 4 + 2] = 0; $barRaw[$i * 4 + 3] = 255 }
 $barTex = New-Tex -Format 0 -Flags 0 -TexW 2 -TexH 2 -ImgW 2 -ImgH 2 -Ver 3 -MipW 2 -MipH 2 -Payload $barRaw -Decomp $barRaw.Length -Lz4 $false
 
+function New-SpriteTex {
+    # M3.1b: animated texture, two RGBA8888 images (red frame 0, green frame 1) + TEXS0002 frame table.
+    $ms = New-Object System.IO.MemoryStream
+    Put $ms (Magic9 "TEXV0005")
+    Put $ms (Magic9 "TEXI0001")
+    Put $ms (U32 0); Put $ms (U32 4) # RGBA8888, flags IS_GIF
+    Put $ms (U32 4); Put $ms (U32 2); Put $ms (U32 4); Put $ms (U32 2); Put $ms (U32 0)
+    Put $ms (Magic9 "TEXB0002")
+    Put $ms (U32 2) # image_count
+    foreach ($rgb in @(@(220, 30, 30), @(30, 200, 60))) {
+        Put $ms (U32 1); Put $ms (U32 4); Put $ms (U32 2)
+        Put $ms (U32 0); Put $ms (U32 0); Put $ms (U32 32) # raw, decomp unused, 32 bytes
+        for ($i = 0; $i -lt 8; $i++) { $ms.WriteByte([byte]$rgb[0]); $ms.WriteByte([byte]$rgb[1]); $ms.WriteByte([byte]$rgb[2]); $ms.WriteByte(255) }
+    }
+    Put $ms (Magic9 "TEXS0002")
+    Put $ms (U32 2) # frame_count
+    foreach ($img in 0, 1) {
+        Put $ms (U32 $img)
+        Put $ms ([BitConverter]::GetBytes([single]0.5)) # 0.5s per frame
+        foreach ($v in 0.0, 0.0, 4.0, 0.0, 0.0, 2.0) { Put $ms ([BitConverter]::GetBytes([single]$v)) }
+    }
+    return $ms.ToArray()
+}
+$spriteTex = New-SpriteTex
+
 # --- scene JSON (64 x 36 ortho scene, origin bottom-left, angles in radians) ---
 $sceneJson = @'
 {
@@ -197,7 +222,20 @@ $sceneJson = @'
     { "id": 7, "name": "missing", "image": "models/missing.json", "origin": "0 0 0", "size": "4 4", "visible": true },
     { "id": 8, "name": "parent-green", "solid": true, "origin": "56 30 0", "size": "4 4", "color": "0 1 0", "alpha": 1.0, "visible": true },
     { "id": 9, "name": "child-magenta", "solid": true, "parent": 8, "origin": "2 -4 0", "size": "4 4", "color": "1 0 1", "alpha": 1.0, "visible": true },
-    { "id": 10, "name": "parallax-marker", "solid": true, "origin": "10 4 0", "size": "4 4", "color": "1 0.5 0", "alpha": 1.0, "visible": true, "parallaxDepth": [0.1, 0] }
+    { "id": 10, "name": "parallax-marker", "solid": true, "origin": "10 4 0", "size": "4 4", "color": "1 0.5 0", "alpha": 1.0, "visible": true, "parallaxDepth": [0.1, 0] },
+    { "id": 11, "name": "mover", "solid": true, "origin": { "value": "6 30 0", "animation": {
+        "options": { "fps": 10, "length": 10, "mode": "loop", "wraploop": false },
+        "c0": [
+          { "frame": 0, "value": 6, "front": { "enabled": false } },
+          { "frame": 10, "value": 22, "back": { "enabled": false } }
+        ] } }, "size": "4 4", "color": "1 0.4 0.2", "alpha": 1.0, "visible": true },
+    { "id": 12, "name": "sprite-check", "image": "models/sprite.json", "origin": "44 30 0", "size": "8 4", "visible": true },
+    { "id": 13, "name": "fade", "solid": true, "origin": "30 28 0", "size": "4 4", "color": "0.2 0.6 1", "alpha": { "value": 1.0, "animation": {
+        "options": { "fps": 10, "length": 10, "mode": "loop" },
+        "c0": [
+          { "frame": 0, "value": 1.0, "front": { "enabled": false } },
+          { "frame": 10, "value": 0.25, "back": { "enabled": false } }
+        ] } }, "visible": true }
   ]
 }
 '@
@@ -205,10 +243,12 @@ $sceneJson = @'
 $checkerModel = '{ "material": "materials/checker.json", "autosize": false, "width": 8, "height": 8 }'
 $tintModel = '{ "material": "materials/tint.json", "autosize": false, "width": 4, "height": 4 }'
 $barModel = '{ "material": "materials/bar.json", "autosize": false, "width": 2, "height": 2 }'
+$spriteModel = '{ "material": "materials/sprite.json", "autosize": false, "width": 4, "height": 2 }'
 
 $checkerMat = '{ "passes": [ { "blending": "normal", "shader": "genericimage2", "textures": ["materials/checker.tex"], "combos": {}, "constantshadervalues": {} } ] }'
 $tintMat = '{ "passes": [ { "blending": "translucent", "shader": "genericimage2", "textures": ["materials/tint.tex"], "combos": {}, "constantshadervalues": {} } ] }'
 $barMat = '{ "passes": [ { "blending": "normal", "shader": "genericimage2", "textures": ["materials/bar.tex"], "combos": {}, "constantshadervalues": {} } ] }'
+$spriteMat = '{ "passes": [ { "blending": "normal", "shader": "genericimage2", "textures": ["materials/sprite.tex"], "combos": { "SPRITESHEET": 1 }, "constantshadervalues": {} } ] }'
 
 $entries = @(
     @{ Path = "scene.json"; Data = (JsonBytes $sceneJson) },
@@ -220,7 +260,10 @@ $entries = @(
     @{ Path = "materials/tint.tex"; Data = $tintTex },
     @{ Path = "models/bar.json"; Data = (JsonBytes $barModel) },
     @{ Path = "materials/bar.json"; Data = (JsonBytes $barMat) },
-    @{ Path = "materials/bar.tex"; Data = $barTex }
+    @{ Path = "materials/bar.tex"; Data = $barTex },
+    @{ Path = "models/sprite.json"; Data = (JsonBytes $spriteModel) },
+    @{ Path = "materials/sprite.json"; Data = (JsonBytes $spriteMat) },
+    @{ Path = "materials/sprite.tex"; Data = $spriteTex }
 )
 $pkg = New-Pkg $entries
 
@@ -229,7 +272,7 @@ $projectJson = @'
   "type": "scene",
   "file": "scene.json",
   "title": "frame-blood synthetic scene fixture",
-  "description": "Synthetic M3.0.1 test scene (solid fills, BC1+LZ4, RGBA8888, rotation, parent transform, one parallax layer, one skipped particle layer, one missing asset). No Wallpaper Engine assets.",
+  "description": "Synthetic M3.1b test scene (solid fills, BC1+LZ4, RGBA8888, rotation, parent transform, parallax, linear origin timeline, alpha timeline, TEXS sprite sheet with SPRITESHEET combo, one skipped particle layer, one missing asset). No Wallpaper Engine assets.",
   "version": 1
 }
 '@

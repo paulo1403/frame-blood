@@ -60,6 +60,9 @@ typedef struct FbMonitor {
     double scene_cursor_x; /* last composited normalized cursor (-0.5..0.5) */
     double scene_cursor_y;
     double scene_last_ms;  /* fb_now_ms() of last recomposite, 0 = none yet */
+    int scene_animated;    /* 1 = timelines/sprite frames need periodic presents (M3.1b) */
+    double scene_time_ms;  /* scene playback clock (active time only, ms) */
+    double scene_clock_ms; /* wall fb_now_ms() when scene_time_ms was last advanced */
     /* video playback (Media Foundation) */
     FbVideo *video;
     unsigned char *frame; /* top-down BGRA, frame_w x frame_h */
@@ -156,6 +159,9 @@ static void fb_close_scene(FbMonitor *h) {
         h->scene = NULL;
     }
     h->scene_gpu = 0;
+    h->scene_animated = 0;
+    h->scene_time_ms = 0.0;
+    h->scene_clock_ms = 0.0;
 }
 
 static void fb_cover_rect(FbMonitor *h, int *sx, int *sy, int *sw, int *sh) {
@@ -868,6 +874,10 @@ extern "C" int32_t fb_win_desktop_scene_show(uint64_t handle, uint32_t monitor_i
     m->scene_cursor_x = 0.0;
     m->scene_cursor_y = 0.0;
     m->scene_last_ms = 0.0;
+    m->scene_time_ms = 0.0;
+    m->scene_clock_ms = fb_now_ms();
+    m->scene_animated = fb_win_scene_is_animated(scene);
+    fb_win_scene_set_time(scene, 0.0);
 
     /* Raised-desktop monitors draw the scene on the GPU; GDI monitors and any GPU
      * failure fall back to the CPU compositor + pixels path. */
@@ -1044,15 +1054,20 @@ extern "C" int32_t fb_win_desktop_tick(uint64_t handle, uint32_t timeout_ms) {
         if (!m->video) {
             if (!m->scene) continue;
             any_scene = 1;
-            if (paused) continue; /* paused scenes cost no CPU; messages still pump */
+            if (paused) {
+                m->scene_clock_ms = now; /* paused scenes hold their frame and cost no CPU */
+                continue;
+            }
             if (!have_cursor) {
                 GetCursorPos(&cursor);
                 have_cursor = 1;
             }
             double nx = 0, ny = 0;
             fb_cursor_normalized(m, &cursor, &nx, &ny);
-            if (fabs(nx - m->scene_cursor_x) > 1e-4 || fabs(ny - m->scene_cursor_y) > 1e-4) {
-                double due = m->scene_last_ms > 0.0 ? m->scene_last_ms + FB_SCENE_FRAME_MS : now;
+            int moved = fabs(nx - m->scene_cursor_x) > 1e-4 || fabs(ny - m->scene_cursor_y) > 1e-4;
+            if (moved || m->scene_animated) {
+                double due = m->scene_last_ms > 0.0 ? m->scene_last_ms + FB_SCENE_FRAME_MS - now : 0.0;
+                if (due < 0.0) due = 0.0;
                 if (due < wait) wait = due;
             }
             continue;
@@ -1169,7 +1184,8 @@ extern "C" int32_t fb_win_desktop_tick(uint64_t handle, uint32_t timeout_ms) {
         /* At video EOF stop feeding audio tail too; the loop restart resets both. */
         if (!m->eof_pending) fb_video_audio_feed(m->video);
     }
-    /* Scene parallax: recomposite at most ~30 fps and only when the cursor moved. */
+    /* Scene playback: present at most ~30 fps when the cursor moved (parallax) or when the
+     * scene has timelines / sprite frames (animated clock advances only while playing). */
     for (int i = 0; i < d->count; i++) {
         FbMonitor *m = d->mon[i];
         if (!m->scene) continue;
@@ -1179,9 +1195,16 @@ extern "C" int32_t fb_win_desktop_tick(uint64_t handle, uint32_t timeout_ms) {
         }
         double nx = 0, ny = 0;
         fb_cursor_normalized(m, &cursor, &nx, &ny);
-        if (fabs(nx - m->scene_cursor_x) <= 1e-4 && fabs(ny - m->scene_cursor_y) <= 1e-4) continue;
+        int moved = fabs(nx - m->scene_cursor_x) > 1e-4 || fabs(ny - m->scene_cursor_y) > 1e-4;
+        if (!moved && !m->scene_animated) continue;
         double t = fb_now_ms();
         if (m->scene_last_ms > 0.0 && t - m->scene_last_ms < FB_SCENE_FRAME_MS) continue;
+        if (m->scene_animated) {
+            double dt = t - m->scene_clock_ms;
+            if (dt > 0.0 && dt < 5000.0) m->scene_time_ms += dt;
+            m->scene_clock_ms = t;
+            fb_win_scene_set_time(m->scene, m->scene_time_ms / 1000.0);
+        }
         m->scene_cursor_x = nx;
         m->scene_cursor_y = ny;
         m->scene_last_ms = t;

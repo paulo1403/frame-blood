@@ -1,4 +1,4 @@
-/* frame-blood static Wallpaper Engine scene renderer (M3.0 / M3.0.1 parallax).
+/* frame-blood Wallpaper Engine scene renderer (M3.0 / M3.0.1 / M3.1a / M3.1b).
  *
  * Clean-room implementation from the format notes in docs/m3-scenes-research.md:
  *   - PKG container (scene.pkg) or loose files relative to the project directory
@@ -9,6 +9,11 @@
  *     scene clear color, cover-fitted to the output.
  *   - cursor parallax: objects with `parallaxDepth` shift by depth * camera amplitude *
  *     normalized cursor; layers without parallaxDepth never move.
+ *   - M3.1b playback: timeline animations on origin/scale/angles/color/alpha/brightness
+ *     (channels c0..c3, cubic Hermite keys with enabled/magic/dragged handles, loop/single/
+ *     mirror modes, wraploop, relative), and TEXS sprite-sheet frames (multi-image TEXB,
+ *     corner + across + down frame vectors) when the material combo SPRITESHEET is 1;
+ *     both sampled at the scene playback clock (fb_win_scene_set_time).
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes
@@ -71,7 +76,8 @@ void fb_win_scene_close(FbScene *scene);
  * out_w * out_h * 4 bytes, alpha forced to 255; the scene background is opaque) for the
  * normalized cursor position (cursor_nx, cursor_ny in [-0.5, 0.5], see parallax notes
  * above; values outside are clamped). Cheap enough for ~30 fps recomposition: layer
- * transforms and textures are cached, only the canvas is redrawn.
+ * transforms and textures are cached, only the canvas is redrawn. Timeline animations and
+ * TEXS sprite frames are evaluated at the scene playback clock (fb_win_scene_set_time).
  *
  * Returns 0 on success, -1 invalid arguments / output too large, -5 out of memory.
  * Debug hook: if FRAME_BLOOD_SCENE_DUMP names a file, the composited frame is written
@@ -88,9 +94,21 @@ int32_t fb_win_scene_render_bgra(const uint8_t *project_dir, size_t dir_len,
                                  uint8_t *out_bgra, int32_t out_w, int32_t out_h,
                                  char *diag, size_t diag_len);
 
-/* Runs in-process parser checks (LZ4 block, BC1 decode, JSON, path normalization).
- * Returns 0 when all pass, negative otherwise. */
+/* Runs in-process parser checks (LZ4 block, BC1 decode, JSON, path normalization, TEXS
+ * frame table, timeline keyframe evaluation). Returns 0 when all pass, negative otherwise. */
 int32_t fb_win_scene_selftest(void);
+
+/* ---- M3.1b timeline + sprite playback ------------------------------------------------
+ * Scenes keep a playback clock in seconds (starts at 0). fb_win_scene_set_time sets it;
+ * every fb_win_scene_compose / fb_win_scene_gpu_draw samples timeline keyframes and TEXS
+ * sprite-sheet frames at that time. The host advances the clock only while playing
+ * (paused scenes hold their current frame). */
+void fb_win_scene_set_time(FbScene *scene, double time_secs);
+double fb_win_scene_get_time(const FbScene *scene);
+/* 1 when the scene plays with time (any sprite layer or non-paused timeline; the host
+ * should then present every frame even without cursor movement), 0 for static scenes and
+ * scenes whose only timelines are start-paused (they hold frame 0). */
+int32_t fb_win_scene_is_animated(const FbScene *scene);
 
 /* ---- M3.1a GPU scene renderer (Direct3D 11) --------------------------------------
  * Opaque pointers keep this header independent of d3d11.h:

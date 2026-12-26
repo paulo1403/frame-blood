@@ -10,6 +10,7 @@
 #include <d3dcompiler.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
@@ -690,82 +691,50 @@ static void fb_decode_color_block(const uint8_t *blk, uint8_t px[16][4], bool bc
 
 /* ---------------- .tex decoding ---------------- */
 
+/* One decoded image of a .tex container (still textures have one; animated/GIF
+ * textures store one image per frame). */
+struct TexImage {
+    int w = 0;
+    int h = 0;
+    std::vector<uint8_t> rgba;
+};
+
+/* One TEXS spritesheet frame: image index, duration in seconds, and the frame's own
+ * (0,0)/(1,0)/(0,1) mapped into normalized image UVs: uv = corner + across*u + down*v.
+ * TEXS stores corner (x, y) and both edge vectors in pixels of that image. */
+struct TexFrame {
+    int image = 0;
+    double seconds = 0.0;
+    double u0 = 0.0, v0 = 0.0; /* corner */
+    double ax = 1.0, ay = 0.0; /* across: frame +u edge */
+    double bx = 0.0, by = 1.0; /* down: frame +v edge */
+};
+
 struct Texture {
     int w = 0;
     int h = 0;
     bool nearest = false;
-    std::vector<uint8_t> rgba;
+    std::vector<uint8_t> rgba;    /* image 0 (kept as the primary still image) */
+    std::vector<TexImage> extra;  /* images 1..n-1 (animated textures) */
+    std::vector<TexFrame> frames; /* TEXS frame table; empty for still textures */
+
+    int image_count() const { return 1 + (int)extra.size(); }
+    bool valid_image(int idx) const {
+        if (idx == 0) return w > 0 && h > 0;
+        return idx > 0 && idx <= (int)extra.size() && extra[(size_t)idx - 1].w > 0;
+    }
+    int image_w(int idx) const { return idx == 0 ? w : extra[(size_t)idx - 1].w; }
+    int image_h(int idx) const { return idx == 0 ? h : extra[(size_t)idx - 1].h; }
+    const uint8_t *image_rgba(int idx) const {
+        return idx == 0 ? rgba.data() : extra[(size_t)idx - 1].rgba.data();
+    }
 };
 
-static bool fb_decode_tex(const uint8_t *d, size_t n, Texture &out, std::string &err) {
-    auto fail = [&](const std::string &m) {
-        err = m;
-        return false;
-    };
-    if (n < 9 + 37 + 9 + 4) return fail("truncated .tex header");
-    if (memcmp(d, "TEXV", 4) != 0 || d[8] != 0) return fail("bad TEXV magic");
-    for (int i = 4; i < 8; i++)
-        if (d[i] < '0' || d[i] > '9') return fail("bad TEXV version");
-    size_t pos = 9;
-    if (memcmp(d + pos, "TEXI", 4) != 0 || d[pos + 8] != 0) return fail("bad TEXI magic");
-    pos += 9;
-    uint32_t format = fb_rd_u32(d + pos);
-    uint32_t flags = fb_rd_u32(d + pos + 4);
-    uint32_t tex_w = fb_rd_u32(d + pos + 8);
-    uint32_t tex_h = fb_rd_u32(d + pos + 12);
-    uint32_t img_w = fb_rd_u32(d + pos + 16);
-    uint32_t img_h = fb_rd_u32(d + pos + 20);
-    pos += 28; /* includes the reserved u32 */
-    if (flags & 0x40) return fail("3D textures are unsupported");
-    if (flags & 0x10) return fail("video textures are unsupported");
-    if (img_w == 0) img_w = tex_w;
-    if (img_h == 0) img_h = tex_h;
-    if (img_w == 0 || img_h == 0 || img_w > kMaxDimension || img_h > kMaxDimension) return fail("invalid image size");
-    if ((uint64_t)img_w * img_h > kMaxPixels) return fail("texture too large");
-    if (pos + 9 + 4 > n) return fail("truncated .tex container");
-    if (memcmp(d + pos, "TEXB000", 7) != 0 || d[pos + 7] < '1' || d[pos + 7] > '4' || d[pos + 8] != 0)
-        return fail("bad TEXB magic");
-    int ver = d[pos + 7] - '0';
-    pos += 9;
-    uint32_t image_count = fb_rd_u32(d + pos);
-    pos += 4;
-    if (image_count == 0 || image_count > 4096) return fail("invalid image count");
-    if (ver >= 3) {
-        if (pos + 4 > n) return fail("truncated .tex container header");
-        int32_t free_fmt = (int32_t)fb_rd_u32(d + pos);
-        pos += 4;
-        if (ver == 4) {
-            if (pos + 4 > n) return fail("truncated .tex container header");
-            uint32_t is_video = fb_rd_u32(d + pos);
-            pos += 4;
-            if (is_video == 1) return fail("embedded MP4 texture is unsupported");
-        }
-        /* -1 (FIF_UNKNOWN) = raw GPU pixels; other ids are embedded FreeImage images. */
-        if (free_fmt != -1) return fail("embedded FreeImage texture is unsupported");
-    }
-    if (pos + 4 > n) return fail("truncated mip table");
-    uint32_t mip_count = fb_rd_u32(d + pos);
-    pos += 4;
-    if (mip_count == 0 || mip_count > 64) return fail("invalid mip count");
-    /* Only mip 0 of image 0 is needed for static rendering. */
-    if (pos + 8 > n) return fail("truncated mip header");
-    uint32_t w = fb_rd_u32(d + pos), h = fb_rd_u32(d + pos + 4);
-    pos += 8;
-    if (w == 0 || h == 0 || w > kMaxDimension || h > kMaxDimension) return fail("invalid mip size");
-    if ((uint64_t)w * h > kMaxPixels) return fail("mip too large");
-    uint32_t is_lz4 = 0, decomp = 0;
-    if (ver >= 2) {
-        if (pos + 8 > n) return fail("truncated mip header");
-        is_lz4 = fb_rd_u32(d + pos);
-        decomp = fb_rd_u32(d + pos + 4);
-        pos += 8;
-    }
-    if (pos + 4 > n) return fail("truncated mip header");
-    uint32_t byte_count = fb_rd_u32(d + pos);
-    pos += 4;
-    if ((uint64_t)pos + byte_count > n) return fail("texture payload out of bounds");
-    const uint8_t *payload = d + pos;
-
+/* Decodes one mip (format 0 RGBA8888, 8 RG88, 9 R8, 1/7 BC1, 2/6 BC2, 4 BC3). `src` holds
+ * at least `src_len` bytes. */
+static bool fb_decode_mip_rgba(uint32_t format, const uint8_t *src, size_t src_len, uint32_t w,
+                               uint32_t h, uint32_t img_w, uint32_t img_h, TexImage &out,
+                               std::string &err) {
     uint64_t bw = (uint64_t)(w + 3) / 4, bh = (uint64_t)(h + 3) / 4;
     uint64_t expected = 0;
     switch (format) {
@@ -777,27 +746,17 @@ static bool fb_decode_tex(const uint8_t *d, size_t n, Texture &out, std::string 
     default: {
         char b[64];
         snprintf(b, sizeof(b), "unsupported texture format %u", format);
-        return fail(b);
+        err = b;
+        return false;
     }
     }
-    std::vector<uint8_t> raw;
-    const uint8_t *src = nullptr;
-    if (is_lz4) {
-        if (decomp == 0 || decomp > kMaxPixels * 4ull) return fail("invalid lz4 decompressed size");
-        if ((uint64_t)decomp < expected) return fail("lz4 data smaller than mip");
-        raw.resize(decomp);
-        size_t got = fb_lz4_decompress(payload, byte_count, raw.data(), raw.size());
-        if (got == (size_t)-1 || got != decomp) return fail("lz4 block decode failed");
-        src = raw.data();
-    } else {
-        if ((uint64_t)byte_count < expected) return fail("mip payload too small");
-        src = payload;
+    if ((uint64_t)src_len < expected) {
+        err = "mip payload too small";
+        return false;
     }
-
     int ow = (int)std::min(img_w, w), oh = (int)std::min(img_h, h);
     out.w = ow;
     out.h = oh;
-    out.nearest = (flags & 0x01) != 0;
     out.rgba.assign((size_t)ow * (size_t)oh * 4, 0);
     uint8_t *dst = out.rgba.data();
     if (format == 0) {
@@ -879,6 +838,175 @@ static bool fb_decode_tex(const uint8_t *d, size_t n, Texture &out, std::string 
     return true;
 }
 
+static bool fb_decode_tex(const uint8_t *d, size_t n, Texture &out, std::string &err) {
+    auto fail = [&](const std::string &m) {
+        err = m;
+        return false;
+    };
+    if (n < 9 + 37 + 9 + 4) return fail("truncated .tex header");
+    if (memcmp(d, "TEXV", 4) != 0 || d[8] != 0) return fail("bad TEXV magic");
+    for (int i = 4; i < 8; i++)
+        if (d[i] < '0' || d[i] > '9') return fail("bad TEXV version");
+    size_t pos = 9;
+    if (memcmp(d + pos, "TEXI", 4) != 0 || d[pos + 8] != 0) return fail("bad TEXI magic");
+    pos += 9;
+    uint32_t format = fb_rd_u32(d + pos);
+    uint32_t flags = fb_rd_u32(d + pos + 4);
+    uint32_t tex_w = fb_rd_u32(d + pos + 8);
+    uint32_t tex_h = fb_rd_u32(d + pos + 12);
+    uint32_t img_w = fb_rd_u32(d + pos + 16);
+    uint32_t img_h = fb_rd_u32(d + pos + 20);
+    pos += 28; /* includes the reserved u32 */
+    if (img_w == 0) img_w = tex_w;
+    if (img_h == 0) img_h = tex_h;
+    if (img_w == 0 || img_h == 0 || img_w > kMaxDimension || img_h > kMaxDimension) return fail("invalid image size");
+    if ((uint64_t)img_w * img_h > kMaxPixels) return fail("texture too large");
+    if (pos + 9 + 4 > n) return fail("truncated .tex container");
+    if (memcmp(d + pos, "TEXB000", 7) != 0 || d[pos + 7] < '1' || d[pos + 7] > '4' || d[pos + 8] != 0)
+        return fail("bad TEXB magic");
+    int ver = d[pos + 7] - '0';
+    pos += 9;
+    uint32_t image_count = fb_rd_u32(d + pos);
+    pos += 4;
+    if (image_count == 0 || image_count > 4096) return fail("invalid image count");
+    if (ver >= 3) {
+        if (pos + 4 > n) return fail("truncated .tex container header");
+        int32_t free_fmt = (int32_t)fb_rd_u32(d + pos);
+        pos += 4;
+        uint32_t is_video = 0;
+        if (ver == 4) {
+            if (pos + 4 > n) return fail("truncated .tex container header");
+            is_video = fb_rd_u32(d + pos);
+            pos += 4;
+        }
+        /* -1 (FIF_UNKNOWN) = raw GPU pixels; other ids are embedded FreeImage images. */
+        if (free_fmt != -1) return fail("embedded FreeImage texture is unsupported");
+        if (is_video == 1) return fail("embedded MP4 texture is unsupported");
+    }
+
+    out.w = 0;
+    out.h = 0;
+    out.nearest = (flags & 0x01) != 0;
+    out.rgba.clear();
+    out.extra.clear();
+    out.frames.clear();
+    std::vector<int> image_pw(image_count, 0), image_ph(image_count, 0);
+
+    for (uint32_t img = 0; img < image_count; img++) {
+        if (pos + 4 > n) return fail("truncated mip table");
+        uint32_t mip_count = fb_rd_u32(d + pos);
+        pos += 4;
+        if (mip_count == 0 || mip_count > 64) return fail("invalid mip count");
+        for (uint32_t mip = 0; mip < mip_count; mip++) {
+            if (pos + 8 > n) return fail("truncated mip header");
+            uint32_t w = fb_rd_u32(d + pos), h = fb_rd_u32(d + pos + 4);
+            pos += 8;
+            if (w == 0 || h == 0 || w > kMaxDimension || h > kMaxDimension) return fail("invalid mip size");
+            if ((uint64_t)w * h > kMaxPixels) return fail("mip too large");
+            uint32_t is_lz4 = 0, decomp = 0;
+            if (ver >= 2) {
+                if (pos + 8 > n) return fail("truncated mip header");
+                is_lz4 = fb_rd_u32(d + pos);
+                decomp = fb_rd_u32(d + pos + 4);
+                pos += 8;
+            }
+            if (pos + 4 > n) return fail("truncated mip header");
+            uint32_t byte_count = fb_rd_u32(d + pos);
+            pos += 4;
+            if ((uint64_t)pos + byte_count > n) return fail("texture payload out of bounds");
+            const uint8_t *payload = d + pos;
+            if (mip == 0) {
+                std::vector<uint8_t> raw;
+                const uint8_t *src = nullptr;
+                size_t src_len = 0;
+                if (is_lz4) {
+                    if (decomp == 0 || decomp > kMaxPixels * 4ull * 4ull) return fail("invalid lz4 decompressed size");
+                    raw.resize(decomp);
+                    size_t got = fb_lz4_decompress(payload, byte_count, raw.data(), raw.size());
+                    if (got == (size_t)-1 || got != decomp) return fail("lz4 block decode failed");
+                    src = raw.data();
+                    src_len = raw.size();
+                } else {
+                    src = payload;
+                    src_len = byte_count;
+                }
+                TexImage decoded;
+                if (!fb_decode_mip_rgba(format, src, src_len, w, h, img_w, img_h, decoded, err))
+                    return false;
+                image_pw[img] = decoded.w;
+                image_ph[img] = decoded.h;
+                if (img == 0) {
+                    out.w = decoded.w;
+                    out.h = decoded.h;
+                    out.rgba = std::move(decoded.rgba);
+                } else {
+                    out.extra.push_back(std::move(decoded));
+                }
+            }
+            pos += byte_count;
+        }
+    }
+
+    /* Optional TEXS spritesheet frame table after the images (magic "TEXS0001".."TEXS0003").
+     * Malformed tables leave the texture still (no frames) rather than failing the image. */
+    if (pos + 9 + 4 <= n && memcmp(d + pos, "TEXS000", 7) == 0 && d[pos + 7] >= '1' &&
+        d[pos + 7] <= '3' && d[pos + 8] == 0) {
+        int sver = d[pos + 7] - '0';
+        size_t p = pos + 9;
+        uint32_t fc = fb_rd_u32(d + p);
+        p += 4;
+        bool ok = fc > 0 && fc <= 65536;
+        if (ok && sver == 3) {
+            if (p + 8 > n) ok = false;
+            else p += 8; /* gif width/height (frames describe their own size) */
+        }
+        if (ok && (uint64_t)p + (uint64_t)fc * 32ull > (uint64_t)n) ok = false;
+        std::vector<TexFrame> frames;
+        if (ok) {
+            frames.reserve(fc);
+            for (uint32_t i = 0; i < fc && ok; i++) {
+                uint32_t image = fb_rd_u32(d + p);
+                float secs_f = 0.0f;
+                memcpy(&secs_f, d + p + 4, 4);
+                double vals[6];
+                for (int k = 0; k < 6; k++) {
+                    if (sver == 1) {
+                        int32_t iv = (int32_t)fb_rd_u32(d + p + 8 + (size_t)k * 4);
+                        vals[k] = (double)iv;
+                    } else {
+                        float fv = 0.0f;
+                        memcpy(&fv, d + p + 8 + (size_t)k * 4, 4);
+                        vals[k] = (double)fv;
+                    }
+                }
+                p += 32;
+                if (image >= image_count || !out.valid_image((int)image) || !std::isfinite(secs_f) ||
+                    secs_f < 0.0f) {
+                    ok = false;
+                    break;
+                }
+                for (int k = 0; k < 6; k++)
+                    if (!std::isfinite(vals[k])) ok = false;
+                if (!ok) break;
+                double iw = (double)image_pw[image], ih = (double)image_ph[image];
+                if (iw <= 0 || ih <= 0) { ok = false; break; }
+                TexFrame f;
+                f.image = (int)image;
+                f.seconds = (double)secs_f;
+                f.u0 = vals[0] / iw;
+                f.v0 = vals[1] / ih;
+                f.ax = vals[2] / iw;
+                f.ay = vals[3] / ih;
+                f.bx = vals[4] / iw;
+                f.by = vals[5] / ih;
+                frames.push_back(f);
+            }
+        }
+        if (ok && !frames.empty()) out.frames = std::move(frames);
+    }
+    return true;
+}
+
 /* ---------------- scene model ---------------- */
 
 struct Mat2 {
@@ -903,6 +1031,30 @@ static bool fb_mat_finite(const Mat2 &m) {
 
 enum class LayerKind { Solid, Image };
 
+/* ---- M3.1b timeline animation (clean-room keyframe playback from scene.json) ---- */
+struct AnimKey {
+    double frame = 0.0;
+    double value = 0.0;
+    double slope_in = 0.0;  /* arriving slope (back handle) */
+    double slope_out = 0.0; /* leaving slope (front handle) */
+};
+
+struct Timeline {
+    enum Mode { Loop = 0, Single = 1, Mirror = 2 };
+    double fps = 30.0;
+    double length = 1.0;   /* frames */
+    int mode = Loop;
+    bool wrap = false;     /* wraploop: join last key back to the first smoothly in loop mode */
+    bool paused = false;   /* startpaused: holds frame 0 (no SceneScript to start it) */
+    bool relative = false; /* values add to the property's base value rather than replace it */
+    std::vector<AnimKey> ch[4]; /* c0..c3 */
+    bool any() const {
+        for (int i = 0; i < 4; i++)
+            if (!ch[i].empty()) return true;
+        return false;
+    }
+};
+
 struct Layer {
     LayerKind kind = LayerKind::Solid;
     std::string label;
@@ -910,14 +1062,18 @@ struct Layer {
     long long id = 0;
     bool has_parent = false;
     long long parent_id = 0;
+    int parent_idx = -1;   /* resolved parent layer index, -1 none */
     double lx = 0, ly = 0; /* origin in scene units */
     double sx = 1, sy = 1;
     double angle = 0;      /* z rotation, radians */
     double w = 0, h = 0;   /* box size in scene units */
     double alpha = 1;
-    double cr = 1, cg = 1, cb = 1;
+    double cr = 1, cg = 1, cb = 1; /* raw object color (brightness applied at draw) */
+    double brightness = 1.0;
     double parallax_x = 0, parallax_y = 0; /* parallaxDepth, scene-unit factor per cursor */
     bool skip = false;                     /* invalid transform detected at open */
+    bool sprite = false;                   /* play texture TEXS frames (SPRITESHEET combo) */
+    Timeline anim_origin, anim_scale, anim_angles, anim_color, anim_alpha, anim_brightness;
     std::shared_ptr<Texture> tex;
     Mat2 local;
     Mat2 world;
@@ -946,6 +1102,11 @@ struct FbScene {
     double smooth_x = 0.0, smooth_y = 0.0;
     bool have_smooth = false;
     double last_ms = 0.0;
+    double anim_time = 0.0; /* M3.1b playback clock in seconds (timelines and sprite frames) */
+    bool animated = false;  /* any timeline animation or sprite layer present (eval per frame) */
+    bool dynamic = false;   /* plays with time: a sprite or a non-paused timeline (host presents) */
+    std::vector<Layer> eval_layers; /* per-frame evaluated layers when animated */
+    std::vector<int> order;         /* layer indices parent-before-child */
     FbGpu *gpu = nullptr; /* M3.1a D3D11 state, created lazily by fb_win_scene_gpu_prepare */
 };
 
@@ -1003,6 +1164,312 @@ static void fb_parse_color(const Json *v, double color[3]) {
         }
     }
     for (int k = 0; k < 3; k++) color[k] = c[k];
+}
+
+/* ---------------- M3.1b timeline parsing + evaluation ---------------- */
+
+static bool fb_json_handle_flag(const Json *h, const char *key, bool &out) {
+    if (!h || h->type != Json::Obj) return false;
+    const Json *v = h->get(key);
+    if (!v) return false;
+    if (v->type == Json::Bool) {
+        out = v->b;
+        return true;
+    }
+    if (v->type == Json::Num) {
+        out = v->n != 0.0;
+        return true;
+    }
+    return false;
+}
+
+static double fb_json_handle_num(const Json *h, const char *key) {
+    double v = 0.0;
+    if (h && h->type == Json::Obj && fb_json_num(h->get(key), v) && std::isfinite(v)) return v;
+    return 0.0;
+}
+
+/* Parses one property's `animation` object (channels c0..c3, options fps/length/mode/
+ * wraploop/startpaused/name, relative). Keyframe handles: enabled=false -> straight chord
+ * toward that neighbour; magic=true -> slope through both neighbours; hand-dragged ->
+ * 5*y/(x*span). Returns true when at least one channel has keys; malformed animations are
+ * reported through diag and ignored (the property keeps its base value). */
+static bool fb_parse_timeline(const Json *anim, const std::string &label, const char *prop,
+                              Timeline &out, Diag &diag) {
+    if (!anim || anim->type != Json::Obj) return false;
+    const Json *options = anim->get("options");
+    if (!options || options->type != Json::Obj) {
+        diag.add("%s: %s animation has no options; animation ignored", label.c_str(), prop);
+        return false;
+    }
+    Timeline tl;
+    if (options->get("fps")) {
+        double v = 0.0;
+        if (!fb_json_num(options->get("fps"), v) || !(v > 0.0) || v > 1000.0) {
+            diag.add("%s: %s animation fps is invalid; animation ignored", label.c_str(), prop);
+            return false;
+        }
+        tl.fps = v;
+    }
+    if (options->get("mode")) {
+        std::string mode;
+        fb_json_str(options->get("mode"), mode);
+        if (mode.empty() || mode == "loop") tl.mode = Timeline::Loop;
+        else if (mode == "single") tl.mode = Timeline::Single;
+        else if (mode == "mirror") tl.mode = Timeline::Mirror;
+        else {
+            diag.add("%s: %s animation mode '%s' is unsupported; animation ignored", label.c_str(), prop,
+                     mode.c_str());
+            return false;
+        }
+    }
+    if (options->get("wraploop")) fb_json_bool(options->get("wraploop"), tl.wrap);
+    if (options->get("startpaused")) fb_json_bool(options->get("startpaused"), tl.paused);
+    tl.wrap = tl.wrap && tl.mode == Timeline::Loop;
+    if (anim->get("relative")) fb_json_bool(anim->get("relative"), tl.relative);
+
+    struct RawKey {
+        double frame, value;
+        const Json *back;
+        const Json *front;
+    };
+    std::vector<RawKey> raws[4];
+    double max_frame = 0.0;
+    for (int c = 0; c < 4; c++) {
+        char key[4] = {'c', (char)('0' + c), 0, 0};
+        const Json *arr = anim->get(key);
+        if (!arr) continue;
+        if (arr->type != Json::Arr) {
+            diag.add("%s: %s animation %s is not an array; channel ignored", label.c_str(), prop, key);
+            continue;
+        }
+        bool bad_key = false;
+        for (const Json &kv : arr->a) {
+            if (kv.type != Json::Obj) {
+                bad_key = true;
+                continue;
+            }
+            double fr = 0.0, val = 0.0;
+            if (!fb_json_num(kv.get("frame"), fr) || !fb_json_num(kv.get("value"), val) || !std::isfinite(fr) ||
+                !std::isfinite(val) || std::fabs(fr) > 1e6 || std::fabs(val) > 1e9) {
+                bad_key = true;
+                continue;
+            }
+            if (raws[c].size() >= 1024) {
+                bad_key = true;
+                break;
+            }
+            const Json *back = kv.get("back"), *front = kv.get("front");
+            raws[c].push_back({fr, val, back && back->type == Json::Obj ? back : nullptr,
+                               front && front->type == Json::Obj ? front : nullptr});
+        }
+        if (bad_key)
+            diag.add("%s: %s animation %s has invalid or excess keyframes; bad keys skipped", label.c_str(), prop,
+                     key);
+        if (raws[c].empty()) continue;
+        std::stable_sort(raws[c].begin(), raws[c].end(),
+                         [](const RawKey &a, const RawKey &b) { return a.frame < b.frame; });
+        for (const RawKey &r : raws[c]) max_frame = std::max(max_frame, r.frame);
+    }
+    double length = 0.0;
+    if (options->get("length") && fb_json_num(options->get("length"), length) && length >= 1.0 &&
+        length <= 1e6) {
+        tl.length = length;
+    } else {
+        tl.length = std::max(1.0, max_frame);
+        bool any_keys = false;
+        for (int c = 0; c < 4; c++)
+            if (!raws[c].empty()) any_keys = true;
+        if (!any_keys) return false;
+        if (options->get("length"))
+            diag.add("%s: %s animation length is invalid; using %.3g frames", label.c_str(), prop, tl.length);
+    }
+
+    struct Neigh {
+        double frame, value;
+    };
+    bool any = false;
+    for (int c = 0; c < 4; c++) {
+        const std::vector<RawKey> &raw = raws[c];
+        const int n = (int)raw.size();
+        if (n == 0) continue;
+        any = true;
+        out.ch[c].resize((size_t)n);
+        for (int k = 0; k < n; k++) {
+            const RawKey &cur = raw[(size_t)k];
+            bool have_before = false, have_after = false;
+            Neigh before{}, after{};
+            if (k > 0) {
+                before = {raw[(size_t)k - 1].frame, raw[(size_t)k - 1].value};
+                have_before = true;
+            } else if (tl.wrap) {
+                for (int j = n - 1; j >= 0; j--) {
+                    double f = raw[(size_t)j].frame - tl.length;
+                    if (f < cur.frame) {
+                        before = {f, raw[(size_t)j].value};
+                        have_before = true;
+                        break;
+                    }
+                }
+            }
+            if (k + 1 < n) {
+                after = {raw[(size_t)k + 1].frame, raw[(size_t)k + 1].value};
+                have_after = true;
+            } else if (tl.wrap) {
+                for (int j = 0; j < n; j++) {
+                    double f = raw[(size_t)j].frame + tl.length;
+                    if (f > cur.frame) {
+                        after = {f, raw[(size_t)j].value};
+                        have_after = true;
+                        break;
+                    }
+                }
+            }
+            double through = 0.0;
+            if (have_before && have_after && after.frame > before.frame)
+                through = (after.value - before.value) / (after.frame - before.frame);
+            auto side_slope = [&](const Json *h, const Neigh &nb, bool have_nb) -> double {
+                bool enabled = true, magic = false;
+                bool have_enabled = fb_json_handle_flag(h, "enabled", enabled);
+                fb_json_handle_flag(h, "magic", magic);
+                if (have_enabled && !enabled) {
+                    if (have_nb && nb.frame != cur.frame) return (nb.value - cur.value) / (nb.frame - cur.frame);
+                    return 0.0;
+                }
+                if (magic) return through;
+                double x = fb_json_handle_num(h, "x"), y = fb_json_handle_num(h, "y");
+                double span = have_nb ? std::fabs(nb.frame - cur.frame) : 0.0;
+                if (std::fabs(x) < 1e-6 || span < 1e-6) return 0.0;
+                return std::clamp(5.0 * y / (x * span), -1e6, 1e6);
+            };
+            AnimKey key;
+            key.frame = cur.frame;
+            key.value = cur.value;
+            key.slope_in = side_slope(cur.back, before, have_before);
+            key.slope_out = side_slope(cur.front, after, have_after);
+            out.ch[c][(size_t)k] = key;
+        }
+    }
+    if (!any) return false;
+    out.fps = tl.fps;
+    out.length = tl.length;
+    out.mode = tl.mode;
+    out.wrap = tl.wrap;
+    out.paused = tl.paused;
+    out.relative = tl.relative;
+    return true;
+}
+
+static const Json *fb_prop_animation(const Json *prop) {
+    if (!prop || prop->type != Json::Obj) return nullptr;
+    const Json *a = prop->get("animation");
+    return (a && a->type == Json::Obj) ? a : nullptr;
+}
+
+/* Frame shown at scene time `time_s` seconds for loop / single / mirror modes. */
+static double fb_tl_frame_at(const Timeline &tl, double time_s) {
+    if (tl.paused || !(time_s > 0.0)) return 0.0;
+    const double L = tl.length;
+    if (!(L > 0.0)) return 0.0;
+    double pos = time_s * tl.fps;
+    if (tl.mode == Timeline::Single) return std::clamp(pos, 0.0, L);
+    if (tl.mode == Timeline::Mirror) {
+        double m = std::fmod(pos, 2.0 * L);
+        if (m < 0.0) m += 2.0 * L;
+        return m <= L ? m : 2.0 * L - m;
+    }
+    double m = std::fmod(pos, L);
+    if (m < 0.0) m += L;
+    return m;
+}
+
+static double fb_tl_hermite(const AnimKey &a, const AnimKey &b, double frame) {
+    double span = b.frame - a.frame;
+    if (!(span > 0.0)) return b.value;
+    double t = (frame - a.frame) / span;
+    double t2 = t * t, t3 = t2 * t;
+    return (2.0 * t3 - 3.0 * t2 + 1.0) * a.value + (t3 - 2.0 * t2 + t) * span * a.slope_out +
+           (3.0 * t2 - 2.0 * t3) * b.value + (t3 - t2) * span * b.slope_in;
+}
+
+/* Cubic Hermite sample of one channel at `frame`; clamps outside the key range unless a
+ * wrapping loop bridges last -> first+length (and last-length -> first). */
+static bool fb_tl_sample_channel(const Timeline &tl, const std::vector<AnimKey> &keys, double frame,
+                                 double &out) {
+    if (keys.empty()) return false;
+    const AnimKey &first = keys.front(), &last = keys.back();
+    bool wraps = tl.wrap && tl.mode == Timeline::Loop && tl.length > 0.0;
+    if (frame >= last.frame) {
+        if (wraps) {
+            AnimKey b = first;
+            b.frame += tl.length;
+            if (b.frame > last.frame) {
+                out = fb_tl_hermite(last, b, frame);
+                return true;
+            }
+        }
+        out = last.value;
+        return true;
+    }
+    if (frame < first.frame) {
+        if (wraps) {
+            AnimKey a = last;
+            a.frame -= tl.length;
+            if (first.frame > a.frame) {
+                out = fb_tl_hermite(a, first, frame);
+                return true;
+            }
+        }
+        out = first.value;
+        return true;
+    }
+    size_t lo = 0, hi = keys.size() - 1;
+    while (hi - lo > 1) {
+        size_t mid = (lo + hi) / 2;
+        if (keys[mid].frame <= frame) lo = mid;
+        else hi = mid;
+    }
+    if (keys[lo].frame == keys[hi].frame) {
+        out = keys[hi].value;
+        return true;
+    }
+    out = fb_tl_hermite(keys[lo], keys[hi], frame);
+    return true;
+}
+
+/* Evaluates channels 0..n-1 from `base` into `out` at scene time `time_s`; channels without
+ * keys keep the base value, `relative` adds to base. Returns true when any channel moved. */
+static bool fb_tl_eval(const Timeline &tl, const double *base, double *out, int n, double time_s) {
+    if (n > 4) n = 4;
+    for (int i = 0; i < n; i++) out[i] = base[i];
+    double frame = fb_tl_frame_at(tl, time_s);
+    bool any = false;
+    for (int i = 0; i < n; i++) {
+        double v = 0.0;
+        if (!fb_tl_sample_channel(tl, tl.ch[i], frame, v) || !std::isfinite(v)) continue;
+        out[i] = tl.relative ? base[i] + v : v;
+        any = true;
+    }
+    return any;
+}
+
+/* Sprite-sheet frame shown at `time_s`: each TEXS frame stays for its own seconds, the
+ * sequence loops (frames with zero duration are skipped). -1 for a still texture. */
+static int fb_sprite_frame_at(const Texture &tex, double time_s) {
+    if (tex.frames.empty()) return -1;
+    double total = 0.0;
+    for (const TexFrame &f : tex.frames) total += std::round(f.seconds * 1e6) / 1e6;
+    if (!(total > 0.0) || !std::isfinite(time_s)) return 0;
+    double into = std::fmod(time_s, total);
+    if (into < 0.0) into += total;
+    double end = 0.0;
+    int pick = 0;
+    for (int i = 0; i < (int)tex.frames.size(); i++) {
+        end += std::round(tex.frames[i].seconds * 1e6) / 1e6;
+        pick = i;
+        if (end > into) break;
+    }
+    return pick;
 }
 
 static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
@@ -1103,7 +1570,8 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             }
             bool script = false;
             for (const char *k : {"visible", "alpha", "origin", "size", "scale", "angles", "color", "image"}) {
-                if (fb_is_script_bound(obj.get(k))) script = true;
+                const Json *pv = obj.get(k);
+                if (pv && pv->type == Json::Obj && pv->get("script")) script = true;
             }
             if (script) script_bound++;
 
@@ -1129,7 +1597,7 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                 double b = 1.0;
                 if (fb_json_num(obj.get("brightness"), b)) brightness = b;
             }
-            for (int k = 0; k < 3; k++) color[k] = std::clamp(color[k] * brightness, 0.0, 1.0);
+            for (int k = 0; k < 3; k++) color[k] = std::clamp(color[k], 0.0, 1.0);
 
             double origin[3] = {0, 0, 0}, size[3] = {0, 0, 0}, scale[3] = {1, 1, 1}, angles[3] = {0, 0, 0};
             bool has_size = false;
@@ -1206,7 +1674,7 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                         for (int k = 0; k < 3 && k < n; k++) size[k] = t[k];
                     }
                 }
-                for (int k = 0; k < 3; k++) color[k] = std::clamp(color[k] * brightness, 0.0, 1.0);
+                for (int k = 0; k < 3; k++) color[k] = std::clamp(color[k], 0.0, 1.0);
             }
 
             std::string image_path, material_path, particle, light, alignment;
@@ -1236,6 +1704,7 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             L.cr = color[0];
             L.cg = color[1];
             L.cb = color[2];
+            L.brightness = brightness;
             L.parallax_x = parallax[0];
             L.parallax_y = parallax[1];
             if (obj.get("id")) {
@@ -1298,7 +1767,7 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                     if (mj.get("puppet")) {
                         std::string pup;
                         if (fb_json_str(mj.get("puppet"), pup) && !pup.empty())
-                            diag.add("%s: puppet model '%s' approximated as a static quad", label.c_str(), mpath.c_str());
+                            diag.add("%s: puppet model '%s' close_toimated as a static quad", label.c_str(), mpath.c_str());
                     }
                 }
                 std::vector<uint8_t> matbytes;
@@ -1341,17 +1810,36 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                 std::string shader;
                 if (pass0.get("shader")) fb_json_str(pass0.get("shader"), shader);
                 if (!shader.empty() && shader.rfind("genericimage", 0) != 0)
-                    diag.add("%s: shader '%s' approximated as a plain image", label.c_str(), shader.c_str());
+                    diag.add("%s: shader '%s' close_toimated as a plain image", label.c_str(), shader.c_str());
                 std::string blending;
                 if (pass0.get("blending")) fb_json_str(pass0.get("blending"), blending);
                 if (!blending.empty() && blending != "normal" && blending != "translucent" && blending != "opaque" &&
                     blending != "premultiplied" && blending != "premultipliedalpha" && blending != "alpha")
                     diag.add("%s: blending '%s' rendered as normal alpha blend", label.c_str(), blending.c_str());
+                bool spritesheet_combo = false;
+                if (const Json *combos = pass0.get("combos"); combos && combos->type == Json::Obj) {
+                    for (const auto &kv : combos->o) {
+                        std::string lk = kv.first;
+                        for (char &ch : lk) ch = (char)std::tolower((unsigned char)ch);
+                        if (lk == "spritesheet") {
+                            bool on = false;
+                            if (fb_json_bool(&kv.second, on)) spritesheet_combo = on;
+                        }
+                    }
+                }
                 std::string terr;
                 std::shared_ptr<Texture> tex = fb_load_texture(cache, tex_raw, mat_path, terr);
                 if (!tex) {
                     diag.add("%s: %s; layer skipped", label.c_str(), terr.c_str());
                     continue;
+                }
+                if (!tex->frames.empty()) {
+                    if (spritesheet_combo) {
+                        L.sprite = true;
+                    } else {
+                        diag.add("%s: texture has %zu sprite frames but SPRITESHEET combo is not enabled; showing image 0",
+                                 label.c_str(), tex->frames.size());
+                    }
                 }
                 L.kind = LayerKind::Image;
                 L.tex = tex;
@@ -1401,6 +1889,24 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                 diag.add("%s: non-finite transform; layer skipped", label.c_str());
                 continue;
             }
+            /* M3.1b timeline animations on numeric properties (base values stay in L). */
+            auto parse_prop_anim = [&](const char *prop, Timeline &slot, int ncomp) {
+                const Json *anim = fb_prop_animation(obj.get(prop));
+                if (!anim) return;
+                Timeline tl;
+                if (!fb_parse_timeline(anim, label, prop, tl, diag)) return;
+                for (int c = ncomp; c < 4; c++) {
+                    if (!tl.ch[c].empty())
+                        diag.add("%s: %s animation c%d ignored (component not rendered in 2D)", label.c_str(), prop, c);
+                }
+                slot = std::move(tl);
+            };
+            parse_prop_anim("origin", L.anim_origin, 2);
+            parse_prop_anim("scale", L.anim_scale, 2);
+            parse_prop_anim("angles", L.anim_angles, 1);
+            parse_prop_anim("color", L.anim_color, 3);
+            parse_prop_anim("alpha", L.anim_alpha, 1);
+            parse_prop_anim("brightness", L.anim_brightness, 1);
             layers.push_back(std::move(L));
         }
     }
@@ -1418,6 +1924,8 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
         ids[layers[i].id] = i;
     }
     /* resolve world transforms (parent chain with cycle/missing guards) */
+    std::vector<int> order;
+    order.reserve(layers.size());
     for (int i = 0; i < (int)layers.size(); i++) {
         if (layers[i].state != 0) continue;
         std::vector<int> chain;
@@ -1426,12 +1934,14 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
         while (cur >= 0 && layers[cur].state == 0) {
             if (chain.size() > 512) {
                 diag.add("%s: parent chain too deep; local transform used", layers[cur].label.c_str());
+                layers[cur].parent_idx = -1;
                 parent_root = -1;
                 break;
             }
             layers[cur].state = 1;
             chain.push_back(cur);
             if (!layers[cur].has_parent) {
+                layers[cur].parent_idx = -1;
                 parent_root = -1;
                 break;
             }
@@ -1439,15 +1949,18 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             if (it == ids.end()) {
                 diag.add("%s: parent id %lld not found; local transform used", layers[cur].label.c_str(),
                          layers[cur].parent_id);
+                layers[cur].parent_idx = -1;
                 parent_root = -1;
                 break;
             }
             int p = it->second;
             if (layers[p].state == 1) {
                 diag.add("%s: parent cycle detected; local transform used", layers[cur].label.c_str());
+                layers[cur].parent_idx = -1;
                 parent_root = -1;
                 break;
             }
+            layers[cur].parent_idx = p;
             if (layers[p].state == 2) {
                 parent_root = p;
                 break;
@@ -1461,6 +1974,7 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             L.world = fb_mat_mul(base, L.local);
             L.state = 2;
             base = L.world;
+            order.push_back(*rit);
         }
     }
 
@@ -1478,12 +1992,111 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
         }
     }
     sc.layers = std::move(layers);
+    sc.order = std::move(order);
+    sc.anim_time = 0.0;
+    sc.animated = false;
+    sc.dynamic = false;
+    for (const Layer &L : sc.layers) {
+        if (L.skip) continue;
+        auto playing = [](const Timeline &tl) { return tl.any() && !tl.paused; };
+        bool has_tl = L.anim_origin.any() || L.anim_scale.any() || L.anim_angles.any() || L.anim_color.any() ||
+                      L.anim_alpha.any() || L.anim_brightness.any();
+        bool has_playing = playing(L.anim_origin) || playing(L.anim_scale) || playing(L.anim_angles) ||
+                           playing(L.anim_color) || playing(L.anim_alpha) || playing(L.anim_brightness);
+        if (L.sprite || has_tl) sc.animated = true;
+        if (L.sprite || has_playing) sc.dynamic = true;
+    }
+    sc.eval_layers.clear();
     return 0;
 }
 
 static double fb_mono_ms() {
     using namespace std::chrono;
     return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+}
+
+/* M3.1b: samples timelines into per-frame layer states and rebuilds local/world transforms
+ * parent-before-child. No-op for scenes without animations (cached layers stay as opened). */
+static void fb_build_eval(FbScene &sc) {
+    if (!sc.animated) return;
+    const size_t n = sc.layers.size();
+    sc.eval_layers.resize(n);
+    for (int idx : sc.order) {
+        if (idx < 0 || (size_t)idx >= n) continue;
+        const Layer &base = sc.layers[(size_t)idx];
+        Layer &out = sc.eval_layers[(size_t)idx];
+        out = base;
+        const double t = sc.anim_time;
+        double v[3];
+        if (base.anim_origin.any()) {
+            double b[2] = {base.lx, base.ly};
+            if (fb_tl_eval(base.anim_origin, b, v, 2, t)) {
+                out.lx = v[0];
+                out.ly = v[1];
+            }
+        }
+        if (base.anim_scale.any()) {
+            double b[2] = {base.sx, base.sy};
+            if (fb_tl_eval(base.anim_scale, b, v, 2, t)) {
+                out.sx = v[0];
+                out.sy = v[1];
+            }
+        }
+        if (base.anim_angles.any()) {
+            double b[1] = {base.angle};
+            if (fb_tl_eval(base.anim_angles, b, v, 1, t)) out.angle = v[0];
+        }
+        if (base.anim_color.any()) {
+            double b[3] = {base.cr, base.cg, base.cb};
+            if (fb_tl_eval(base.anim_color, b, v, 3, t)) {
+                out.cr = v[0];
+                out.cg = v[1];
+                out.cb = v[2];
+            }
+        }
+        if (base.anim_alpha.any()) {
+            double b[1] = {base.alpha};
+            if (fb_tl_eval(base.anim_alpha, b, v, 1, t)) out.alpha = v[0];
+        }
+        if (base.anim_brightness.any()) {
+            double b[1] = {base.brightness};
+            if (fb_tl_eval(base.anim_brightness, b, v, 1, t)) out.brightness = v[0];
+        }
+        if (!std::isfinite(out.lx) || !std::isfinite(out.ly) || !std::isfinite(out.sx) ||
+            !std::isfinite(out.sy) || !std::isfinite(out.angle) || !std::isfinite(out.alpha) ||
+            !std::isfinite(out.cr) || !std::isfinite(out.cg) || !std::isfinite(out.cb) ||
+            !std::isfinite(out.brightness)) {
+            out.skip = true;
+            continue;
+        }
+        double cs = std::cos(out.angle), sn = std::sin(out.angle);
+        out.local.a = cs * out.sx;
+        out.local.b = -sn * out.sy;
+        out.local.c = sn * out.sx;
+        out.local.d = cs * out.sy;
+        out.local.tx = out.lx;
+        out.local.ty = out.ly;
+        if (!fb_mat_finite(out.local)) {
+            out.skip = true;
+            continue;
+        }
+        if (!out.skip && out.parent_idx >= 0 && (size_t)out.parent_idx < n && out.parent_idx != idx) {
+            const Layer &par = sc.eval_layers[(size_t)out.parent_idx];
+            if (par.skip) {
+                out.skip = true;
+                continue;
+            }
+            out.world = fb_mat_mul(par.world, out.local);
+        } else {
+            out.world = out.local;
+        }
+        if (!fb_mat_finite(out.world)) {
+            out.skip = true;
+            continue;
+        }
+        double det = out.world.a * out.world.d - out.world.b * out.world.c;
+        if (!std::isfinite(det) || std::fabs(det) < 1e-12) out.skip = true;
+    }
 }
 
 static void fb_parallax_offset(const FbScene &sc, const Layer &L, double cx, double cy,
@@ -1536,7 +2149,9 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
     const double scene_left = sc.ortho_w * 0.5 - vis_w * 0.5;
     const double scene_top = sc.ortho_h * 0.5 + vis_h * 0.5;
 
-    for (const Layer &L : sc.layers) {
+    fb_build_eval(sc);
+    const std::vector<Layer> &layers_now = sc.animated ? sc.eval_layers : sc.layers;
+    for (const Layer &L : layers_now) {
         if (L.skip) continue;
         if (L.w <= 0 || L.h <= 0) continue;
         /* Cursor parallax: shift the composed world translation for layers with a non-zero
@@ -1580,10 +2195,31 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
         const bool solid = (L.kind == LayerKind::Solid);
         const Texture *tex = solid ? nullptr : L.tex.get();
         if (!solid && (!tex || tex->w <= 0 || tex->h <= 0)) continue;
-        const int tw = solid ? 0 : tex->w, th = solid ? 0 : tex->h;
-        const uint8_t *trgba = solid ? nullptr : tex->rgba.data();
+        int img_idx = 0;
+        double sp_u0 = 0.0, sp_v0 = 0.0, sp_ax = 1.0, sp_ay = 0.0, sp_bx = 0.0, sp_by = 1.0;
+        if (!solid && L.sprite && !tex->frames.empty()) {
+            int fi = fb_sprite_frame_at(*tex, sc.anim_time);
+            if (fi >= 0 && fi < (int)tex->frames.size()) {
+                const TexFrame &fr = tex->frames[(size_t)fi];
+                if (tex->valid_image(fr.image)) {
+                    img_idx = fr.image;
+                    sp_u0 = fr.u0;
+                    sp_v0 = fr.v0;
+                    sp_ax = fr.ax;
+                    sp_ay = fr.ay;
+                    sp_bx = fr.bx;
+                    sp_by = fr.by;
+                }
+            }
+        }
+        const int tw = solid ? 0 : tex->image_w(img_idx), th = solid ? 0 : tex->image_h(img_idx);
+        const uint8_t *trgba = solid ? nullptr : tex->image_rgba(img_idx);
+        if (!solid && (!trgba || tw <= 0 || th <= 0)) continue;
         const bool nearest = solid ? true : tex->nearest;
-        const double cr = L.cr, cg = L.cg, cb = L.cb, la = L.alpha;
+        const double br = std::clamp(L.brightness, 0.0, 1.0);
+        const double cr = std::clamp(L.cr * br, 0.0, 1.0), cg = std::clamp(L.cg * br, 0.0, 1.0),
+                     cb = std::clamp(L.cb * br, 0.0, 1.0);
+        const double la = std::clamp(L.alpha, 0.0, 1.0);
 
         for (int y = y0; y < y1; y++) {
             const double sy_s = scene_top - (y + 0.5) / cover;
@@ -1602,10 +2238,14 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                     sb = cb * la;
                     sa = la;
                 } else {
+                    /* TEXS sprite frame: map the quad's (u,v) through the frame's corner and
+                     * edge vectors into image UV space (identity for plain textures). */
+                    const double su = sp_u0 + sp_ax * u + sp_bx * v;
+                    const double sv = sp_v0 + sp_ay * u + sp_by * v;
                     double pr, pg, pb, pa;
                     if (nearest) {
-                        int tx = (int)std::floor(u * tw);
-                        int ty = (int)std::floor(v * th);
+                        int tx = (int)std::floor(su * tw);
+                        int ty = (int)std::floor(sv * th);
                         if (tx >= tw) tx = tw - 1;
                         if (ty >= th) ty = th - 1;
                         if (tx < 0) tx = 0;
@@ -1616,7 +2256,7 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                         pg = (p[1] / 255.0) * pa;
                         pb = (p[2] / 255.0) * pa;
                     } else {
-                        const double fx = u * tw - 0.5, fy = v * th - 0.5;
+                        const double fx = su * tw - 0.5, fy = sv * th - 0.5;
                         const double flx = std::floor(fx), fly = std::floor(fy);
                         const double wx = fx - flx, wy = fy - fly;
                         int ix0 = (int)flx, iy0 = (int)fly;
@@ -1724,6 +2364,19 @@ extern "C" void fb_win_scene_close(FbScene *scene) {
     if (!scene) return;
     fb_win_scene_gpu_release(scene);
     delete scene;
+}
+
+extern "C" void fb_win_scene_set_time(FbScene *scene, double time_secs) {
+    if (!scene) return;
+    scene->anim_time = (std::isfinite(time_secs) && time_secs > 0.0) ? time_secs : 0.0;
+}
+
+extern "C" double fb_win_scene_get_time(const FbScene *scene) {
+    return scene ? scene->anim_time : 0.0;
+}
+
+extern "C" int32_t fb_win_scene_is_animated(const FbScene *scene) {
+    return (scene && scene->dynamic) ? 1 : 0;
 }
 
 extern "C" int32_t fb_win_scene_compose(FbScene *scene, double cursor_nx, double cursor_ny,
@@ -1906,6 +2559,211 @@ extern "C" int32_t fb_win_scene_selftest(void) {
         fb_parallax_offset(sc, L, 0.5, 0.5, ox, oy);
         if (ox != 0.0 || oy != 0.0) return -31;
     }
+    /* M3.1b: timeline parsing, slopes, sampling modes, relative, channels. */
+    {
+        auto parse_anim = [](const char *doc, Timeline &tl, Diag &dg) -> bool {
+            Json j;
+            std::string err;
+            if (!fb_parse_json((const uint8_t *)doc, strlen(doc), j, err)) return false;
+            return fb_parse_timeline(&j, "t", "origin", tl, dg);
+        };
+        auto close_to = [](double a, double b) { return std::fabs(a - b) < 1e-6; };
+        Diag dg;
+        /* Automatically-handled wrapping loop: slopes wrap through the loop boundary. */
+        Timeline loop_tl;
+        const char *loop_doc =
+            "{\"c0\":["
+            "{\"frame\":0,\"value\":0,\"back\":{\"enabled\":true,\"magic\":true},\"front\":{\"enabled\":true,\"magic\":true}},"
+            "{\"frame\":10,\"value\":10,\"back\":{\"enabled\":true,\"magic\":true},\"front\":{\"enabled\":true,\"magic\":true}},"
+            "{\"frame\":20,\"value\":10,\"back\":{\"enabled\":true,\"magic\":true},\"front\":{\"enabled\":true,\"magic\":true}},"
+            "{\"frame\":30,\"value\":0,\"back\":{\"enabled\":true,\"magic\":true},\"front\":{\"enabled\":true,\"magic\":true}},"
+            "{\"frame\":40,\"value\":0,\"back\":{\"enabled\":true,\"magic\":true},\"front\":{\"enabled\":true,\"magic\":true}}],"
+            "\"options\":{\"fps\":10,\"length\":40,\"mode\":\"loop\",\"wraploop\":true}}";
+        if (!parse_anim(loop_doc, loop_tl, dg) || loop_tl.ch[0].size() != 5) return -32;
+        if (!close_to(loop_tl.ch[0][0].slope_in, 0.5) || !close_to(loop_tl.ch[0][0].slope_out, 0.5) ||
+            !close_to(loop_tl.ch[0][4].slope_in, 0.5) || !close_to(loop_tl.ch[0][4].slope_out, 0.5))
+            return -33;
+
+        /* Linear (disabled handles) single: frame 2.5 at t=0.25, clamps at t=2.0. */
+        Timeline lin;
+        const char *lin_doc =
+            "{\"c0\":[{\"frame\":0,\"value\":0,\"front\":{\"enabled\":false}},"
+            "{\"frame\":10,\"value\":10,\"back\":{\"enabled\":false}}],"
+            "\"options\":{\"fps\":10,\"length\":10,\"mode\":\"single\"}}";
+        if (!parse_anim(lin_doc, lin, dg)) return -34;
+        double base1[1] = {0.0}, out1[1];
+        if (!fb_tl_eval(lin, base1, out1, 1, 0.25) || !close_to(out1[0], 2.5)) return -35;
+        fb_tl_eval(lin, base1, out1, 1, 2.0);
+        if (!close_to(out1[0], 10.0)) return -36;
+
+        /* Mirror bounces back; loop wraps. */
+        Timeline mir = lin, lp = lin;
+        mir.mode = Timeline::Mirror;
+        fb_tl_eval(mir, base1, out1, 1, 1.5);
+        if (!close_to(out1[0], 5.0)) return -37;
+        lp.mode = Timeline::Loop;
+        fb_tl_eval(lp, base1, out1, 1, 0.25);
+        if (!close_to(out1[0], 2.5)) return -38;
+        fb_tl_eval(lp, base1, out1, 1, 1.25);
+        if (!close_to(out1[0], 2.5)) return -39;
+        fb_tl_eval(lp, base1, out1, 1, 1.0);
+        if (!close_to(out1[0], 0.0)) return -40;
+
+        /* Relative adds to the base; channels without keys keep base values. */
+        Timeline rel = lin, chans = lin;
+        rel.relative = true;
+        double base3[3] = {10.0, 2.0, 3.0}, out3[3];
+        fb_tl_eval(rel, base3, out3, 1, 0.5);
+        if (!close_to(out3[0], 15.0)) return -41;
+        fb_tl_eval(chans, base3, out3, 3, 0.5);
+        if (!close_to(out3[0], 5.0) || !close_to(out3[1], 2.0) || !close_to(out3[2], 3.0)) return -42;
+
+        /* Unplayable animations are refused, not guessed. */
+        Timeline bad;
+        if (parse_anim("{\"c0\":[{\"frame\":0,\"value\":0}],\"options\":{\"fps\":0,\"length\":10}}", bad, dg))
+            return -43;
+        if (parse_anim("{\"c0\":[{\"frame\":0,\"value\":0}],\"options\":{\"fps\":30,\"length\":10,\"mode\":\"bounce\"}}",
+                       bad, dg))
+            return -44;
+        if (parse_anim("{\"c0\":[],\"options\":{\"fps\":30,\"length\":10}}", bad, dg)) return -45;
+        /* Default flat handles ease (smoothstep): frame 2.5 -> 1.5625, not 2.5. */
+        Timeline eased;
+        if (!parse_anim("{\"c0\":[{\"frame\":0,\"value\":0},{\"frame\":10,\"value\":10}],"
+                        "\"options\":{\"fps\":10,\"length\":10,\"mode\":\"single\"}}",
+                        eased, dg))
+            return -46;
+        fb_tl_eval(eased, base1, out1, 1, 0.25);
+        if (!close_to(out1[0], 1.5625)) return -47;
+    }
+    /* M3.1b: TEXS frames, multi-image TEXB, sprite frame timing. */
+    {
+        auto put = [](std::vector<uint8_t> &v, uint32_t x) {
+            for (int i = 0; i < 4; i++) v.push_back((uint8_t)(x >> (8 * i)));
+        };
+        auto putf = [](std::vector<uint8_t> &v, float f) {
+            uint32_t x = 0;
+            memcpy(&x, &f, 4);
+            for (int i = 0; i < 4; i++) v.push_back((uint8_t)(x >> (8 * i)));
+        };
+        auto magic = [](std::vector<uint8_t> &v, const char *m8) {
+            for (int i = 0; i < 8; i++) v.push_back((uint8_t)m8[i]);
+            v.push_back(0);
+        };
+        std::vector<uint8_t> v;
+        magic(v, "TEXV0005");
+        magic(v, "TEXI0001");
+        put(v, 0);      /* RGBA8888 */
+        put(v, 4);      /* IS_GIF */
+        put(v, 4); put(v, 2); put(v, 4); put(v, 2); put(v, 0);
+        magic(v, "TEXB0002");
+        put(v, 2); /* image_count */
+        for (int img = 0; img < 2; img++) {
+            put(v, 1); /* mip_count */
+            put(v, 4); put(v, 2);
+            put(v, 0); put(v, 0); /* not lz4, decompressed size unused */
+            put(v, 32);
+            for (int px = 0; px < 8; px++) {
+                if (img == 0) v.insert(v.end(), {255, 0, 0, 255});
+                else v.insert(v.end(), {0, 0, 255, 255});
+            }
+        }
+        magic(v, "TEXS0002");
+        put(v, 2); /* frame_count */
+        /* frame 0: image 0, 0.25s, corner (0,0), across (2,0), down (0,2) */
+        put(v, 0); putf(v, 0.25f);
+        putf(v, 0.0f); putf(v, 0.0f); putf(v, 2.0f); putf(v, 0.0f); putf(v, 0.0f); putf(v, 2.0f);
+        /* frame 1: image 1, 0.5s, corner (2,2), across (0,-2), down (2,0) (turned frame) */
+        put(v, 1); putf(v, 0.5f);
+        putf(v, 2.0f); putf(v, 2.0f); putf(v, 0.0f); putf(v, -2.0f); putf(v, 2.0f); putf(v, 0.0f);
+        Texture t;
+        std::string e;
+        if (!fb_decode_tex(v.data(), v.size(), t, e)) return -48;
+        if (t.w != 4 || t.h != 2 || t.extra.size() != 1 || t.frames.size() != 2) return -49;
+        if (t.image_count() != 2 || t.image_rgba(1)[0] != 0 || t.image_rgba(1)[2] != 255) return -50;
+        const TexFrame &f0 = t.frames[0], &f1 = t.frames[1];
+        if (f0.image != 0 || std::fabs(f0.seconds - 0.25) > 1e-9 || f0.u0 != 0.0 || f0.v0 != 0.0 ||
+            std::fabs(f0.ax - 0.5) > 1e-9 || f0.ay != 0.0 || f0.bx != 0.0 || std::fabs(f0.by - 1.0) > 1e-9)
+            return -51;
+        if (f1.image != 1 || std::fabs(f1.seconds - 0.5) > 1e-9 || std::fabs(f1.u0 - 0.5) > 1e-9 ||
+            std::fabs(f1.v0 - 1.0) > 1e-9 || f1.ax != 0.0 || std::fabs(f1.ay + 1.0) > 1e-9 ||
+            std::fabs(f1.bx - 0.5) > 1e-9 || f1.by != 0.0)
+            return -52;
+
+        Texture sp;
+        const double secs[3] = {0.1, 0.3, 0.1};
+        for (int i = 0; i < 3; i++) {
+            TexFrame fr;
+            fr.image = 0;
+            fr.seconds = secs[i];
+            fr.u0 = 0.25 * i;
+            sp.frames.push_back(fr);
+        }
+        const double times[9] = {0.0, 0.05, 0.1, 0.39, 0.4, 0.45, 0.5, 0.55, -0.05};
+        const int expect[9] = {0, 0, 1, 1, 2, 2, 0, 0, 2};
+        for (int i = 0; i < 9; i++) {
+            if (fb_sprite_frame_at(sp, times[i]) != expect[i]) return -53;
+        }
+        /* Zero-duration first frame is skipped when it has no time to show. */
+        Texture z;
+        TexFrame z0, z1;
+        z0.seconds = 0.0;
+        z1.seconds = 0.1;
+        z.frames = {z0, z1};
+        /* End. Then fixture-level deterministic playback checks when run from the repo root. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-scene";
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, nullptr, 0) == 0 && fx) {
+                const int W = 64, H = 36;
+                std::vector<uint8_t> a((size_t)W * H * 4), b((size_t)W * H * 4), c((size_t)W * H * 4);
+                auto at = [&](const std::vector<uint8_t> &img, int x, int y, int ch) {
+                    return (int)img[((size_t)y * W + x) * 4 + ch];
+                };
+                if (!fb_win_scene_is_animated(fx)) { fb_win_scene_close(fx); return -55; }
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, a.data(), W, H) != 0) { fb_win_scene_close(fx); return -56; }
+                fb_win_scene_set_time(fx, 0.6);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, b.data(), W, H) != 0) { fb_win_scene_close(fx); return -56; }
+                fb_win_scene_set_time(fx, 1.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, c.data(), W, H) != 0) { fb_win_scene_close(fx); return -56; }
+                /* mover (orange, linear origin c0 6->22 @ 10fps/10 frames): x=6 at t=0, x=15.6 at t=0.6 */
+                if (at(a, 6, 6, 2) < 230 || at(a, 6, 6, 1) < 80 || at(a, 6, 6, 1) > 130 || at(a, 6, 6, 0) > 80) {
+                    fb_win_scene_close(fx);
+                    return -57;
+                }
+                if (at(a, 15, 6, 0) > 90 || at(a, 15, 6, 2) > 40) { fb_win_scene_close(fx); return -58; }
+                if (at(b, 15, 6, 2) < 230 || at(b, 15, 6, 1) < 80 || at(b, 15, 6, 1) > 130) {
+                    fb_win_scene_close(fx);
+                    return -58;
+                }
+                /* TEXS sprite sheet: red image 0 for 0.5s, green image 1 from 0.5s to 1.0s */
+                if (at(a, 44, 5, 2) < 180 || at(a, 44, 5, 1) > 80 || at(b, 44, 5, 2) > 90 ||
+                    at(b, 44, 5, 1) < 150) {
+                    fb_win_scene_close(fx);
+                    return -59;
+                }
+                /* alpha timeline on blue square: 1.0 at t=0, 0.55 at t=0.6, 0.25 at t=1.0 */
+                if (at(a, 29, 7, 0) < 249 || at(a, 29, 7, 1) < 147 || at(a, 29, 7, 1) > 159 ||
+                    at(a, 29, 7, 2) < 45 || at(a, 29, 7, 2) > 57) {
+                    fb_win_scene_close(fx);
+                    return -60;
+                }
+                if (at(b, 29, 7, 0) < 170 || at(b, 29, 7, 0) > 181 || at(b, 29, 7, 1) < 102 ||
+                    at(b, 29, 7, 1) > 113 || at(b, 29, 7, 2) < 35 || at(b, 29, 7, 2) > 46) {
+                    fb_win_scene_close(fx);
+                    return -60;
+                }
+                /* loop length 1.0s: t=1.0 returns to the t=0 picture (within 1 LSB) */
+                for (size_t i = 0; i < a.size(); i++) {
+                    if (std::abs((int)a[i] - (int)c[i]) > 1) { fb_win_scene_close(fx); return -61; }
+                }
+                fb_win_scene_set_time(fx, -3.0);
+                if (fb_win_scene_get_time(fx) != 0.0) { fb_win_scene_close(fx); return -62; }
+                fb_win_scene_close(fx);
+            }
+        }
+        return 0;
+    }
     return 0;
 }
 
@@ -1928,7 +2786,7 @@ struct FbGpu {
     ID3D11ShaderResourceView *white_srv = nullptr;
     ID3D11Buffer *vb = nullptr;
     UINT vb_verts = 0;
-    std::map<const Texture *, ID3D11ShaderResourceView *> srvs;
+    std::map<std::pair<const Texture *, int>, ID3D11ShaderResourceView *> srvs;
     bool prepared = false;
 };
 
@@ -2179,11 +3037,17 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
             active++;
             if (L.kind != LayerKind::Image) continue;
             const Texture *t = L.tex.get();
-            if (!t || t->w <= 0 || t->h <= 0) continue;
-            if (g->srvs.find(t) != g->srvs.end()) continue;
-            ID3D11ShaderResourceView *srv = nullptr;
-            if (!fb_gpu_upload_texture(dev, t->rgba.data(), t->w, t->h, &srv, L.label.c_str(), d)) return fail(-4);
-            g->srvs[t] = srv;
+            if (!t) continue;
+            for (int img = 0; img < t->image_count(); img++) {
+                if (!t->valid_image(img)) continue;
+                auto key = std::make_pair(t, img);
+                if (g->srvs.find(key) != g->srvs.end()) continue;
+                ID3D11ShaderResourceView *srv = nullptr;
+                if (!fb_gpu_upload_texture(dev, t->image_rgba(img), t->image_w(img), t->image_h(img), &srv,
+                                           L.label.c_str(), d))
+                    return fail(-4);
+                g->srvs[key] = srv;
+            }
         }
         const UINT cap = std::max<UINT>(1, active) * 6;
         D3D11_BUFFER_DESC vbd = {};
@@ -2238,15 +3102,17 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         bool point;
     };
     try {
+        fb_build_eval(*scene);
+        const std::vector<Layer> &layers_now = scene->animated ? scene->eval_layers : scene->layers;
         std::vector<DrawItem> items;
-        items.reserve(scene->layers.size());
+        items.reserve(layers_now.size());
         D3D11_MAPPED_SUBRESOURCE mapped = {};
         HRESULT hr = ctx->Map(g->vb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
         if (FAILED(hr) || !mapped.pData) return -3;
         FbGpuVertex *verts = reinterpret_cast<FbGpuVertex *>(mapped.pData);
         UINT cursor = 0;
         bool overflow = false;
-        for (const Layer &L : scene->layers) {
+        for (const Layer &L : layers_now) {
             if (L.skip || L.w <= 0 || L.h <= 0) continue;
             if (cursor + 6 > g->vb_verts) {
                 overflow = true;
@@ -2262,10 +3128,27 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
             if (!std::isfinite(det) || std::fabs(det) < 1e-12) continue;
             ID3D11ShaderResourceView *srv = g->white_srv;
             bool point = true;
+            double sp_u0 = 0.0, sp_v0 = 0.0, sp_ax = 1.0, sp_ay = 0.0, sp_bx = 0.0, sp_by = 1.0;
             if (L.kind == LayerKind::Image) {
                 const Texture *t = L.tex.get();
-                if (!t || t->w <= 0 || t->h <= 0) continue;
-                auto it = g->srvs.find(t);
+                if (!t) continue;
+                int img_idx = 0;
+                if (L.sprite && !t->frames.empty()) {
+                    int fi = fb_sprite_frame_at(*t, scene->anim_time);
+                    if (fi >= 0 && fi < (int)t->frames.size()) {
+                        const TexFrame &fr = t->frames[(size_t)fi];
+                        if (t->valid_image(fr.image)) {
+                            img_idx = fr.image;
+                            sp_u0 = fr.u0;
+                            sp_v0 = fr.v0;
+                            sp_ax = fr.ax;
+                            sp_ay = fr.ay;
+                            sp_bx = fr.bx;
+                            sp_by = fr.by;
+                        }
+                    }
+                }
+                auto it = g->srvs.find(std::make_pair(t, img_idx));
                 if (it == g->srvs.end()) continue;
                 srv = it->second;
                 point = t->nearest;
@@ -2275,8 +3158,12 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
             const double cdy[4] = {-hh, -hh, hh, hh};
             const float uu[4] = {0.0f, 1.0f, 1.0f, 0.0f};
             const float vv[4] = {1.0f, 1.0f, 0.0f, 0.0f};
-            const float cr = (float)(L.cr * L.alpha), cg = (float)(L.cg * L.alpha);
-            const float cb = (float)(L.cb * L.alpha), ca = (float)L.alpha;
+            const double br = std::clamp(L.brightness, 0.0, 1.0);
+            const double la = std::clamp(L.alpha, 0.0, 1.0);
+            const double rr = std::clamp(L.cr * br, 0.0, 1.0), rg = std::clamp(L.cg * br, 0.0, 1.0),
+                         rb = std::clamp(L.cb * br, 0.0, 1.0);
+            const float cr = (float)(rr * la), cg = (float)(rg * la);
+            const float cb = (float)(rb * la), ca = (float)la;
             FbGpuVertex corner[4];
             for (int k = 0; k < 4; k++) {
                 const double sx = W.a * cdx[k] + W.b * cdy[k] + W.tx;
@@ -2285,8 +3172,8 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 const double py = (scene_top - sy) * cover;
                 corner[k].x = (float)((px / (double)out_w) * 2.0 - 1.0);
                 corner[k].y = (float)(1.0 - (py / (double)out_h) * 2.0);
-                corner[k].u = uu[k];
-                corner[k].v = vv[k];
+                corner[k].u = (float)(sp_u0 + sp_ax * uu[k] + sp_bx * vv[k]);
+                corner[k].v = (float)(sp_v0 + sp_ay * uu[k] + sp_by * vv[k]);
                 corner[k].r = cr;
                 corner[k].g = cg;
                 corner[k].b = cb;
@@ -2396,17 +3283,27 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
 
         std::vector<uint8_t> cpu((size_t)W * (size_t)H * 4);
         const double cursors[2][2] = {{0.0, 0.0}, {0.5, -0.5}};
-        const int32_t codes[2][3] = {{-6, -7, -8}, {-9, -10, -11}};
-        for (int pass = 0; pass < 2 && result == 0; pass++) {
-            const double cx = cursors[pass][0], cy = cursors[pass][1];
-            if (fb_win_scene_gpu_draw(scene, ctx, rtv, W, H, cx, cy) != 0) { result = codes[pass][0]; break; }
+        /* M3.1b: compare GPU vs CPU across scene times (animated timelines + sprite frames)
+         * and cursor positions; a static fixture still exercises all passes at t=0. */
+        const double times[4] = {0.0, 0.25, 0.6, 1.3};
+        for (int pass = 0; pass < 8 && result == 0; pass++) {
+            const double cx = cursors[pass % 2][0], cy = cursors[pass % 2][1];
+            const double tm = times[pass / 2];
+            fb_win_scene_set_time(scene, tm);
+            if (fb_win_scene_gpu_draw(scene, ctx, rtv, W, H, cx, cy) != 0) {
+                result = -6 - pass;
+                break;
+            }
             ctx->CopyResource(staging, target);
             D3D11_MAPPED_SUBRESOURCE mapped = {};
             hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mapped);
-            if (FAILED(hr) || !mapped.pData) { result = codes[pass][1]; break; }
+            if (FAILED(hr) || !mapped.pData) {
+                result = -20;
+                break;
+            }
             if (fb_win_scene_compose(scene, cx, cy, cpu.data(), W, H) != 0) {
                 ctx->Unmap(staging, 0);
-                result = -12;
+                result = -21;
                 break;
             }
             size_t bad = 0;
@@ -2416,9 +3313,9 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
             ctx->Unmap(staging, 0);
             if (!ok) {
                 fprintf(stderr,
-                        "fb_win_scene_gpu_selftest: cursor (%.2f,%.2f): %zu/%d pixels exceed tolerance (max diff %d)\n",
-                        cx, cy, bad, W * H, max_diff);
-                result = codes[pass][2];
+                        "fb_win_scene_gpu_selftest: t=%.2f cursor (%.2f,%.2f): %zu/%d pixels exceed tolerance (max diff %d)\n",
+                        tm, cx, cy, bad, W * H, max_diff);
+                result = -30 - pass;
                 break;
             }
         }

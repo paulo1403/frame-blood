@@ -1,6 +1,6 @@
 # M3 breakdown — Wallpaper Engine compatibility
 
-Date: 2026-12-26 · Status: plan (M3.0 done, M3.0.1 in progress) · Research: `docs/m3-scenes-research.md`
+Date: 2026-12-26 · Status: plan (M3.0, M3.0.1, M3.1a, M3.1b done) · Research: `docs/m3-scenes-research.md`
 
 This splits M3 into independently shippable slices with clear ownership, so each can be
 implemented/tested alone and parallelized across agents. Windows-only unless stated; Linux is
@@ -31,11 +31,41 @@ deferred (`docs/linux-status.md`).
 - Selftest: headless hardware/WARP device 256x144 (and 160x100), compares readback vs CPU compose at cursor (0,0) and (0.5,-0.5): max diff 1, 0/36864 pixels >1. GPU path verified live in `scene` smoke (no "GPU unavailable" warning, fixture rendered behind icons).
 - Residual: no `cameraparallaxdelay` smoothing on GPU path (instant cursor, delay=0 semantics); 8-bit UNORM blending rounding vs CPU float canvas (≤1 LSB fixture); no mipmaps; unsupported layers still skipped at open.
 
-### M3.1b — Spritesheets + timeline animation
-- TEXS frame tables (frame rects/times, atlas); object animations/timelines (keyframes for
-  origin/scale/angles/alpha/color).
-- Tick drives time; pause policy reused (auto-pause + tray).
-- Tests: synthetic TEXS fixture + time-stepped deterministic frame index; snapshot diffs.
+### M3.1b - Spritesheets + timeline animation - DONE (0.14.0)
+- `c/win_scene.cpp`: `.tex` decoder reads every TEXB image (mip 0; image 0 stays the primary
+  still image, images 1..n-1 -> `Texture::extra`) and parses `TEXS0001/0002/0003` after the
+  images: frames `{image_id, seconds, corner(x,y), across(wx,wy), down(hx,hy)}` in image pixels,
+  normalized to UV shares. Sample UV = corner + across*u + down*v. Sprite playback when the
+  material pass combo `SPRITESHEET` is 1 and frames exist: each frame lasts its own seconds,
+  sequence loops (rounded 1e-6 per frame, zero-duration frames skipped, frames may be turned /
+  sub-rects). Without the combo the texture shows image 0 (diagnosed).
+- Timelines: property bound objects `{value, animation}` on `origin` (c0,c1), `scale` (c0,c1),
+  `angles` (c0 = z, radians), `color` (c0..c2), `alpha`, `brightness` (c0). Options: `fps`
+  (default 30), `length` frames (default last key), `mode` loop|single|mirror, `wraploop`,
+  `startpaused` (holds frame 0), top-level `relative`. Keys sorted by frame (<=1024/channel):
+  Hermite slopes from `back`/`front` handles: enabled=false -> chord to neighbour; magic=true ->
+  slope through both neighbours (wrapping last<->first+length in a wraploop loop); dragged ->
+  clamp(5*y/(x*span), +-1e6); missing/flat -> 0. Cubic Hermite interpolation; loop = position
+  mod length, mirror = triangle, single = clamp [0,length]; channels without keys keep base;
+  relative adds to base. Unsupported modes (e.g. time-of-day) and extra components are
+  diagnosed; animation ignored/component skipped. Parent transforms recomputed per frame in
+  topological order (children follow animated parents).
+- Clock/host: `fb_win_scene_set_time/get_time` (seconds), `fb_win_scene_is_animated` (1 for
+  sprites or non-paused timelines). CPU compose and GPU draw evaluate the same frame state
+  (`fb_build_eval`, `fb_sprite_frame_at`). GPU prepare uploads every image of a texture (SRV
+  keyed by texture+image). `win_desktop.cpp`: `scene_animated`, `scene_time_ms/clock_ms`;
+  `tick` advances the clock only while playing (auto-pause/tray/lock hold the frame; paused
+  ticks keep clock aligned) and presents at <=30 fps while dynamic, even without cursor move.
+- Fixture (`tools/make_scene_fixture.ps1`): `mover` solid with linear origin timeline (6->22 @
+  10 fps, 10 frames, loop), `fade` solid with alpha timeline (1.0->0.25), `sprite-check`
+  2-image TEXS0002 texture with `SPRITESHEET: 1` (red 0.5 s -> green 0.5 s). Verified: parser
+  selftests (slopes incl. wrap, modes, linear/smoothstep/relative/channels, malformed refused,
+  TEXS decode, sprite timing), fixture pixel checks t=0/0.6/1.0 (mover/fade/sprite colors and
+  loop reset), GPU vs CPU readbacks at 4 times x 2 cursors (max diff <=1 LSB unchanged), live
+  2-monitor smoke where sprite toggled red/green and mover/fade changed across captures.
+- Residual: no SceneScript playback (startpaused timelines stay at frame 0); timeline keyframe
+  angles are radians (matching scene.json); only 2D z rotation/scale; animated textures do not
+  apply the `.tex-json` spritesheet sequences (TEXS only).
 
 ### M3.1c — Effects whitelist + particles subset
 - Built-in HLSL effects only: blend modes, scroll, tint/brightness, simple blur/opacity;
@@ -65,6 +95,7 @@ deferred (`docs/linux-status.md`).
    `scene --resume`, single-instance, autostart, lock-screen pause, notices, release workflow.
 2. M3.1a GPU quad pipeline — **done (0.13.0)**: D3D11 renderer in `win_scene`, host RTV path,
    GPU-vs-CPU selftest (max diff 1 LSB) and live `scene` smoke.
-3. M3.1b spritesheets/timeline; M3.1c effects whitelist + particles.
-4. In parallel if desired: web wallpapers spike (WebView2), real-scene corpus validation.
+3. M3.1b spritesheets/timeline - **done (0.14.0)**: TEXS multi-image spritesheets, timeline
+   keyframes (loop/single/mirror, easing/magic/linear, relative), host clock with pause reuse.
+4. Next: M3.1c effects whitelist + particles subset.
 5. M3.2 items only after M3.1 runs on real scenes and the gaps are measured.
