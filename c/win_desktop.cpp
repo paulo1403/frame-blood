@@ -27,6 +27,7 @@
 #include <string.h>
 #include "stb_image.h"
 #include "win_video.h"
+#include "win_scene.h"
 
 #define FB_MAX_MONITORS 8
 
@@ -716,6 +717,49 @@ extern "C" int32_t fb_win_desktop_present(uint64_t handle, uint32_t monitor_inde
     }
     InvalidateRect(h->hwnd, NULL, FALSE);
     UpdateWindow(h->hwnd);
+    return 0;
+}
+
+/* Renders a static Wallpaper Engine scene (c/win_scene.cpp) at monitor size and presents it.
+ * Returns 0 on success, negative for scene errors (see win_scene.h), -1 for host errors. */
+extern "C" int32_t fb_win_desktop_scene_show(uint64_t handle, uint32_t monitor_index,
+                                             const uint8_t *dir, size_t dir_len) {
+    FbDesktop *d = (FbDesktop *)(uintptr_t)handle;
+    if (!d || !dir || monitor_index >= (uint32_t)d->count) return -1;
+    FbMonitor *m = d->mon[monitor_index];
+
+    /* Switching from video to a scene stops the decoder on this monitor. */
+    if (m->video) {
+        fb_video_close(m->video);
+        m->video = NULL;
+    }
+    if (m->frame) {
+        free(m->frame);
+        m->frame = NULL;
+    }
+
+    int w = m->width, hgt = m->height;
+    if (w <= 0 || hgt <= 0) return -1;
+    unsigned char *pixels = (unsigned char *)malloc((size_t)w * (size_t)hgt * 4);
+    if (!pixels) return -1;
+    char diag[2048];
+    diag[0] = '\0';
+    int32_t rc = fb_win_scene_render_bgra(dir, dir_len, pixels, w, hgt, diag, sizeof(diag));
+    if (diag[0] != '\0') fprintf(stderr, "frame-blood: scene: %s\n", diag);
+    if (rc != 0) {
+        free(pixels);
+        return rc;
+    }
+    fb_free_pixels(m);
+    m->pixels = pixels;
+    m->img_w = w;
+    m->img_h = hgt;
+    m->has_image = 1;
+    if (m->dcomp) {
+        return fb_dcomp_present(m);
+    }
+    InvalidateRect(m->hwnd, NULL, FALSE);
+    UpdateWindow(m->hwnd);
     return 0;
 }
 

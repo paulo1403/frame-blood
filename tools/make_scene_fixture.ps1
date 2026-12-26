@@ -1,0 +1,235 @@
+# Generates the synthetic Wallpaper Engine scene fixture used by M3.0 smoke tests.
+# Everything here is original/synthetic (solid colors, flat quads, tiny hand-made textures);
+# no Wallpaper Engine art or stock assets are included.
+#
+# Output: tests/fixtures/we-scene/project.json and scene.pkg (or -OutDir).
+# Usage:  pwsh -File tools/make_scene_fixture.ps1 [-OutDir DIR]
+param([string]$OutDir = "")
+
+$ErrorActionPreference = "Stop"
+if ([string]::IsNullOrEmpty($OutDir)) {
+    $OutDir = Join-Path (Split-Path -Parent $PSScriptRoot) "tests\fixtures\we-scene"
+}
+
+function U32([uint32]$v) { return [BitConverter]::GetBytes($v) }
+function U16([uint16]$v) { return [BitConverter]::GetBytes($v) }
+
+# 8 ASCII characters + NUL terminator = 9 bytes (TEX section magic).
+function Magic9([string]$m) {
+    $b = New-Object byte[] 9
+    $a = [Text.Encoding]::ASCII.GetBytes($m)
+    [Array]::Copy($a, $b, 8)
+    return $b
+}
+
+function Put([System.IO.MemoryStream]$ms, [byte[]]$bytes) {
+    if ($bytes.Length -gt 0) { $ms.Write($bytes, 0, $bytes.Length) }
+}
+
+# Minimal deterministic LZ4 raw block encoder (greedy match search, valid for small inputs).
+function ConvertTo-Lz4Block([byte[]]$src) {
+    $ms = New-Object System.IO.MemoryStream
+    $n = $src.Length
+    $emit = {
+        param([int]$litLen, [int]$srcStart, [int]$offset, [int]$matchLen)
+        $tokLit = [Math]::Min($litLen, 15)
+        $tokMatch = 0
+        if ($matchLen -gt 0) { $tokMatch = [Math]::Min($matchLen - 4, 15) }
+        $ms.WriteByte([byte](($tokLit -shl 4) -bor $tokMatch))
+        if ($litLen -ge 15) {
+            $x = $litLen - 15
+            while ($x -ge 255) { $ms.WriteByte(255); $x -= 255 }
+            $ms.WriteByte([byte]$x)
+        }
+        if ($litLen -gt 0) { $ms.Write($src, $srcStart, $litLen) }
+        if ($matchLen -gt 0) {
+            $ms.WriteByte([byte]($offset -band 0xFF))
+            $ms.WriteByte([byte](($offset -shr 8) -band 0xFF))
+            $ml = $matchLen - 4
+            if ($ml -ge 15) {
+                $y = $ml - 15
+                while ($y -ge 255) { $ms.WriteByte(255); $y -= 255 }
+                $ms.WriteByte([byte]$y)
+            }
+        }
+    }
+    $i = 0
+    $litStart = 0
+    while ($i -lt $n) {
+        $bestLen = 0
+        $bestOff = 0
+        $maxOff = [Math]::Min($i, 65535)
+        for ($off = 1; $off -le $maxOff; $off++) {
+            $l = 0
+            $maxL = $n - $i
+            while ($l -lt $maxL -and $src[$i + $l] -eq $src[$i - $off + $l]) { $l++ }
+            if ($l -gt $bestLen) {
+                $bestLen = $l
+                $bestOff = $off
+                if ($bestLen -ge 259) { break }
+            }
+        }
+        # Keep at least 5 trailing literals so the block obeys the LZ4 end-of-block rules.
+        if ($bestLen -ge 4 -and ($n - ($i + $bestLen)) -ge 5) {
+            & $emit ($i - $litStart) $litStart $bestOff $bestLen
+            $i += $bestLen
+            $litStart = $i
+        } else {
+            $i++
+        }
+    }
+    if ($litStart -lt $n) { & $emit ($n - $litStart) $litStart 0 0 }
+    return $ms.ToArray()
+}
+
+function ColorBlockIndices([uint16]$c0, [uint16]$c1, [byte[]]$indices) {
+    $ms = New-Object System.IO.MemoryStream
+    Put $ms (U16 $c0)
+    Put $ms (U16 $c1)
+    for ($i = 0; $i -lt 16; $i += 4) {
+        $b = [byte](($indices[$i] -band 3) -bor (($indices[$i + 1] -band 3) -shl 2) -bor (($indices[$i + 2] -band 3) -shl 4) -bor (($indices[$i + 3] -band 3) -shl 6))
+        $ms.WriteByte($b)
+    }
+    return $ms.ToArray()
+}
+
+function New-Tex {
+    param(
+        [uint32]$Format, [uint32]$Flags, [uint32]$TexW, [uint32]$TexH, [uint32]$ImgW, [uint32]$ImgH,
+        [int]$Ver, [uint32]$MipW, [uint32]$MipH, [byte[]]$Payload, [uint32]$Decomp, [bool]$Lz4
+    )
+    $ms = New-Object System.IO.MemoryStream
+    Put $ms (Magic9 "TEXV0005")
+    Put $ms (Magic9 "TEXI0001")
+    Put $ms (U32 $Format); Put $ms (U32 $Flags)
+    Put $ms (U32 $TexW); Put $ms (U32 $TexH); Put $ms (U32 $ImgW); Put $ms (U32 $ImgH); Put $ms (U32 0)
+    Put $ms (Magic9 ("TEXB000" + $Ver))
+    Put $ms (U32 1) # image_count
+    if ($Ver -ge 3) { Put $ms (U32 ([uint32]::MaxValue)) } # free_image_format = -1 (raw GPU pixels)
+    if ($Ver -ge 4) { Put $ms (U32 0) } # is_video_mp4 = 0
+    Put $ms (U32 1) # mip_count
+    Put $ms (U32 $MipW); Put $ms (U32 $MipH)
+    if ($Ver -ge 2) {
+        if ($Lz4) { Put $ms (U32 1) } else { Put $ms (U32 0) }
+        Put $ms (U32 $Decomp)
+    }
+    Put $ms (U32 $Payload.Length)
+    Put $ms $Payload
+    return $ms.ToArray()
+}
+
+function New-Pkg([object[]]$Entries) {
+    $ms = New-Object System.IO.MemoryStream
+    Put $ms (U32 8)
+    Put $ms ([Text.Encoding]::ASCII.GetBytes("PKGV0002"))
+    Put $ms (U32 $Entries.Count)
+    $offset = 0
+    $datas = @()
+    foreach ($e in $Entries) {
+        $pb = [Text.Encoding]::UTF8.GetBytes($e.Path)
+        Put $ms (U32 $pb.Length)
+        Put $ms $pb
+        Put $ms (U32 $offset)
+        Put $ms (U32 $e.Data.Length)
+        $offset += $e.Data.Length
+        $datas += ,$e.Data
+    }
+    foreach ($d in $datas) { Put $ms $d }
+    return $ms.ToArray()
+}
+
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+function JsonBytes([string]$text) { return $utf8.GetBytes($text.Replace("`r`n", "`n")) }
+
+# --- textures ---
+# checker: 8x8 BC1 (format 7), TEXB0002 + LZ4 raw block.
+#   Texel quadrants: top-left red, top-right green, bottom-left blue, bottom-right white.
+$zero16 = New-Object byte[] 16
+$rawChecker = New-Object System.IO.MemoryStream
+$b = ColorBlockIndices ([uint16]0xF800) ([uint16]0xF800) $zero16 # red
+Put $rawChecker $b
+$b = ColorBlockIndices ([uint16]0x07E0) ([uint16]0x07E0) $zero16 # green
+Put $rawChecker $b
+$b = ColorBlockIndices ([uint16]0x001F) ([uint16]0x001F) $zero16 # blue
+Put $rawChecker $b
+$b = ColorBlockIndices ([uint16]0xFFFF) ([uint16]0xFFFF) $zero16 # white
+Put $rawChecker $b
+$checkerRaw = $rawChecker.ToArray()
+$checkerLz4 = ConvertTo-Lz4Block $checkerRaw
+$checkerTex = New-Tex -Format 7 -Flags 0 -TexW 8 -TexH 8 -ImgW 8 -ImgH 8 -Ver 2 -MipW 8 -MipH 8 -Payload $checkerLz4 -Decomp $checkerRaw.Length -Lz4 $true
+
+# tint: 4x4 RGBA8888 (format 0), TEXB0001. Left half opaque white, right half white with alpha 128.
+$tintPx = New-Object System.IO.MemoryStream
+for ($y = 0; $y -lt 4; $y++) {
+    for ($x = 0; $x -lt 4; $x++) {
+        $a = if ($x -lt 2) { 255 } else { 128 }
+        Put $tintPx ([byte[]]@(255, 255, 255, $a))
+    }
+}
+$tintRaw = $tintPx.ToArray()
+$tintTex = New-Tex -Format 0 -Flags 0 -TexW 4 -TexH 4 -ImgW 4 -ImgH 4 -Ver 1 -MipW 4 -MipH 4 -Payload $tintRaw -Decomp $tintRaw.Length -Lz4 $false
+
+# bar: 2x2 solid yellow RGBA8888, TEXB0003 (free_image_format = -1).
+$barRaw = New-Object byte[] 16
+for ($i = 0; $i -lt 4; $i++) { $barRaw[$i * 4 + 0] = 255; $barRaw[$i * 4 + 1] = 255; $barRaw[$i * 4 + 2] = 0; $barRaw[$i * 4 + 3] = 255 }
+$barTex = New-Tex -Format 0 -Flags 0 -TexW 2 -TexH 2 -ImgW 2 -ImgH 2 -Ver 3 -MipW 2 -MipH 2 -Payload $barRaw -Decomp $barRaw.Length -Lz4 $false
+
+# --- scene JSON (64 x 36 ortho scene, origin bottom-left, angles in radians) ---
+$sceneJson = @'
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "panel", "solid": true, "origin": "52 10 0", "size": "20 12", "color": "0.2 0.4 0.6", "alpha": 1.0, "visible": true },
+    { "id": 2, "name": "checker-bc1", "image": "models/checker.json", "origin": "12 18 0", "size": "16 16", "scale": "1 1 1", "angles": "0 0 0", "color": "1 1 1", "alpha": 1.0, "visible": true },
+    { "id": 3, "name": "tint-rgba", "image": "models/tint.json", "origin": "48 22 0", "size": "8 8", "scale": "1 1 1", "angles": "0 0 0", "alpha": 0.5, "color": "1 0.5 0.5", "visible": { "user": "show_tint", "value": true } },
+    { "id": 4, "name": "rot-bar", "image": "models/bar.json", "origin": "32 18 0", "size": "8 2", "angles": "0 0 1.5707963267948966", "visible": true },
+    { "id": 5, "name": "dust", "particle": "particles/dust.json", "visible": true },
+    { "id": 6, "name": "hidden", "image": "models/checker.json", "origin": "32 18 0", "size": "64 36", "visible": false },
+    { "id": 7, "name": "missing", "image": "models/missing.json", "origin": "0 0 0", "size": "4 4", "visible": true },
+    { "id": 8, "name": "parent-green", "solid": true, "origin": "56 30 0", "size": "4 4", "color": "0 1 0", "alpha": 1.0, "visible": true },
+    { "id": 9, "name": "child-magenta", "solid": true, "parent": 8, "origin": "2 -4 0", "size": "4 4", "color": "1 0 1", "alpha": 1.0, "visible": true }
+  ]
+}
+'@
+
+$checkerModel = '{ "material": "materials/checker.json", "autosize": false, "width": 8, "height": 8 }'
+$tintModel = '{ "material": "materials/tint.json", "autosize": false, "width": 4, "height": 4 }'
+$barModel = '{ "material": "materials/bar.json", "autosize": false, "width": 2, "height": 2 }'
+
+$checkerMat = '{ "passes": [ { "blending": "normal", "shader": "genericimage2", "textures": ["materials/checker.tex"], "combos": {}, "constantshadervalues": {} } ] }'
+$tintMat = '{ "passes": [ { "blending": "translucent", "shader": "genericimage2", "textures": ["materials/tint.tex"], "combos": {}, "constantshadervalues": {} } ] }'
+$barMat = '{ "passes": [ { "blending": "normal", "shader": "genericimage2", "textures": ["materials/bar.tex"], "combos": {}, "constantshadervalues": {} } ] }'
+
+$entries = @(
+    @{ Path = "scene.json"; Data = (JsonBytes $sceneJson) },
+    @{ Path = "models/checker.json"; Data = (JsonBytes $checkerModel) },
+    @{ Path = "materials/checker.json"; Data = (JsonBytes $checkerMat) },
+    @{ Path = "materials/checker.tex"; Data = $checkerTex },
+    @{ Path = "models/tint.json"; Data = (JsonBytes $tintModel) },
+    @{ Path = "materials/tint.json"; Data = (JsonBytes $tintMat) },
+    @{ Path = "materials/tint.tex"; Data = $tintTex },
+    @{ Path = "models/bar.json"; Data = (JsonBytes $barModel) },
+    @{ Path = "materials/bar.json"; Data = (JsonBytes $barMat) },
+    @{ Path = "materials/bar.tex"; Data = $barTex }
+)
+$pkg = New-Pkg $entries
+
+$projectJson = @'
+{
+  "type": "scene",
+  "file": "scene.json",
+  "title": "frame-blood synthetic scene fixture",
+  "description": "Synthetic M3.0 test scene (solid fills, BC1+LZ4, RGBA8888, rotation, parent transform, one skipped particle layer, one missing asset). No Wallpaper Engine assets.",
+  "version": 1
+}
+'@
+
+New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+[System.IO.File]::WriteAllBytes((Join-Path $OutDir "project.json"), (JsonBytes $projectJson))
+[System.IO.File]::WriteAllBytes((Join-Path $OutDir "scene.pkg"), $pkg)
+Write-Output ("wrote " + (Join-Path $OutDir "project.json") + " and scene.pkg (" + $pkg.Length + " bytes)")
