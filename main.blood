@@ -221,6 +221,9 @@ fn run_live(raw_path: str, every_secs: u64, shuffle: bool, volume: u64) -> u8 ne
         return 1
     }
     let paths = if is_dir {
+        if frame_blood.we.load_project(path).is_some() {
+            return run_video(path, volume)
+        }
         if every_secs == 0 {
             std.sys.Stdio.eprintln("frame-blood: '$path' is a directory; pass --every SECONDS to rotate images")
             return 1
@@ -275,7 +278,37 @@ fn run_video(raw_path: str, volume: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio
             std.sys.Stdio.eprintln("frame-blood: video not found: $raw_path")
             return 1
         }
-        let path = std.path.resolve(raw_path) ?? raw_path
+        let resolved = std.path.resolve(raw_path) ?? raw_path
+        let stat = try { std.sys.Fs.lstat(resolved)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("frame-blood: cannot read '$resolved'")
+                return 1
+            }
+        }
+        let path = if stat.kind is .Dir {
+            match frame_blood.we.load_project(resolved) {
+                .Some(p) => {
+                    if p.kind is .Video {
+                        match frame_blood.we.video_file(resolved) {
+                            .Some(vf) => vf,
+                            .None => {
+                                std.sys.Stdio.eprintln("frame-blood: Wallpaper Engine video project has no existing video file: $resolved")
+                                return 1
+                            }
+                        }
+                    } else {
+                        std.sys.Stdio.eprintln("frame-blood: Wallpaper Engine ${frame_blood.we.kind_name(p.kind)} projects are not supported yet (M3); only video projects are supported")
+                        return 1
+                    }
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("frame-blood: not a video file or Wallpaper Engine project: $raw_path")
+                    return 1
+                }
+            }
+        } else {
+            resolved
+        }
         let host = frame_blood.win.live_create()
         if host == 0 {
             std.sys.Stdio.eprintln("frame-blood: could not attach a window behind the desktop icons")
