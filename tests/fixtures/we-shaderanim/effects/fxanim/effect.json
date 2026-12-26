@@ -1,0 +1,1 @@
+{ "name": "fxanim", "passes": [ { "shader": "shaders/fxanim.frag", "blending": "normal" } ] }

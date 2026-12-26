@@ -99,6 +99,8 @@
  *     uniforms/varying/sampler2D, swizzles, vecN, texture2D, math funcs, if/else) parsed to
  *     an AST, emitted as HLSL and compiled with D3DCompile on GPU, evaluated by a CPU
  *     reference interpreter for the CPU compositor.
+ *   - M3.4b animated shader uniforms: constantshadervalues entries may bind timelines or
+ *     SceneScript to shader uniforms (evaluated per frame for CPU reference and GPU cbuffer).
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes

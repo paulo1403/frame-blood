@@ -274,6 +274,9 @@ deferred (`docs/linux-status.md`).
   emitter (D3DCompile pixel shader, cbuffer uniforms, texture2D) + CPU reference evaluator
   for project-local effect `passes[].shader`; fixture we-glslfx (-245..-248) and GPU-vs-CPU
   compare (-49..-53).
+- **M3.4b animated shader uniforms (DONE, 0.49.0)**: timeline + SceneScript bindings on
+  custom shader uniforms (evaluated per frame in LayerLook, CPU+GPU upload, dynamic scene
+  flag); fixture we-shaderanim (-249..-252) and GPU-vs-CPU animated compare (-54..-58).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

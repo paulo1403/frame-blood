@@ -5787,7 +5787,9 @@ struct GlslProgram {
 struct ShaderUniform {
     std::string name;
     int comps = 1;
-    float val[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float val[4] = {0.0f, 0.0f, 0.0f, 0.0f}; /* static/base value; updated per frame in LayerLook */
+    Timeline anim;   /* M3.4b optional timeline on the uniform value (c0..) */
+    PropScript script; /* M3.4b optional SceneScript binding returning the value */
 };
 struct ShaderFx {
     bool valid = false;
@@ -6698,7 +6700,12 @@ static void fb_shaderfx_apply_cpu(const float *src, float *dst, int w, int h, co
             }
             if (!returned && env.vars.count("gl_FragColor")) outval = env.vars["gl_FragColor"];
             float *d = dst + ((size_t)y * (size_t)w + (size_t)x) * 4;
-            for (int c = 0; c < 4; c++) d[c] = std::clamp(glsl_comp(outval, c), 0.0f, 1.0f);
+            /* Custom post-effect output is treated as premultiplied RGBA (the layer texture fed
+             * to the shader is premultiplied and the GPU composite path keeps ONE/INV_SRC_ALPHA
+             * semantics), so clamp + premultiply here to mirror the GPU targets. */
+            const float oa = std::clamp(glsl_comp(outval, 3), 0.0f, 1.0f);
+            for (int c = 0; c < 3; c++) d[c] = std::clamp(glsl_comp(outval, c), 0.0f, 1.0f) * oa;
+            d[3] = oa;
         }
     }
 }
@@ -7039,6 +7046,17 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, const std::st
                         }
                     }
                 }
+                /* M3.4b: optional timeline / SceneScript binding on the uniform constant. */
+                const Json *raw = nullptr;
+                for (int pass_sel = 0; pass_sel < 2 && !raw; pass_sel++) {
+                    const Json *ps = pass_sel == 0 ? inst_passes : def_passes;
+                    for (int ki = 0; ki < 2 && !raw; ki++) raw = fb_passes_const_raw(ps, keys[ki]);
+                }
+                if (const Json *anim = fb_prop_animation(raw)) {
+                    Timeline tl;
+                    if (fb_parse_timeline(anim, label, u.name.c_str(), tl, diag)) u.anim = std::move(tl);
+                }
+                if (fb_prop_script_src(raw)) (void)fb_compile_script(raw, label, u.name.c_str(), u.script, diag);
             }
             le.shader = fx;
             break;
@@ -9298,6 +9316,12 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                 ef.sc_contrast.has() || ef.sc_colorize.has() || ef.sc_amount.has() || ef.sc_invert.has() ||
                 ef.sc_vibrance.has())
                 fx_playing = true;
+            if (ef.kind == EffectKind::CustomShader && ef.shader) {
+                for (const ShaderUniform &u : ef.shader->uniforms) {
+                    if (animating(u.anim)) fx_playing = true;
+                    if (u.script.has()) fx_playing = true;
+                }
+            }
         }
         if (L.sprite || has_playing || has_scroll || fx_playing) sc.dynamic = true;
         if (has_blur) sc.has_blur = true;
@@ -9522,6 +9546,7 @@ struct LayerLook {
     /* M3.4a custom shader pass */
     bool shader = false;
     std::shared_ptr<ShaderFx> shader_fx;
+    std::vector<ShaderUniform> shader_uniforms; /* M3.4b evaluated uniform values */
 };
 
 static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook &lk) {
@@ -9896,6 +9921,28 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
             if (ef.shader && ef.shader->valid) {
                 lk.shader = true;
                 lk.shader_fx = ef.shader;
+                lk.shader_uniforms = ef.shader->uniforms;
+                for (ShaderUniform &u : lk.shader_uniforms) {
+                    if (u.anim.any()) {
+                        double base[4] = {u.val[0], u.val[1], u.val[2], u.val[3]};
+                        double outv[4] = {base[0], base[1], base[2], base[3]};
+                        if (fb_tl_eval(u.anim, base, outv, u.comps, t)) {
+                            for (int k = 0; k < u.comps && k < 4; k++)
+                                if (std::isfinite(outv[k])) u.val[k] = (float)outv[k];
+                        }
+                    }
+                    if (u.script.has()) {
+                        ScriptValue arg = ScriptValue::array({ScriptValue::number(u.val[0]),
+                                                              ScriptValue::number(u.val[1]),
+                                                              ScriptValue::number(u.val[2])});
+                        ScriptValue r;
+                        double sv[4] = {0, 0, 0, 0};
+                        if (fb_script_eval(u.script, arg, t, r, &ctx) && fb_script_to_vec(r, sv, u.comps)) {
+                            for (int k = 0; k < u.comps && k < 4; k++)
+                                if (std::isfinite(sv[k])) u.val[k] = (float)sv[k];
+                        }
+                    }
+                }
             }
             break;
         }
@@ -10603,7 +10650,8 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
             fb_chroma(sc.blur_a.data(), sc.blur_b.data(), ow, oh, look.chroma_strength);
             result = sc.blur_b.data();
         } else if (do_shader) {
-            fb_shaderfx_apply_cpu(sc.blur_a.data(), sc.blur_b.data(), ow, oh, *look.shader_fx);
+            fb_shaderfx_apply_cpu(sc.blur_a.data(), sc.blur_b.data(), ow, oh, *look.shader_fx,
+                                  &look.shader_uniforms);
             result = sc.blur_b.data();
         } else if (bdir > 0) {
             fb_dir_blur(sc.blur_a.data(), sc.blur_b.data(), ow, oh, bdx, bdy, bdir);
@@ -13608,6 +13656,45 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -245;
             }
         }
+        /* M3.4b custom shader uniforms animated by a timeline and a SceneScript binding. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-shaderanim";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "ignored") != nullptr || strstr(diag, "unsupported") != nullptr ||
+                    !fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -249;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                    return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                           std::abs(at(x, y, 0) - B) <= tol;
+                };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0 || !near3(16, 18, 89, 115, 57, 5)) {
+                    fb_win_scene_close(fx);
+                    return -250;
+                }
+                fb_win_scene_set_time(fx, 0.5);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0 || !near3(16, 18, 127, 132, 96, 5)) {
+                    fb_win_scene_close(fx);
+                    return -251;
+                }
+                fb_win_scene_set_time(fx, 1.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0 || !near3(16, 18, 162, 162, 162, 5)) {
+                    fb_win_scene_close(fx);
+                    return -252;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -249;
+            }
+        }
         return 0;
     }
     return 0;
@@ -14355,6 +14442,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         float chroma_strength = 0.0f;
         bool shader = false; /* M3.4a custom GLSL-subset post-effect shader */
         std::shared_ptr<ShaderFx> sfx;
+        std::vector<ShaderUniform> sh_uniforms; /* M3.4b evaluated uniform values */
     };
     try {
         fb_scene_set_view(*scene, (double)out_w, (double)out_h);
@@ -14683,7 +14771,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                              bry, 0, look.xf, look.post, dir_blur, dir_x, dir_y, dir_r, look.glow,
                              (float)look.glow_intensity, look.glow_bright_pass, (float)look.glow_threshold, do_px,
                              look.pixel_bx, look.pixel_by, do_chroma, (float)look.chroma_strength, do_shader,
-                             look.shader_fx});
+                             look.shader_fx, look.shader_uniforms});
             cursor += 6;
         }
         /* M3.2d: one fullscreen composite quad per blur layer (white, UV 0..1 top-left). */
@@ -14843,8 +14931,10 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                     if (FAILED(ctx->Map(g->cb_shader, 0, D3D11_MAP_WRITE_DISCARD, 0, &scm)) || !scm.pData) return -5;
                     memset(scm.pData, 0, 256);
                     float *ud = reinterpret_cast<float *>(scm.pData);
-                    for (size_t ui = 0; ui < it.sfx->uniforms.size() && ui < 16; ui++)
-                        for (int c = 0; c < 4; c++) ud[ui * 4 + (size_t)c] = it.sfx->uniforms[ui].val[c];
+                    const std::vector<ShaderUniform> &suv =
+                        it.sh_uniforms.empty() ? it.sfx->uniforms : it.sh_uniforms;
+                    for (size_t ui = 0; ui < suv.size() && ui < 16; ui++)
+                        for (int c = 0; c < 4; c++) ud[ui * 4 + (size_t)c] = suv[ui].val[c];
                     ctx->Unmap(g->cb_shader, 0);
                     ctx->PSSetConstantBuffers(0, 1, &g->cb_shader);
                     ctx->PSSetSamplers(0, 1, &clamp_s);
@@ -15292,6 +15382,77 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(gs);
                 fb_win_scene_close(gs);
+            }
+        }
+        /* M3.4b: animated / scripted custom-shader uniforms GPU vs CPU at 256x144 across time. */
+        if (result == 0) {
+            const char *adir = "tests/fixtures/we-shaderanim";
+            FbScene *as = nullptr;
+            if (fb_win_scene_open((const uint8_t *)adir, strlen(adir), &as, nullptr, 0) != 0 || !as) {
+                result = -54;
+            } else {
+                if (fb_win_scene_gpu_prepare(as, dev, ctx, nullptr, 0) != 0) {
+                    result = -54;
+                } else {
+                    const double atime[3] = {0.0, 0.5, 1.0};
+                    const int aexp[3][3] = {{89, 115, 57}, {127, 132, 96}, {162, 162, 162}};
+                    for (int k = 0; k < 3 && result == 0; k++) {
+                        fb_win_scene_set_time(as, atime[k]);
+                        if (fb_win_scene_gpu_draw(as, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                            result = -55;
+                            break;
+                        }
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE m5 = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &m5);
+                        if (FAILED(hr) || !m5.pData) {
+                            result = -55;
+                            break;
+                        }
+                        if (fb_win_scene_compose(as, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                            result = -56;
+                        } else {
+                            size_t bad5 = 0;
+                            int md5 = 0;
+                            if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(m5.pData), m5.RowPitch, cpu.data(),
+                                                W, H, &bad5, &md5)) {
+                                fprintf(stderr,
+                                        "fb_win_scene_gpu_selftest: we-shaderanim t=%.1f: %zu/%d pixels exceed "
+                                        "tolerance (max diff %d)\n",
+                                        atime[k], bad5, W * H, md5);
+                                {
+                                    const uint8_t *g0 =
+                                        reinterpret_cast<const uint8_t *>(m5.pData) + (size_t)72 * m5.RowPitch;
+                                    const uint8_t *c0 = cpu.data() + (size_t)72 * (size_t)W * 4;
+                                    const uint8_t *gb = reinterpret_cast<const uint8_t *>(m5.pData) + (size_t)5 * m5.RowPitch;
+                                    const uint8_t *cb = cpu.data() + (size_t)5 * (size_t)W * 4;
+                                    fprintf(stderr, "  gpu layer=(%d,%d,%d) cpu layer=(%d,%d,%d) gpu bg=(%d,%d,%d) cpu bg=(%d,%d,%d)\n",
+                                            g0[64 * 4 + 0], g0[64 * 4 + 1], g0[64 * 4 + 2], c0[64 * 4 + 2], c0[64 * 4 + 1],
+                                            c0[64 * 4 + 0], gb[5 * 4 + 0], gb[5 * 4 + 1], gb[5 * 4 + 2], cb[5 * 4 + 2],
+                                            cb[5 * 4 + 1], cb[5 * 4 + 0]);
+                                }
+                                result = -57;
+                            } else {
+                                const uint8_t *gr =
+                                    reinterpret_cast<const uint8_t *>(m5.pData) + (size_t)72 * m5.RowPitch;
+                                const uint8_t *crr = cpu.data() + (size_t)72 * (size_t)W * 4;
+                                auto close_to = [](int v, int e) { return v >= e - 6 && v <= e + 6; };
+                                if (!close_to(gr[64 * 4 + 0], aexp[k][0]) || !close_to(gr[64 * 4 + 1], aexp[k][1]) ||
+                                    !close_to(gr[64 * 4 + 2], aexp[k][2]) || !close_to(crr[64 * 4 + 2], aexp[k][0]) ||
+                                    !close_to(crr[64 * 4 + 1], aexp[k][1]) || !close_to(crr[64 * 4 + 0], aexp[k][2])) {
+                                    fprintf(stderr,
+                                            "gpu_selftest shaderanim t=%.1f: gpu=(%d,%d,%d) cpu=(%d,%d,%d)\n", atime[k],
+                                            gr[64 * 4 + 0], gr[64 * 4 + 1], gr[64 * 4 + 2], crr[64 * 4 + 2],
+                                            crr[64 * 4 + 1], crr[64 * 4 + 0]);
+                                    result = -58;
+                                }
+                            }
+                        }
+                        ctx->Unmap(staging, 0);
+                    }
+                }
+                fb_win_scene_gpu_release(as);
+                fb_win_scene_close(as);
             }
         }
     } while (0);
