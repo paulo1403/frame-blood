@@ -28,6 +28,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -6496,6 +6497,7 @@ struct GlslStmt {
     std::string type, name, op;
     GlslExprP expr;
     GlslExprP index; /* Assign to array[name][index] */
+    std::vector<std::string> path; /* M3.4n: struct member path for Assign (name.path... op expr) */
     int array_size = 0; /* Decl: local array size (0 = scalar/vector) */
     GlslStmtP init;     /* For: initializer statement */
     GlslStmtP step;     /* For: step statement */
@@ -6516,12 +6518,17 @@ struct GlslUniformDecl {
     int rows = 1;       /* M3.4i: matrix uniforms (rows = cols = 2/3/4) */
     int array_size = 1; /* M3.4g: uniform arrays (e.g. float u_Kernel[3]) */
 };
+struct GlslStruct {
+    std::string name;
+    std::vector<std::pair<std::string, std::string>> fields; /* (type, name) in declaration order */
+};
 struct GlslProgram {
     std::vector<std::string> samplers; /* M3.4c: sampler2D uniform names in declaration order */
     std::map<std::string, int> sampler_index;
     std::vector<GlslUniformDecl> uniforms;
     std::vector<std::pair<std::string, std::string>> varyings; /* (type, name) */
     std::vector<std::pair<std::string, std::string>> attributes; /* M3.4l: vertex shader inputs (vecN, name) */
+    std::vector<GlslStruct> structs; /* M3.4n: user-defined struct declarations */
     std::vector<GlslGlobal> globals; /* M3.4k: `const type name = expr;` at file scope */
     std::vector<GlslFunc> funcs; /* M3.4j: user-defined helper functions (non-main) */
     std::vector<GlslStmtP> body;
@@ -6581,6 +6588,26 @@ static std::string glsl_hlsl_type(const std::string &t) {
     if (t == "mat3") return "float3x3";
     if (t == "mat4") return "float4x4";
     return t;
+}
+/* M3.4n: struct lookup + HLSL type mapping for struct types (fb_st_<Name>). */
+static const GlslStruct *glsl_find_struct(const GlslProgram &prog, const std::string &name) {
+    for (const GlslStruct &sd : prog.structs)
+        if (sd.name == name) return &sd;
+    return nullptr;
+}
+static const std::string *glsl_field_type(const GlslStruct &sd, const std::string &field) {
+    for (const auto &f : sd.fields)
+        if (f.second == field) return &f.first;
+    return nullptr;
+}
+static int glsl_field_index(const GlslStruct &sd, const std::string &field) {
+    for (size_t i = 0; i < sd.fields.size(); i++)
+        if (sd.fields[i].second == field) return (int)i;
+    return -1;
+}
+static std::string glsl_hlsl_type_p(const GlslProgram *prog, const std::string &t) {
+    if (prog && glsl_find_struct(*prog, t)) return "fb_st_" + t;
+    return glsl_hlsl_type(t);
 }
 
 static bool glsl_tokenize(const std::string &src, std::vector<GlslTok> &out, std::string &err) {
@@ -6669,6 +6696,10 @@ struct GlslParser {
     size_t pos = 0;
     std::string err;
     bool vertex_mode = false; /* M3.4l: accept attribute declarations */
+    std::map<std::string, char> local_structs; /* M3.4n: struct names declared so far */
+    bool is_type_name(const std::string &t) const {
+        return glsl_is_type(t) || local_structs.count(t) != 0;
+    }
     const GlslTok &cur() const { return (*toks)[std::min(pos, toks->size() - 1)]; }
     const GlslTok &pk(size_t k) const { return (*toks)[std::min(pos + k, toks->size() - 1)]; }
     bool is_sym(const char *s) const { return cur().kind == GlslTok::Sym && cur().s == s; }
@@ -6880,7 +6911,7 @@ struct GlslParser {
         return out;
     }
     GlslStmtP parse_stmt() {
-        if (is_id("const") && pk(1).kind == GlslTok::Id && glsl_is_type(pk(1).s)) pos++; /* local const qualifier */
+        if (is_id("const") && pk(1).kind == GlslTok::Id && is_type_name(pk(1).s)) pos++; /* local const qualifier */
         if (is_sym("{")) {
             auto b = std::make_shared<GlslStmt>();
             b->kind = GlslStmt::Block;
@@ -6895,7 +6926,7 @@ struct GlslParser {
             if (!expect("(")) return st;
             if (!is_sym(";")) {
                 auto ini = std::make_shared<GlslStmt>();
-                if (cur().kind == GlslTok::Id && pk(1).kind == GlslTok::Id && glsl_is_type(cur().s)) {
+                if (cur().kind == GlslTok::Id && pk(1).kind == GlslTok::Id && is_type_name(cur().s)) {
                     ini->kind = GlslStmt::Decl;
                     ini->type = cur().s;
                     ini->name = pk(1).s;
@@ -6987,7 +7018,7 @@ struct GlslParser {
             expect(";");
             return st;
         }
-        if (cur().kind == GlslTok::Id && pk(1).kind == GlslTok::Id && glsl_is_type(cur().s)) {
+        if (cur().kind == GlslTok::Id && pk(1).kind == GlslTok::Id && is_type_name(cur().s)) {
             auto st = std::make_shared<GlslStmt>();
             st->kind = GlslStmt::Decl;
             st->type = cur().s;
@@ -7037,6 +7068,32 @@ struct GlslParser {
             auto one = mk(GlslExpr::Num);
             one->num = 1.0;
             st->expr = one;
+            if (!expect(";")) return st;
+            return st;
+        }
+        if (cur().kind == GlslTok::Id && pk(1).kind == GlslTok::Sym && pk(1).s == ".") {
+            /* M3.4n: struct member assignment: name.field(.field)* (=|+=|-=|*=|/=) expr; */
+            auto st = std::make_shared<GlslStmt>();
+            st->kind = GlslStmt::Assign;
+            st->name = cur().s;
+            pos++;
+            while (is_sym(".")) {
+                pos++;
+                if (cur().kind != GlslTok::Id) {
+                    err = "expected struct field name";
+                    return st;
+                }
+                st->path.push_back(cur().s);
+                pos++;
+            }
+            if (!(cur().kind == GlslTok::Sym &&
+                  (cur().s == "=" || cur().s == "+=" || cur().s == "-=" || cur().s == "*=" || cur().s == "/="))) {
+                err = "expected assignment after struct member";
+                return st;
+            }
+            st->op = cur().s;
+            pos++;
+            st->expr = parse_ternary();
             if (!expect(";")) return st;
             return st;
         }
@@ -7658,10 +7715,55 @@ static bool glsl_parse(const std::string &src, GlslProgram &prog, std::string &e
             if (!p.expect(";")) break;
             continue;
         }
+        if (p.is_id("struct")) {
+            /* M3.4n: top-level struct declaration: struct Name { type field; ... }; */
+            p.pos++;
+            if (p.cur().kind != GlslTok::Id) {
+                err = "expected struct name";
+                return false;
+            }
+            GlslStruct sd;
+            sd.name = p.cur().s;
+            p.pos++;
+            if (!p.expect("{")) break;
+            while (p.err.empty() && !p.is_sym("}") && p.cur().kind != GlslTok::End) {
+                if (p.cur().kind != GlslTok::Id) {
+                    err = "expected struct field type";
+                    return false;
+                }
+                const std::string ftype = p.cur().s;
+                p.pos++;
+                if (!p.is_type_name(ftype)) {
+                    err = "unsupported struct field type '" + ftype + "'";
+                    return false;
+                }
+                if (p.cur().kind != GlslTok::Id) {
+                    err = "expected struct field name";
+                    return false;
+                }
+                const std::string fname = p.cur().s;
+                p.pos++;
+                if (!p.expect(";")) break;
+                sd.fields.push_back({ftype, fname});
+            }
+            if (!p.err.empty()) {
+                err = p.err;
+                return false;
+            }
+            if (!p.expect("}")) break;
+            if (!p.expect(";")) break;
+            if (sd.fields.empty()) {
+                err = "empty struct '" + sd.name + "'";
+                return false;
+            }
+            p.local_structs[sd.name] = 1;
+            prog.structs.push_back(std::move(sd));
+            continue;
+        }
         if (p.is_id("const")) {
             /* M3.4k: file-scope constant: const <type> NAME = expr; */
             p.pos++;
-            if (p.cur().kind != GlslTok::Id || !glsl_is_type(p.cur().s)) {
+            if (p.cur().kind != GlslTok::Id || !p.is_type_name(p.cur().s)) {
                 err = "expected const type";
                 return false;
             }
@@ -7686,7 +7788,7 @@ static bool glsl_parse(const std::string &src, GlslProgram &prog, std::string &e
             prog.globals.push_back(std::move(g));
             continue;
         }
-        if ((p.cur().kind == GlslTok::Id && glsl_is_type(p.cur().s)) || p.is_id("void")) {
+        if ((p.cur().kind == GlslTok::Id && p.is_type_name(p.cur().s)) || p.is_id("void")) {
             /* M3.4j: top-level function definitions: void main() or typed helper functions. */
             const std::string rtype = p.cur().s;
             p.pos++;
@@ -7701,7 +7803,7 @@ static bool glsl_parse(const std::string &src, GlslProgram &prog, std::string &e
             if (!p.is_sym(")")) {
                 for (;;) {
                     if (p.is_id("const")) p.pos++;
-                    if (p.cur().kind != GlslTok::Id || !glsl_is_type(p.cur().s)) {
+                    if (p.cur().kind != GlslTok::Id || !p.is_type_name(p.cur().s)) {
                         err = "expected parameter type";
                         return false;
                     }
@@ -7787,6 +7889,13 @@ static std::string glsl_type_of(const GlslExpr &e, const GlslProgram *prog,
         return "float";
     }
     case GlslExpr::Member: {
+        const std::string bt = glsl_type_of(*e.args[0], prog, tv);
+        if (prog) {
+            if (const GlslStruct *sd = glsl_find_struct(*prog, bt)) {
+                if (const std::string *ft = glsl_field_type(*sd, e.s)) return *ft;
+                return "float";
+            }
+        }
         const int len = (int)e.s.size();
         return len <= 1 ? "float" : len == 2 ? "vec2" : len == 3 ? "vec3" : "vec4";
     }
@@ -7833,6 +7942,7 @@ static std::string glsl_type_of(const GlslExpr &e, const GlslProgram *prog,
             return "float";
         }
         if (prog) {
+            if (glsl_find_struct(*prog, e.s)) return e.s;
             for (const GlslFunc &f : prog->funcs)
                 if (f.name == e.s) return f.ret_type;
         }
@@ -7970,10 +8080,14 @@ static void glsl_emit_expr(const GlslExpr &e, std::string &out, const GlslProgra
         else if (name == "mod") name = "fb_mod";
         else if (name == "atan" && e.args.size() >= 2) name = "atan2";
         if (prog) {
-            for (const GlslFunc &f : prog->funcs) {
-                if (f.name == e.s) {
-                    name = "fb_fn_" + e.s; /* M3.4j: user-defined function call */
-                    break;
+            if (glsl_find_struct(*prog, e.s)) {
+                name = "fb_mk_" + e.s; /* M3.4n: struct constructor helper */
+            } else {
+                for (const GlslFunc &f : prog->funcs) {
+                    if (f.name == e.s) {
+                        name = "fb_fn_" + e.s; /* M3.4j: user-defined function call */
+                        break;
+                    }
                 }
             }
         }
@@ -7992,13 +8106,14 @@ static void glsl_emit_expr(const GlslExpr &e, std::string &out, const GlslProgra
 static void glsl_emit_inline_stmt(const GlslStmt &st, std::string &out, const GlslProgram *prog,
                                   const std::map<std::string, std::string> &tv) {
     if (st.kind == GlslStmt::Decl) {
-        out += glsl_hlsl_type(st.type) + " " + st.name;
+        out += glsl_hlsl_type_p(prog, st.type) + " " + st.name;
         if (st.expr) {
             out += " = ";
             glsl_emit_expr(*st.expr, out, prog, tv);
         }
     } else if (st.kind == GlslStmt::Assign) {
         out += st.name;
+        for (const std::string &f : st.path) out += "." + f;
         if (st.index) {
             out += '[';
             glsl_emit_expr(*st.index, out, prog, tv);
@@ -8013,7 +8128,7 @@ static void glsl_emit_stmt(const GlslStmt &st, std::string &out, const std::stri
                            const GlslProgram *prog, std::map<std::string, std::string> &tv) {
     switch (st.kind) {
     case GlslStmt::Decl:
-        out += ind + glsl_hlsl_type(st.type) + " " + st.name;
+        out += ind + glsl_hlsl_type_p(prog, st.type) + " " + st.name;
         if (st.array_size > 0) {
             out += "[" + std::to_string(st.array_size) + "]";
         } else if (st.expr) {
@@ -8024,7 +8139,8 @@ static void glsl_emit_stmt(const GlslStmt &st, std::string &out, const std::stri
         if (st.array_size <= 0) tv[st.name] = st.type;
         break;
     case GlslStmt::Assign:
-        out += ind + (st.name == "gl_FragColor" ? "fb_out" : st.name);
+        out += ind + (st.name == "gl_FragColor" && st.path.empty() ? "fb_out" : st.name);
+        for (const std::string &f : st.path) out += "." + f;
         if (st.index) {
             out += '[';
             glsl_emit_expr(*st.index, out, prog, tv);
@@ -8150,6 +8266,25 @@ static void glsl_hlsl_uniform_locals(const ShaderFx &fx, std::string &h) {
     }
 }
 
+/* M3.4n: HLSL struct definitions + constructor helpers (fb_st_<Name>, fb_mk_<Name>). */
+static std::string glsl_hlsl_structs(const GlslProgram &prog) {
+    std::string h;
+    for (const GlslStruct &sd : prog.structs) {
+        h += "struct fb_st_" + sd.name + " {\n";
+        for (const auto &f : sd.fields) h += "    " + glsl_hlsl_type_p(&prog, f.first) + " " + f.second + ";\n";
+        h += "};\n";
+        h += "fb_st_" + sd.name + " fb_mk_" + sd.name + "(";
+        for (size_t i = 0; i < sd.fields.size(); i++) {
+            if (i) h += ", ";
+            h += glsl_hlsl_type_p(&prog, sd.fields[i].first) + " p" + std::to_string(i);
+        }
+        h += ") { fb_st_" + sd.name + " s;";
+        for (size_t i = 0; i < sd.fields.size(); i++) h += " s." + sd.fields[i].second + " = p" + std::to_string(i) + ";";
+        h += " return s; }\n";
+    }
+    return h;
+}
+
 static bool glsl_compile_shaderfx(const std::string &src, ShaderFx &fx, std::string &err) {
     GlslProgram prog;
     if (!glsl_parse(src, prog, err)) return false;
@@ -8200,11 +8335,12 @@ static bool glsl_compile_shaderfx(const std::string &src, ShaderFx &fx, std::str
     }
     h += "SamplerState smp0 : register(s0);\n";
     h += glsl_hlsl_helpers();
+    h += glsl_hlsl_structs(prog);
     /* M3.4k: file-scope const declarations (static const in HLSL, evaluated in program order). */
     {
         std::map<std::string, std::string> gtv;
         for (const GlslGlobal &g : prog.globals) {
-            h += "static const " + glsl_hlsl_type(g.type) + " " + g.name + " = ";
+            h += "static const " + glsl_hlsl_type_p(&prog, g.type) + " " + g.name + " = ";
             if (g.expr) glsl_emit_expr(*g.expr, h, &prog, gtv);
             else h += "0";
             h += ";\n";
@@ -8214,10 +8350,10 @@ static bool glsl_compile_shaderfx(const std::string &src, ShaderFx &fx, std::str
     /* M3.4j: user-defined helper functions at global scope (before the entry point). */
     for (const GlslFunc &f : prog.funcs) {
         std::map<std::string, std::string> ftv;
-        h += glsl_hlsl_type(f.ret_type) + " fb_fn_" + f.name + "(";
+        h += glsl_hlsl_type_p(&prog, f.ret_type) + " fb_fn_" + f.name + "(";
         for (size_t pi = 0; pi < f.params.size(); pi++) {
             if (pi) h += ", ";
-            h += glsl_hlsl_type(f.params[pi].first) + " " + f.params[pi].second;
+            h += glsl_hlsl_type_p(&prog, f.params[pi].first) + " " + f.params[pi].second;
             ftv[f.params[pi].second] = f.params[pi].first;
         }
         h += ") {\n";
@@ -8287,7 +8423,7 @@ static bool glsl_compile_vertexfx(const std::string &src, ShaderFx &fx, std::str
     {
         std::map<std::string, std::string> gtv;
         for (const GlslGlobal &g : prog.globals) {
-            h += "static const " + glsl_hlsl_type(g.type) + " " + g.name + " = ";
+            h += "static const " + glsl_hlsl_type_p(&prog, g.type) + " " + g.name + " = ";
             if (g.expr) glsl_emit_expr(*g.expr, h, &prog, gtv);
             else h += "0";
             h += ";\n";
@@ -8296,10 +8432,10 @@ static bool glsl_compile_vertexfx(const std::string &src, ShaderFx &fx, std::str
     }
     for (const GlslFunc &f : prog.funcs) {
         std::map<std::string, std::string> ftv;
-        h += glsl_hlsl_type(f.ret_type) + " fb_fn_" + f.name + "(";
+        h += glsl_hlsl_type_p(&prog, f.ret_type) + " fb_fn_" + f.name + "(";
         for (size_t pi = 0; pi < f.params.size(); pi++) {
             if (pi) h += ", ";
-            h += glsl_hlsl_type(f.params[pi].first) + " " + f.params[pi].second;
+            h += glsl_hlsl_type_p(&prog, f.params[pi].first) + " " + f.params[pi].second;
             ftv[f.params[pi].second] = f.params[pi].first;
         }
         h += ") {\n";
@@ -8349,6 +8485,8 @@ struct GlslVal {
     float v[16] = {};
     int n = 1;
     int rows = 1; /* M3.4i: N for matN (n=N columns, rows=N; v[row*N+col] row-major) */
+    const GlslStruct *sdef = nullptr; /* M3.4n: struct value when non-null */
+    std::vector<GlslVal> fields;
 };
 static GlslVal glsl_vnum(float x) {
     GlslVal r;
@@ -8448,6 +8586,30 @@ static GlslVal glsl_construct(int n, const std::vector<GlslVal> &args) {
     for (int i = k; i < n; i++) r.v[i] = k > 0 ? r.v[k - 1] : 0.0f;
     return r;
 }
+/* M3.4n: zero-initialised struct value (nested struct fields included). */
+static GlslVal glsl_make_default(const GlslStruct &sd, const GlslProgram *prog, int depth) {
+    GlslVal v;
+    v.sdef = &sd;
+    v.fields.resize(sd.fields.size());
+    for (size_t i = 0; i < sd.fields.size(); i++) {
+        const std::string &ft = sd.fields[i].first;
+        const GlslStruct *fsd = prog ? glsl_find_struct(*prog, ft) : nullptr;
+        if (fsd && depth < 16) {
+            v.fields[i] = glsl_make_default(*fsd, prog, depth + 1);
+        } else {
+            GlslVal fv;
+            const int fm = glsl_mat_dim(ft);
+            if (fm > 0) {
+                fv.rows = fm;
+                fv.n = fm;
+            } else {
+                fv.n = std::max(1, glsl_type_comps(ft));
+            }
+            v.fields[i] = fv;
+        }
+    }
+    return v;
+}
 struct GlslSampler {
     const float *f = nullptr; /* float RGBA source (layer/pass buffer) */
     int fw = 0, fh = 0;
@@ -8524,13 +8686,33 @@ static bool glsl_eval_stmts(const std::vector<GlslStmtP> &stmts, GlslEvalEnv &en
             GlslVal v;
             if (st.expr) {
                 if (!glsl_eval_expr(*st.expr, env, v)) return false;
+            } else if (n < 0 && env.prog) {
+                if (const GlslStruct *sd = glsl_find_struct(*env.prog, st.type)) v = glsl_make_default(*sd, env.prog, 0);
             }
             if (n > 0 && v.n != n) {
                 v = glsl_construct(n, {v});
             }
             env.vars[st.name] = v;
         } else if (st.kind == GlslStmt::Assign) {
-            if (st.index) {
+            if (!st.path.empty()) {
+                /* M3.4n: struct member assignment (name.field... op expr), by-reference into the root value. */
+                auto rit = env.vars.find(st.name);
+                if (rit == env.vars.end()) return false;
+                GlslVal *cur = &rit->second;
+                for (size_t pi = 0; pi + 1 < st.path.size(); pi++) {
+                    if (!cur->sdef) return false;
+                    const int fi = glsl_field_index(*cur->sdef, st.path[pi]);
+                    if (fi < 0 || (size_t)fi >= cur->fields.size()) return false;
+                    cur = &cur->fields[(size_t)fi];
+                }
+                if (!cur->sdef) return false;
+                const int fi = glsl_field_index(*cur->sdef, st.path.back());
+                if (fi < 0 || (size_t)fi >= cur->fields.size()) return false;
+                GlslVal rhs;
+                if (!glsl_eval_expr(*st.expr, env, rhs)) return false;
+                if (st.op != "=") rhs = glsl_binary(cur->fields[(size_t)fi], rhs, st.op.substr(0, 1));
+                cur->fields[(size_t)fi] = rhs;
+            } else if (st.index) {
                 auto ait = env.arrays.find(st.name);
                 if (ait == env.arrays.end()) return false;
                 GlslVal iv;
@@ -8638,6 +8820,13 @@ static bool glsl_eval_expr(const GlslExpr &e, GlslEvalEnv &env, GlslVal &out) {
     case GlslExpr::Member: {
         GlslVal b;
         if (!glsl_eval_expr(*e.args[0], env, b)) return false;
+        if (b.sdef) {
+            /* M3.4n: struct field read. */
+            const int fi = glsl_field_index(*b.sdef, e.s);
+            if (fi < 0 || (size_t)fi >= b.fields.size()) return false;
+            out = b.fields[(size_t)fi];
+            return true;
+        }
         bool ok = false;
         out = glsl_swizzle(b, e.s, ok);
         return ok;
@@ -8762,6 +8951,27 @@ static bool glsl_eval_expr(const GlslExpr &e, GlslEvalEnv &env, GlslVal &out) {
             }
             out = glsl_construct(e.s == "vec2" ? 2 : e.s == "vec3" ? 3 : 4, args);
             return true;
+        }
+        if (env.prog) {
+            /* M3.4n: struct constructor: StructName(field0, field1, ...). */
+            if (const GlslStruct *sd = glsl_find_struct(*env.prog, e.s)) {
+                if (e.args.size() != sd->fields.size()) return false;
+                out = glsl_make_default(*sd, env.prog, 0);
+                for (size_t i = 0; i < sd->fields.size(); i++) {
+                    GlslVal av;
+                    if (!glsl_eval_expr(*e.args[i], env, av)) return false;
+                    const std::string &ft = sd->fields[i].first;
+                    const int fm = glsl_mat_dim(ft);
+                    const int fn = glsl_type_comps(ft);
+                    if (fm > 0) {
+                        if (av.rows != fm) return false;
+                    } else if (fn > 0 && av.rows == 1 && av.n != fn) {
+                        av = glsl_construct(fn, {av});
+                    }
+                    out.fields[i] = av;
+                }
+                return true;
+            }
         }
         if (e.s == "texture2D") {
             if (e.args.size() < 2) return false;
@@ -16942,6 +17152,43 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -303;
             }
         }
+        /* M3.4n structs: declarations, nested fields, constructors, member ops, struct-returning helper. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-shaderstruct";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "ignored") != nullptr || strstr(diag, "unsupported") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -306;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                    return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                           std::abs(at(x, y, 0) - B) <= tol;
+                };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -306;
+                }
+                /* nested struct ctor + member += / multiply / assignment -> (0.1,0.1,0.05) * 2.1875 = (56,56,28). */
+                if (!near3(32, 18, 56, 56, 28, 4)) {
+                    fb_win_scene_close(fx);
+                    return -307;
+                }
+                if (!near3(20, 18, 25, 51, 76, 4)) {
+                    fb_win_scene_close(fx);
+                    return -308;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -306;
+            }
+        }
         return 0;
     }
     return 0;
@@ -19626,6 +19873,65 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(cns);
                 fb_win_scene_close(cns);
+            }
+        }
+        /* M3.4n: structs GPU vs CPU at 256x144. */
+        if (result == 0) {
+            const char *stdir = "tests/fixtures/we-shaderstruct";
+            FbScene *sts = nullptr;
+            if (fb_win_scene_open((const uint8_t *)stdir, strlen(stdir), &sts, nullptr, 0) != 0 || !sts) {
+                result = -118;
+            } else {
+                if (fb_win_scene_gpu_prepare(sts, dev, ctx, nullptr, 0) != 0) {
+                    result = -118;
+                } else {
+                    fb_win_scene_set_time(sts, 0.0);
+                    if (fb_win_scene_gpu_draw(sts, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -119;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mS = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mS);
+                        if (FAILED(hr) || !mS.pData) {
+                            result = -119;
+                        } else {
+                            if (fb_win_scene_compose(sts, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -120;
+                            } else {
+                                size_t badS = 0;
+                                int mdS = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mS.pData), mS.RowPitch,
+                                                    cpu.data(), W, H, &badS, &mdS)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-shaderstruct: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badS, W * H, mdS);
+                                    result = -120;
+                                } else {
+                                    /* layer centered at world (32,18) -> px 112..143, py 56..87; sample (128,72). */
+                                    const uint8_t *gr =
+                                        reinterpret_cast<const uint8_t *>(mS.pData) + (size_t)72 * mS.RowPitch;
+                                    const uint8_t *crr = cpu.data() + (size_t)72 * (size_t)W * 4;
+                                    auto close_to = [](int v, int e) { return v >= e - 8 && v <= e + 8; };
+                                    if (!close_to(gr[128 * 4 + 0], 56) || !close_to(gr[128 * 4 + 1], 56) ||
+                                        !close_to(gr[128 * 4 + 2], 28) || !close_to(crr[128 * 4 + 2], 56) ||
+                                        !close_to(crr[128 * 4 + 1], 56) || !close_to(crr[128 * 4 + 0], 28) ||
+                                        !close_to(gr[16 * 4 + 0], 25) || !close_to(gr[16 * 4 + 2], 76)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest shaderstruct pixel: gpu=(%d,%d,%d) cpu=(%d,%d,%d) bg=(%d,%d,%d)\n",
+                                                gr[128 * 4 + 0], gr[128 * 4 + 1], gr[128 * 4 + 2], crr[128 * 4 + 2],
+                                                crr[128 * 4 + 1], crr[128 * 4 + 0], gr[16 * 4 + 0], gr[16 * 4 + 1],
+                                                gr[16 * 4 + 2]);
+                                        result = -121;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(sts);
+                fb_win_scene_close(sts);
             }
         }
     } while (0);

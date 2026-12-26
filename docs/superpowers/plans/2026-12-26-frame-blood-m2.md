@@ -210,6 +210,14 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 65: M3.4n struct declarations in custom shaders (0.64.0)
+
+- [x] Parser: struct declarations, struct-typed decls/params/returns, member assignment paths.
+- [x] HLSL: fb_st_* structs + fb_mk_* constructors, struct-typed decls/params/returns/globals; type inference for struct members and constructors.
+- [x] CPU: struct values in GlslVal with field read/assign, constructors, default locals, struct-returning helpers.
+- [x] Fixture tools/make_shaderstruct_fixture.ps1 + tests/fixtures/we-shaderstruct selftest -306..-308; GPU-vs-CPU selftest -118..-121.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smokes; docs+version 0.64.0; commit+push+CI.
+
 ### Task 64: M3.4m shader preprocessor conditionals + function-like macros (0.63.0)
 
 - [x] Conditional stack (#if/#ifdef/#ifndef/#elif/#else/#endif), integer constant-expression evaluator with defined(), inactive branch skipping.

@@ -323,6 +323,9 @@ deferred (`docs/linux-status.md`).
 - **M3.4m preprocessor conditionals + function-like macros (DONE, 0.63.0)**: #if/#ifdef/#ifndef/
   #elif/#else/#endif, defined()/integer const-expr evaluator, #define F(x) macros, line continuation;
   fixture we-shadercond (-303..-305) and GPU compare (-115..-117).
+- **M3.4n struct declarations (DONE, 0.64.0)**: struct declarations, nested fields,
+  constructors, member reads/assignments, struct-typed locals/params/returns; fixture
+  we-shaderstruct (-306..-308) and GPU compare (-118..-121).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

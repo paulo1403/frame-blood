@@ -1,0 +1,1 @@
+{ "name": "fxstruct", "passes": [ { "shader": "shaders/fxstruct.frag", "blending": "normal" } ] }
