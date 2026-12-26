@@ -210,6 +210,12 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 59: M3.4h mat2 matrix type in custom shaders (0.58.0)
+
+- [x] Parser/type tracking, CPU reference (constructors, mat*mat/mat*vec/vec*mat, unary minus, m[i]), HLSL emitter (mul, fb_col, fb_mat2_* helpers).
+- [x] Fixture tools/make_shadermat_fixture.ps1 + tests/fixtures/we-shadermat selftest -288..-290; GPU-vs-CPU selftest -94..-98.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smokes; docs+version 0.58.0; commit+push+CI.
+
 ### Task 58: M3.4g uniform arrays + extended math builtins (0.57.0)
 
 - [x] Uniform array parsing/compile/cbuffer layout/JSON values/CPU seeding/GPU upload; atan2, mod, normalize, distance, reflect, exp/exp2/log/log2/tan/asin/acos/sign/round.

@@ -6547,10 +6547,12 @@ static int glsl_type_comps(const std::string &t) {
     if (t == "vec4") return 4;
     return -1;
 }
+static bool glsl_is_type(const std::string &t) { return glsl_type_comps(t) >= 0 || t == "mat2"; }
 static std::string glsl_hlsl_type(const std::string &t) {
     if (t == "vec2") return "float2";
     if (t == "vec3") return "float3";
     if (t == "vec4") return "float4";
+    if (t == "mat2") return "float2x2";
     return t;
 }
 
@@ -6864,7 +6866,7 @@ struct GlslParser {
             if (!expect("(")) return st;
             if (!is_sym(";")) {
                 auto ini = std::make_shared<GlslStmt>();
-                if (cur().kind == GlslTok::Id && pk(1).kind == GlslTok::Id && glsl_type_comps(cur().s) >= 0) {
+                if (cur().kind == GlslTok::Id && pk(1).kind == GlslTok::Id && glsl_is_type(cur().s)) {
                     ini->kind = GlslStmt::Decl;
                     ini->type = cur().s;
                     ini->name = pk(1).s;
@@ -6956,7 +6958,7 @@ struct GlslParser {
             expect(";");
             return st;
         }
-        if (cur().kind == GlslTok::Id && pk(1).kind == GlslTok::Id && glsl_type_comps(cur().s) >= 0) {
+        if (cur().kind == GlslTok::Id && pk(1).kind == GlslTok::Id && glsl_is_type(cur().s)) {
             auto st = std::make_shared<GlslStmt>();
             st->kind = GlslStmt::Decl;
             st->type = cur().s;
@@ -7129,7 +7131,78 @@ static bool glsl_parse(const std::string &src, GlslProgram &prog, std::string &e
     return true;
 }
 
-static void glsl_emit_expr(const GlslExpr &e, std::string &out, const GlslProgram *prog) {
+static int glsl_infer_len(const std::string &t) {
+    if (t == "vec2") return 2;
+    if (t == "vec3") return 3;
+    if (t == "vec4") return 4;
+    if (t == "mat2") return 2;
+    return 1;
+}
+static std::string glsl_type_of(const GlslExpr &e, const GlslProgram *prog,
+                                const std::map<std::string, std::string> &tv) {
+    switch (e.kind) {
+    case GlslExpr::Num: return "float";
+    case GlslExpr::Ident: {
+        if (e.s == "gl_FragCoord" || e.s == "gl_FragColor") return "vec4";
+        auto it = tv.find(e.s);
+        if (it != tv.end()) return it->second;
+        if (prog)
+            for (const auto &u : prog->uniforms)
+                if (u.name == e.s) return u.type;
+        return "float";
+    }
+    case GlslExpr::Member: {
+        const int len = (int)e.s.size();
+        return len <= 1 ? "float" : len == 2 ? "vec2" : len == 3 ? "vec3" : "vec4";
+    }
+    case GlslExpr::Index: {
+        const std::string bt = glsl_type_of(*e.args[0], prog, tv);
+        if (bt == "mat2") return "vec2";
+        return bt;
+    }
+    case GlslExpr::Unary: return e.s == "!" ? "bool" : glsl_type_of(*e.args[0], prog, tv);
+    case GlslExpr::IncDec: return glsl_type_of(*e.args[0], prog, tv);
+    case GlslExpr::Ternary: return glsl_type_of(*e.args[1], prog, tv);
+    case GlslExpr::Binary: {
+        const std::string lt = glsl_type_of(*e.args[0], prog, tv);
+        const std::string rt = glsl_type_of(*e.args[1], prog, tv);
+        if (e.s == "<" || e.s == ">" || e.s == "<=" || e.s == ">=" || e.s == "==" || e.s == "!=" ||
+            e.s == "&&" || e.s == "||")
+            return "bool";
+        if (e.s == "*") {
+            if (lt == "mat2" && rt == "mat2") return "mat2";
+            if (lt == "mat2" && glsl_infer_len(rt) == 2 && rt.compare(0, 3, "vec") == 0) return "vec2";
+            if (rt == "mat2" && glsl_infer_len(lt) == 2 && lt.compare(0, 3, "vec") == 0) return "vec2";
+        }
+        if (lt == "mat2" || rt == "mat2") return "mat2";
+        const int n = std::max(glsl_infer_len(lt), glsl_infer_len(rt));
+        return n == 1 ? "float" : n == 2 ? "vec2" : n == 3 ? "vec3" : "vec4";
+    }
+    case GlslExpr::Call: {
+        if (e.s == "vec2") return "vec2";
+        if (e.s == "vec3") return "vec3";
+        if (e.s == "vec4") return "vec4";
+        if (e.s == "mat2") return "mat2";
+        if (e.s == "texture2D") return "vec4";
+        if (e.s == "length" || e.s == "dot" || e.s == "distance" || e.s == "float" || e.s == "int" ||
+            e.s == "acos" || e.s == "asin" || e.s == "exp" || e.s == "exp2" || e.s == "log" || e.s == "log2" ||
+            e.s == "sign" || e.s == "round" || e.s == "fract" || e.s == "floor" || e.s == "abs" || e.s == "sqrt" ||
+            e.s == "sin" || e.s == "cos" || e.s == "tan")
+            return "float";
+        if (e.s == "atan" && e.args.size() == 1) return "float";
+        if (e.s == "normalize" || e.s == "reflect" || e.s == "clamp" || e.s == "mix" || e.s == "mod" ||
+            e.s == "atan" || e.s == "min" || e.s == "max" || e.s == "pow" || e.s == "step" || e.s == "smoothstep") {
+            if (!e.args.empty()) return glsl_type_of(*e.args[0], prog, tv);
+            return "float";
+        }
+        return "float";
+    }
+    }
+    return "float";
+}
+
+static void glsl_emit_expr(const GlslExpr &e, std::string &out, const GlslProgram *prog,
+                           const std::map<std::string, std::string> &tv) {
     switch (e.kind) {
     case GlslExpr::Num: {
         char b[48];
@@ -7140,53 +7213,74 @@ static void glsl_emit_expr(const GlslExpr &e, std::string &out, const GlslProgra
     }
     case GlslExpr::Ident: out += (e.s == "gl_FragColor" ? "fb_out" : e.s); break;
     case GlslExpr::Index:
-        glsl_emit_expr(*e.args[0], out, prog);
+        if (glsl_type_of(*e.args[0], prog, tv) == "mat2") {
+            /* M3.4h: GLSL m[i] is column i; HLSL m[i] is row i, so gather columns explicitly. */
+            out += "fb_col(";
+            glsl_emit_expr(*e.args[0], out, prog, tv);
+            out += ", ";
+            glsl_emit_expr(*e.args[1], out, prog, tv);
+            out += ')';
+            break;
+        }
+        glsl_emit_expr(*e.args[0], out, prog, tv);
         out += '[';
-        glsl_emit_expr(*e.args[1], out, prog);
+        glsl_emit_expr(*e.args[1], out, prog, tv);
         out += ']';
         break;
     case GlslExpr::IncDec: {
         const std::string op = e.s.size() >= 2 ? e.s.substr(e.s.size() - 2) : std::string("++");
         const bool pre = e.s.rfind("pre", 0) == 0;
         if (pre) out += op;
-        glsl_emit_expr(*e.args[0], out, prog);
+        glsl_emit_expr(*e.args[0], out, prog, tv);
         if (!pre) out += op;
         break;
     }
     case GlslExpr::Member:
-        glsl_emit_expr(*e.args[0], out, prog);
+        glsl_emit_expr(*e.args[0], out, prog, tv);
         out += '.';
         out += e.s;
         break;
     case GlslExpr::Unary:
         out += e.s;
         out += '(';
-        glsl_emit_expr(*e.args[0], out, prog);
+        glsl_emit_expr(*e.args[0], out, prog, tv);
         out += ')';
         break;
-    case GlslExpr::Binary:
+    case GlslExpr::Binary: {
+        const std::string lt = glsl_type_of(*e.args[0], prog, tv);
+        const std::string rt = glsl_type_of(*e.args[1], prog, tv);
+        if (e.s == "*" && (lt == "mat2" || rt == "mat2")) {
+            /* M3.4h: matrix products use HLSL mul() (same operand order as GLSL). */
+            out += "mul(";
+            glsl_emit_expr(*e.args[0], out, prog, tv);
+            out += ", ";
+            glsl_emit_expr(*e.args[1], out, prog, tv);
+            out += ')';
+            break;
+        }
         out += '(';
-        glsl_emit_expr(*e.args[0], out, prog);
+        glsl_emit_expr(*e.args[0], out, prog, tv);
         out += ' ';
         out += e.s;
         out += ' ';
-        glsl_emit_expr(*e.args[1], out, prog);
+        glsl_emit_expr(*e.args[1], out, prog, tv);
         out += ')';
         break;
+    }
     case GlslExpr::Ternary:
         out += '(';
-        glsl_emit_expr(*e.args[0], out, prog);
+        glsl_emit_expr(*e.args[0], out, prog, tv);
         out += " ? ";
-        glsl_emit_expr(*e.args[1], out, prog);
+        glsl_emit_expr(*e.args[1], out, prog, tv);
         out += " : ";
-        glsl_emit_expr(*e.args[2], out, prog);
+        glsl_emit_expr(*e.args[2], out, prog, tv);
         out += ')';
         break;
     case GlslExpr::Call: {
         if (e.s == "texture2D" && e.args.size() >= 2 && e.args[0]->kind == GlslExpr::Ident) {
             out += e.args[0]->s;
             out += ".Sample(smp0, ";
-            glsl_emit_expr(*e.args[1], out, prog);
+            glsl_emit_expr(*e.args[1], out, prog, tv);
             out += ')';
             break;
         }
@@ -7195,7 +7289,7 @@ static void glsl_emit_expr(const GlslExpr &e, std::string &out, const GlslProgra
             out += "((";
             out += e.s;
             out += ")(";
-            glsl_emit_expr(*e.args[0], out, prog);
+            glsl_emit_expr(*e.args[0], out, prog, tv);
             out += "))";
             break;
         }
@@ -7206,8 +7300,17 @@ static void glsl_emit_expr(const GlslExpr &e, std::string &out, const GlslProgra
             out += "((";
             out += ht;
             out += ")(";
-            glsl_emit_expr(*e.args[0], out, prog);
+            glsl_emit_expr(*e.args[0], out, prog, tv);
             out += "))";
+            break;
+        }
+        if (e.s == "mat2" && (e.args.size() == 4 || e.args.size() == 2)) {
+            out += e.args.size() == 4 ? "fb_mat2_4(" : "fb_mat2_2(";
+            for (size_t i = 0; i < e.args.size(); i++) {
+                if (i) out += ", ";
+                glsl_emit_expr(*e.args[i], out, prog, tv);
+            }
+            out += ')';
             break;
         }
         std::string name = e.s;
@@ -7222,7 +7325,7 @@ static void glsl_emit_expr(const GlslExpr &e, std::string &out, const GlslProgra
         out += '(';
         for (size_t i = 0; i < e.args.size(); i++) {
             if (i) out += ", ";
-            glsl_emit_expr(*e.args[i], out, prog);
+            glsl_emit_expr(*e.args[i], out, prog, tv);
         }
         out += ')';
         break;
@@ -7230,27 +7333,28 @@ static void glsl_emit_expr(const GlslExpr &e, std::string &out, const GlslProgra
     }
 }
 
-static void glsl_emit_inline_stmt(const GlslStmt &st, std::string &out, const GlslProgram *prog) {
+static void glsl_emit_inline_stmt(const GlslStmt &st, std::string &out, const GlslProgram *prog,
+                                  const std::map<std::string, std::string> &tv) {
     if (st.kind == GlslStmt::Decl) {
         out += glsl_hlsl_type(st.type) + " " + st.name;
         if (st.expr) {
             out += " = ";
-            glsl_emit_expr(*st.expr, out, prog);
+            glsl_emit_expr(*st.expr, out, prog, tv);
         }
     } else if (st.kind == GlslStmt::Assign) {
         out += st.name;
         if (st.index) {
             out += '[';
-            glsl_emit_expr(*st.index, out, prog);
+            glsl_emit_expr(*st.index, out, prog, tv);
             out += ']';
         }
         out += " " + st.op + " ";
-        glsl_emit_expr(*st.expr, out, prog);
+        glsl_emit_expr(*st.expr, out, prog, tv);
     }
 }
 
 static void glsl_emit_stmt(const GlslStmt &st, std::string &out, const std::string &ind,
-                           const GlslProgram *prog) {
+                           const GlslProgram *prog, std::map<std::string, std::string> &tv) {
     switch (st.kind) {
     case GlslStmt::Decl:
         out += ind + glsl_hlsl_type(st.type) + " " + st.name;
@@ -7258,35 +7362,36 @@ static void glsl_emit_stmt(const GlslStmt &st, std::string &out, const std::stri
             out += "[" + std::to_string(st.array_size) + "]";
         } else if (st.expr) {
             out += " = ";
-            glsl_emit_expr(*st.expr, out, prog);
+            glsl_emit_expr(*st.expr, out, prog, tv);
         }
         out += ";\n";
+        if (st.array_size <= 0) tv[st.name] = st.type;
         break;
     case GlslStmt::Assign:
         out += ind + (st.name == "gl_FragColor" ? "fb_out" : st.name);
         if (st.index) {
             out += '[';
-            glsl_emit_expr(*st.index, out, prog);
+            glsl_emit_expr(*st.index, out, prog, tv);
             out += ']';
         }
         out += " " + st.op + " ";
-        glsl_emit_expr(*st.expr, out, prog);
+        glsl_emit_expr(*st.expr, out, prog, tv);
         out += ";\n";
         break;
     case GlslStmt::For: {
         out += ind + "for (";
-        if (st.init) glsl_emit_inline_stmt(*st.init, out, prog);
+        if (st.init) glsl_emit_inline_stmt(*st.init, out, prog, tv);
         out += "; ";
-        if (st.expr) glsl_emit_expr(*st.expr, out, prog);
+        if (st.expr) glsl_emit_expr(*st.expr, out, prog, tv);
         out += "; ";
-        if (st.step) glsl_emit_inline_stmt(*st.step, out, prog);
+        if (st.step) glsl_emit_inline_stmt(*st.step, out, prog, tv);
         out += ") {\n";
         if (!st.a.empty()) {
             const GlslStmt &body = *st.a[0];
             if (body.kind == GlslStmt::Block) {
-                for (const auto &s : body.a) glsl_emit_stmt(*s, out, ind + "    ", prog);
+                for (const auto &s : body.a) glsl_emit_stmt(*s, out, ind + "    ", prog, tv);
             } else {
-                glsl_emit_stmt(body, out, ind + "    ", prog);
+                glsl_emit_stmt(body, out, ind + "    ", prog, tv);
             }
         }
         out += ind + "}\n";
@@ -7294,19 +7399,19 @@ static void glsl_emit_stmt(const GlslStmt &st, std::string &out, const std::stri
     }
     case GlslStmt::Return:
         out += ind + "return ";
-        if (st.expr) glsl_emit_expr(*st.expr, out, prog);
+        if (st.expr) glsl_emit_expr(*st.expr, out, prog, tv);
         else out += "fb_out";
         out += ";\n";
         break;
     case GlslStmt::If: {
         out += ind + "if (";
-        glsl_emit_expr(*st.expr, out, prog);
+        glsl_emit_expr(*st.expr, out, prog, tv);
         out += ") {\n";
-        for (const auto &s : st.a) glsl_emit_stmt(*s, out, ind + "    ", prog);
+        for (const auto &s : st.a) glsl_emit_stmt(*s, out, ind + "    ", prog, tv);
         out += ind + "}";
         if (!st.b.empty()) {
             out += " else {\n";
-            for (const auto &s : st.b) glsl_emit_stmt(*s, out, ind + "    ", prog);
+            for (const auto &s : st.b) glsl_emit_stmt(*s, out, ind + "    ", prog, tv);
             out += ind + "}";
         }
         out += "\n";
@@ -7314,14 +7419,14 @@ static void glsl_emit_stmt(const GlslStmt &st, std::string &out, const std::stri
     }
     case GlslStmt::While: {
         out += ind + "while (";
-        glsl_emit_expr(*st.expr, out, prog);
+        glsl_emit_expr(*st.expr, out, prog, tv);
         out += ") {\n";
         if (!st.a.empty()) {
             const GlslStmt &body = *st.a[0];
             if (body.kind == GlslStmt::Block) {
-                for (const auto &s : body.a) glsl_emit_stmt(*s, out, ind + "    ", prog);
+                for (const auto &s : body.a) glsl_emit_stmt(*s, out, ind + "    ", prog, tv);
             } else {
-                glsl_emit_stmt(body, out, ind + "    ", prog);
+                glsl_emit_stmt(body, out, ind + "    ", prog, tv);
             }
         }
         out += ind + "}\n";
@@ -7332,7 +7437,7 @@ static void glsl_emit_stmt(const GlslStmt &st, std::string &out, const std::stri
     case GlslStmt::Discard: out += ind + "discard;\n"; break;
     case GlslStmt::Block:
         out += ind + "{\n";
-        for (const auto &s : st.a) glsl_emit_stmt(*s, out, ind + "    ", prog);
+        for (const auto &s : st.a) glsl_emit_stmt(*s, out, ind + "    ", prog, tv);
         out += ind + "}\n";
         break;
     }
@@ -7385,6 +7490,9 @@ static bool glsl_compile_shaderfx(const std::string &src, ShaderFx &fx, std::str
     h += "float2 fb_mod(float2 x, float2 y) { return x - y * floor(x / y); }\n";
     h += "float3 fb_mod(float3 x, float3 y) { return x - y * floor(x / y); }\n";
     h += "float4 fb_mod(float4 x, float4 y) { return x - y * floor(x / y); }\n";
+    h += "float2x2 fb_mat2_4(float a, float b, float c, float d) { float2x2 m; m[0] = float2(a, c); m[1] = float2(b, d); return m; }\n";
+    h += "float2x2 fb_mat2_2(float2 c0, float2 c1) { float2x2 m; m[0] = float2(c0.x, c1.x); m[1] = float2(c0.y, c1.y); return m; }\n";
+    h += "float2 fb_col(float2x2 m, int i) { return i == 0 ? float2(m[0].x, m[1].x) : float2(m[0].y, m[1].y); }\n";
     h += "struct PSIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 col : COLOR0; };\n";
     h += "float4 main(PSIn i) : SV_Target {\n";
     for (const auto &v : prog.varyings) h += "    float2 " + v.second + " = i.uv;\n";
@@ -7405,7 +7513,8 @@ static bool glsl_compile_shaderfx(const std::string &src, ShaderFx &fx, std::str
     }
     h += "    float4 gl_FragCoord = float4(i.pos.xy, 0.0, 1.0);\n";
     h += "    float4 fb_out = float4(0.0, 0.0, 0.0, 0.0);\n";
-    for (const auto &st : prog.body) glsl_emit_stmt(*st, h, "    ", &prog);
+    std::map<std::string, std::string> type_vars;
+    for (const auto &st : prog.body) glsl_emit_stmt(*st, h, "    ", &prog, type_vars);
     h += "    return fb_out;\n}\n";
     out.hlsl = h;
     out.prog = std::make_shared<GlslProgram>(std::move(prog));
@@ -7418,6 +7527,7 @@ static bool glsl_compile_shaderfx(const std::string &src, ShaderFx &fx, std::str
 struct GlslVal {
     float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     int n = 1;
+    int rows = 1; /* M3.4h: 2 for mat2 (n=2 columns, rows=2; v[0..3] = rows row-major) */
 };
 static GlslVal glsl_vnum(float x) {
     GlslVal r;
@@ -7437,6 +7547,32 @@ static GlslVal glsl_binary(const GlslVal &a, const GlslVal &b, const std::string
     if (op == "<=") return glsl_vnum(a.v[0] <= b.v[0] ? 1.0f : 0.0f);
     if (op == ">=") return glsl_vnum(a.v[0] >= b.v[0] ? 1.0f : 0.0f);
     GlslVal r;
+    if (op == "*" && (a.rows == 2 || b.rows == 2)) {
+        if (a.rows == 2 && b.rows == 2) {
+            r.rows = 2;
+            r.n = 2;
+            for (int i = 0; i < 2; i++)
+                for (int j = 0; j < 2; j++) {
+                    float sum = 0.0f;
+                    for (int k = 0; k < 2; k++) sum += a.v[i * 2 + k] * b.v[k * 2 + j];
+                    r.v[i * 2 + j] = sum;
+                }
+            return r;
+        }
+        if (a.rows == 2 && b.rows == 1 && b.n == 2) {
+            r.rows = 1;
+            r.n = 2;
+            for (int i = 0; i < 2; i++) r.v[i] = a.v[i * 2] * b.v[0] + a.v[i * 2 + 1] * b.v[1];
+            return r;
+        }
+        if (a.rows == 1 && a.n == 2 && b.rows == 2) {
+            r.rows = 1;
+            r.n = 2;
+            for (int j = 0; j < 2; j++) r.v[j] = a.v[0] * b.v[0 * 2 + j] + a.v[1] * b.v[1 * 2 + j];
+            return r;
+        }
+        return glsl_vnum(0.0f);
+    }
     r.n = std::max(a.n, b.n);
     for (int i = 0; i < r.n; i++) {
         const float x = glsl_comp(a, i), y = glsl_comp(b, i);
@@ -7531,6 +7667,16 @@ static bool glsl_eval_stmts(const std::vector<GlslStmtP> &stmts, GlslEvalEnv &en
     for (const auto &sp : stmts) {
         const GlslStmt &st = *sp;
         if (st.kind == GlslStmt::Decl) {
+            if (st.type == "mat2") {
+                GlslVal zero;
+                zero.rows = 2;
+                zero.n = 2;
+                if (st.expr) {
+                    if (!glsl_eval_expr(*st.expr, env, zero)) return false;
+                }
+                env.vars[st.name] = zero;
+                continue;
+            }
             const int n = glsl_type_comps(st.type);
             if (st.array_size > 0) {
                 GlslVal zero;
@@ -7660,7 +7806,22 @@ static bool glsl_eval_expr(const GlslExpr &e, GlslEvalEnv &env, GlslVal &out) {
         return ok;
     }
     case GlslExpr::Index: {
-        if (e.args.size() < 2 || e.args[0]->kind != GlslExpr::Ident) return false;
+        if (e.args.size() < 2) return false;
+        if (e.args[0]->kind == GlslExpr::Ident) {
+            auto mit = env.vars.find(e.args[0]->s);
+            if (mit != env.vars.end() && mit->second.rows == 2) {
+                GlslVal iv;
+                if (!glsl_eval_expr(*e.args[1], env, iv)) return false;
+                const int idx = (int)std::floor(iv.v[0]);
+                if (idx < 0 || idx >= 2) return false;
+                out.rows = 1;
+                out.n = 2;
+                out.v[0] = mit->second.v[idx];
+                out.v[1] = mit->second.v[2 + idx];
+                return true;
+            }
+        }
+        if (e.args[0]->kind != GlslExpr::Ident) return false;
         auto it = env.arrays.find(e.args[0]->s);
         if (it == env.arrays.end()) return false;
         GlslVal iv;
@@ -7689,7 +7850,7 @@ static bool glsl_eval_expr(const GlslExpr &e, GlslEvalEnv &env, GlslVal &out) {
             out = glsl_vnum(glsl_truthy(a) ? 0.0f : 1.0f);
         } else {
             out = a;
-            for (int i = 0; i < out.n; i++) out.v[i] = -out.v[i];
+            for (int i = 0; i < out.n * out.rows && i < 4; i++) out.v[i] = -out.v[i];
         }
         return true;
     }
@@ -7718,6 +7879,34 @@ static bool glsl_eval_expr(const GlslExpr &e, GlslEvalEnv &env, GlslVal &out) {
             const float x = glsl_comp(a, 0);
             out = glsl_vnum(e.s == "int" ? (float)(int)x : x);
             return true;
+        }
+        if (e.s == "mat2") {
+            /* M3.4h: mat2(a,b,c,d) column-major GLSL literals or mat2(col0, col1). */
+            std::vector<GlslVal> a;
+            for (const auto &arg : e.args) {
+                GlslVal v;
+                if (!glsl_eval_expr(*arg, env, v)) return false;
+                a.push_back(v);
+            }
+            if (a.size() == 4) {
+                out.rows = 2;
+                out.n = 2;
+                out.v[0] = glsl_comp(a[0], 0);
+                out.v[1] = glsl_comp(a[2], 0);
+                out.v[2] = glsl_comp(a[1], 0);
+                out.v[3] = glsl_comp(a[3], 0);
+                return true;
+            }
+            if (a.size() == 2 && a[0].n == 2 && a[1].n == 2) {
+                out.rows = 2;
+                out.n = 2;
+                out.v[0] = a[0].v[0];
+                out.v[1] = a[1].v[0];
+                out.v[2] = a[0].v[1];
+                out.v[3] = a[1].v[1];
+                return true;
+            }
+            return false;
         }
         if (e.s == "vec2" || e.s == "vec3" || e.s == "vec4") {
             std::vector<GlslVal> args;
@@ -15389,6 +15578,43 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -285;
             }
         }
+        /* M3.4h mat2 matrix type: constructors, mat*vec, vec*mat, mat*mat, column index. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-shadermat";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "ignored") != nullptr || strstr(diag, "unsupported") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -288;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                    return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                           std::abs(at(x, y, 0) - B) <= tol;
+                };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -288;
+                }
+                /* factor 4.5 * (0.1,0.05,0.025) -> (115,57,29) on layer; outside background. */
+                if (!near3(32, 18, 115, 57, 29, 5)) {
+                    fb_win_scene_close(fx);
+                    return -289;
+                }
+                if (!near3(20, 18, 25, 51, 76, 4)) {
+                    fb_win_scene_close(fx);
+                    return -290;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -288;
+            }
+        }
         return 0;
     }
     return 0;
@@ -17658,6 +17884,62 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(bs);
                 fb_win_scene_close(bs);
+            }
+        }
+        /* M3.4h: mat2 matrix ops GPU vs CPU at 256x144. */
+        if (result == 0) {
+            const char *madir = "tests/fixtures/we-shadermat";
+            FbScene *ms = nullptr;
+            if (fb_win_scene_open((const uint8_t *)madir, strlen(madir), &ms, nullptr, 0) != 0 || !ms) {
+                result = -94;
+            } else {
+                if (fb_win_scene_gpu_prepare(ms, dev, ctx, nullptr, 0) != 0) {
+                    result = -95;
+                } else {
+                    fb_win_scene_set_time(ms, 0.0);
+                    if (fb_win_scene_gpu_draw(ms, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -96;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mD = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mD);
+                        if (FAILED(hr) || !mD.pData) {
+                            result = -96;
+                        } else {
+                            if (fb_win_scene_compose(ms, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -97;
+                            } else {
+                                size_t badD = 0;
+                                int mdD = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mD.pData), mD.RowPitch,
+                                                    cpu.data(), W, H, &badD, &mdD)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-shadermat: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badD, W * H, mdD);
+                                    result = -97;
+                                } else {
+                                    /* layer world (32,18) 8x8 -> pixel (128,72) inside: expected (115,57,29). */
+                                    const uint8_t *gr =
+                                        reinterpret_cast<const uint8_t *>(mD.pData) + (size_t)72 * mD.RowPitch;
+                                    const uint8_t *crr = cpu.data() + (size_t)72 * (size_t)W * 4;
+                                    auto close_to = [](int v, int e) { return v >= e - 8 && v <= e + 8; };
+                                    if (!close_to(gr[128 * 4 + 0], 115) || !close_to(gr[128 * 4 + 1], 57) ||
+                                        !close_to(gr[128 * 4 + 2], 29) || !close_to(crr[128 * 4 + 2], 115) ||
+                                        !close_to(crr[128 * 4 + 1], 57) || !close_to(crr[128 * 4 + 0], 29)) {
+                                        fprintf(stderr, "gpu_selftest shadermat pixel: gpu=(%d,%d,%d) cpu=(%d,%d,%d)\n",
+                                                gr[128 * 4 + 0], gr[128 * 4 + 1], gr[128 * 4 + 2], crr[128 * 4 + 2],
+                                                crr[128 * 4 + 1], crr[128 * 4 + 0]);
+                                        result = -98;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(ms);
+                fb_win_scene_close(ms);
             }
         }
     } while (0);

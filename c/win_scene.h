@@ -117,6 +117,7 @@
  *     the custom shader subset (cleared pass targets make discard transparent on GPU/CPU).
  *   - M3.4g uniform arrays (constantshadervalues JSON arrays) and extra math builtins
  *     (atan/atan2, mod, normalize, distance, reflect, exp/exp2/log/log2, tan/asin/acos, sign, round).
+ *   - M3.4h mat2 matrix type: column-major constructors, mat*mat/mat*vec/vec*mat, m[i] columns.
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes

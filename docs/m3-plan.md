@@ -304,6 +304,9 @@ deferred (`docs/linux-status.md`).
 - **M3.4g uniform arrays + math builtins (DONE, 0.57.0)**: constant uniform arrays from
   JSON arrays + extra math builtins (atan2/mod/normalize/distance/reflect/exp/log/...);
   fixture we-shaderlib (-285..-287) and GPU compare (-89..-93).
+- **M3.4h mat2 matrix type (DONE, 0.58.0)**: mat2 constructors (column-major), mat*mat,
+  mat*vec, vec*mat, unary minus, m[i] column access via fb_col; fixture we-shadermat
+  (-288..-290) and GPU compare (-94..-98).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);
