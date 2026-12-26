@@ -235,7 +235,14 @@ $sceneJson = @'
         "c0": [
           { "frame": 0, "value": 1.0, "front": { "enabled": false } },
           { "frame": 10, "value": 0.25, "back": { "enabled": false } }
-        ] } }, "visible": true }
+        ] } }, "visible": true },
+    { "id": 14, "name": "fx-gpu", "image": "models/checker.json", "origin": "26 6 0", "size": "8 8", "visible": true,
+      "effects": [
+        { "file": "effects/tint/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_color": "0.5 1 0.9" } } ] },
+        { "file": "effects/opacity/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_opacity": 0.75 } } ] },
+        { "file": "effects/scroll/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_speed": "0.01 0", "ui_editor_properties_repeat": "1 1" } } ] }
+      ] },
+    { "id": 15, "name": "sparks", "particle": "particles/sparks.json", "visible": true }
   ]
 }
 '@
@@ -250,6 +257,85 @@ $tintMat = '{ "passes": [ { "blending": "translucent", "shader": "genericimage2"
 $barMat = '{ "passes": [ { "blending": "normal", "shader": "genericimage2", "textures": ["materials/bar.tex"], "combos": {}, "constantshadervalues": {} } ] }'
 $spriteMat = '{ "passes": [ { "blending": "normal", "shader": "genericimage2", "textures": ["materials/sprite.tex"], "combos": { "SPRITESHEET": 1 }, "constantshadervalues": {} } ] }'
 
+# --- M3.1c particle assets: 2x2 RGBA dust sprite (TEXB0001) + particle system ---
+$dustMs = New-Object System.IO.MemoryStream
+Put $dustMs (Magic9 "TEXV0005"); Put $dustMs (Magic9 "TEXI0001")
+Put $dustMs (U32 0); Put $dustMs (U32 0) # RGBA8888, linear
+Put $dustMs (U32 2); Put $dustMs (U32 2); Put $dustMs (U32 2); Put $dustMs (U32 2); Put $dustMs (U32 0)
+Put $dustMs (Magic9 "TEXB0001")
+Put $dustMs (U32 1); Put $dustMs (U32 1); Put $dustMs (U32 2); Put $dustMs (U32 2)
+$dustRaw = New-Object byte[] 16
+for ($i = 0; $i -lt 4; $i++) { $dustRaw[$i * 4 + 0] = 255; $dustRaw[$i * 4 + 1] = 220; $dustRaw[$i * 4 + 2] = 120; $dustRaw[$i * 4 + 3] = 255 }
+Put $dustMs (U32 $dustRaw.Length); Put $dustMs $dustRaw
+$dustTex = $dustMs.ToArray()
+
+$dustJson = @'
+{
+  "material": "materials/dust.json",
+  "maxcount": 64,
+  "starttime": 0.6,
+  "flags": 0,
+  "emitter": [
+    { "name": "boxrandom", "rate": 22, "origin": "32 18 0", "distancemin": "0 0 0", "distancemax": "1.2 1.2 0", "directions": "1 1 0" }
+  ],
+  "initializer": [
+    { "name": "lifetimerandom", "min": 0.7, "max": 1.1 },
+    { "name": "sizerandom", "min": 0.7, "max": 1.2 },
+    { "name": "colorrandom", "min": "255 200 90", "max": "255 240 170" },
+    { "name": "velocityrandom", "min": "-2.2 -1.5 0", "max": "2.2 1.5 0" }
+  ],
+  "operator": [ { "name": "movement", "gravity": "0 -0.4 0", "drag": 0.1 }, { "name": "alphafade", "fadeintime": 0.1, "fadeouttime": 0.3 } ],
+  "renderer": [ { "name": "sprite" } ]
+}
+'@
+$dustMat = '{ "passes": [ { "blending": "translucent", "shader": "genericparticle", "textures": ["materials/dust.tex"], "combos": {}, "constantshadervalues": { "ui_editor_properties_overbright": 1.0 } } ] }'
+
+# sparks: additive cyan particle system (sphererandom emitter, movement + alphafade + sizechange)
+$sparksMs = New-Object System.IO.MemoryStream
+Put $sparksMs (Magic9 "TEXV0005"); Put $sparksMs (Magic9 "TEXI0001")
+Put $sparksMs (U32 0); Put $sparksMs (U32 0)
+Put $sparksMs (U32 2); Put $sparksMs (U32 2); Put $sparksMs (U32 2); Put $sparksMs (U32 2); Put $sparksMs (U32 0)
+Put $sparksMs (Magic9 "TEXB0001")
+Put $sparksMs (U32 1); Put $sparksMs (U32 1); Put $sparksMs (U32 2); Put $sparksMs (U32 2)
+$sparksRaw = New-Object byte[] 16
+for ($i = 0; $i -lt 4; $i++) { $sparksRaw[$i * 4 + 0] = 120; $sparksRaw[$i * 4 + 1] = 240; $sparksRaw[$i * 4 + 2] = 255; $sparksRaw[$i * 4 + 3] = 255 }
+Put $sparksMs (U32 $sparksRaw.Length); Put $sparksMs $sparksRaw
+$sparksTex = $sparksMs.ToArray()
+
+$sparksJson = @'
+{
+  "material": "materials/sparks.json",
+  "maxcount": 48,
+  "starttime": 0.4,
+  "flags": 0,
+  "emitter": [
+    { "name": "sphererandom", "rate": 16, "origin": "36 33 0", "distancemin": 0.3, "distancemax": 1.2, "directions": "1 1 0", "speedmin": 0.4, "speedmax": 1.1 }
+  ],
+  "initializer": [
+    { "name": "lifetimerandom", "min": 0.4, "max": 0.8 },
+    { "name": "sizerandom", "min": 0.8, "max": 1.6 },
+    { "name": "colorrandom", "min": "80 220 255", "max": "160 255 255" }
+  ],
+  "operator": [
+    { "name": "movement", "gravity": "0 -0.2 0", "drag": 0.3 },
+    { "name": "alphafade", "fadeintime": 0.05, "fadeouttime": 0.5 },
+    { "name": "sizechange", "starttime": 0, "endtime": 1, "startvalue": 1.0, "endvalue": 0.4 }
+  ],
+  "renderer": [ { "name": "sprite" } ]
+}
+'@
+$sparksMat = '{ "passes": [ { "blending": "additive", "shader": "genericparticle", "textures": ["materials/sparks.tex"], "combos": {}, "constantshadervalues": { "ui_editor_properties_overbright": 1.0 } } ] }'
+
+$projectJson = @'
+{
+  "type": "scene",
+  "file": "scene.json",
+  "title": "frame-blood synthetic scene fixture",
+  "description": "Synthetic M3.1c test scene (solid fills, BC1+LZ4, RGBA8888, rotation, parent transform, parallax, linear origin timeline, alpha timeline, TEXS sprite sheet with SPRITESHEET combo, dust particle system, tint/opacity/scroll effects on fx-gpu). No Wallpaper Engine assets.",
+  "version": 1
+}
+'@
+
 $entries = @(
     @{ Path = "scene.json"; Data = (JsonBytes $sceneJson) },
     @{ Path = "models/checker.json"; Data = (JsonBytes $checkerModel) },
@@ -263,19 +349,15 @@ $entries = @(
     @{ Path = "materials/bar.tex"; Data = $barTex },
     @{ Path = "models/sprite.json"; Data = (JsonBytes $spriteModel) },
     @{ Path = "materials/sprite.json"; Data = (JsonBytes $spriteMat) },
-    @{ Path = "materials/sprite.tex"; Data = $spriteTex }
+    @{ Path = "materials/sprite.tex"; Data = $spriteTex },
+    @{ Path = "particles/dust.json"; Data = (JsonBytes $dustJson) },
+    @{ Path = "materials/dust.json"; Data = (JsonBytes $dustMat) },
+    @{ Path = "materials/dust.tex"; Data = $dustTex },
+    @{ Path = "particles/sparks.json"; Data = (JsonBytes $sparksJson) },
+    @{ Path = "materials/sparks.json"; Data = (JsonBytes $sparksMat) },
+    @{ Path = "materials/sparks.tex"; Data = $sparksTex }
 )
 $pkg = New-Pkg $entries
-
-$projectJson = @'
-{
-  "type": "scene",
-  "file": "scene.json",
-  "title": "frame-blood synthetic scene fixture",
-  "description": "Synthetic M3.1b test scene (solid fills, BC1+LZ4, RGBA8888, rotation, parent transform, parallax, linear origin timeline, alpha timeline, TEXS sprite sheet with SPRITESHEET combo, one skipped particle layer, one missing asset). No Wallpaper Engine assets.",
-  "version": 1
-}
-'@
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 [System.IO.File]::WriteAllBytes((Join-Path $OutDir "project.json"), (JsonBytes $projectJson))

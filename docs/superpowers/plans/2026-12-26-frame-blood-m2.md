@@ -143,6 +143,15 @@
 - [x] Verification: `fb_win_scene_selftest` extended (wrap slopes 0.5, linear/single/mirror/loop, relative/channels, malformed refused, smoothstep 1.5625, TEXS0001-3 decode incl turned frame, sprite timing [0,0,1,1,2,2,0,0,2], fixture pixel checks mover (6,6)/(15,6), sprite (44,5) red->green, fade (29,7) 51,153,255 -> ~40,107,175, t=1.0 == t=0 within 1 LSB): rc=0. `fb_win_scene_gpu_selftest` (times 0/0.25/0.6/1.3 x cursors 0,0/0.5,-0.5): rc=0. Live smoke 2 monitors: sprite toggled (220,30,30)<->(30,200,60), fade RGB changed, mover strip moved; no GPU fallback warning. `blood check/lint/test --engine vm` (55) + build OK.
 - [x] Version 0.14.0, README/spec/m3-plan/plan updated, commit + push + CI watch.
 
+### Task 16: M3.1c effects whitelist + particle subset (0.15.0)
+
+- [x] Effects: `LayerEffect`/`EffectKind`, `fb_parse_layer_effects` (kind token in file/definition/material, params from pass constantshadervalues, hidden ignored, unsupported counted once), `LayerLook`/`fb_layer_look` (tint/opacity/brightness/scroll affine/blur radii), running-sum box blur (`fb_box_blur_h/v`) with full-canvas premultiplied float scratch (`blur_a/blur_b`), CPU compose raster refactor (`raster_layer` lambda; wrapped bilinear indices for scroll; blur layer path composite), GPU tint/opacity/scroll + wrap samplers + blur refusal (-9) in prepare, dynamic flag from scroll.
+- [x] Particles: `ParticleSystem` structs (emitter/spawn/operators/alive/runtime), `fb_p_parse` subset parser (box/sphere emitters, initializers, operators, genericparticle material, TEXS frames, flags 0/1; refuses children/trails/unsupported with diag), deterministic sim (`fb_p_spawn_one`, `fb_p_step`, `fb_p_advance_to`, `fb_p_look`), CPU `raster_particles` (premultiplied translucent / additive), GPU particle quads + additive blend state (`blend_add`), srvs for particle images, vb capacity +maxcount*6; open_scene parses particle layers instead of skipping.
+- [x] Fixtures: `we-scene` adds particles/dust.json, particles/sparks.json, materials+tex, object fx-gpu (tint/opacity/scroll), fx/scene.pkg regenerated; new loose `tests/fixtures/we-fx` + `tools/make_fx_fixture.ps1` (tint+opacity, brightness, scroll, blur, hidden invert, unsupported bloom).
+- [x] Selftests: we-scene dust present & moving (-72/-73), sparks additive present (-74); we-fx diag (-63), dynamic (-64), tint+opacity exact pixel (-66), brightness (-67), scroll toggle (-68), blur center/tail/outside (-69..-71). GPU-vs-CPU compare tolerance updated (<=1% pixels >4 LSB, <=0.1% edge pixels >16 LSB) for particle quad edge pixels.
+- [x] Verification: probe selftests rc=0/rc=0; blood check/lint/test (55)/build OK; live smoke 2 monitors: sprite/fade/mover animate, no fallback warning, stderr only missing asset; screenshot shows dust, cyan additive sparks, faded/tinted checker. `frame-blood --version` 0.15.0.
+- [x] Docs (README/spec/m3-plan/plan/win_scene.h), version 0.15.0, commit + push + CI watch.
+
 ### Task 4: Verify + docs + push
 
 - [x] Local: two-screen screenshot — secondary DISPLAY2 shows `01-horizon`, primary DISPLAY1 shows `02-peak`, icons visible; rotation confirmed with 2s interval.

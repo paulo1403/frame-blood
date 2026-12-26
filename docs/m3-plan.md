@@ -1,6 +1,6 @@
 # M3 breakdown — Wallpaper Engine compatibility
 
-Date: 2026-12-26 · Status: plan (M3.0, M3.0.1, M3.1a, M3.1b done) · Research: `docs/m3-scenes-research.md`
+Date: 2026-12-26 · Status: plan (M3.0, M3.0.1, M3.1a, M3.1b, M3.1c done) · Research: `docs/m3-scenes-research.md`
 
 This splits M3 into independently shippable slices with clear ownership, so each can be
 implemented/tested alone and parallelized across agents. Windows-only unless stated; Linux is
@@ -67,12 +67,48 @@ deferred (`docs/linux-status.md`).
   angles are radians (matching scene.json); only 2D z rotation/scale; animated textures do not
   apply the `.tex-json` spritesheet sequences (TEXS only).
 
-### M3.1c — Effects whitelist + particles subset
-- Built-in HLSL effects only: blend modes, scroll, tint/brightness, simple blur/opacity;
-  log skipped `effects[]` once per scene.
-- Particle subset: box/sphere emitter, lifetime/size/alpha/color/velocity, sprite renderer;
-  CPU or compute-driven; capped particle count.
-- Explicit non-goal: general WE shader/GLSL→HLSL translator (XL; see M3.2).
+### M3.1c — Effects whitelist + particles subset — DONE (0.15.0)
+- Effects (`c/win_scene.cpp`, `LayerEffect`, `fb_parse_layer_effects`): visible `effects[]` entries
+  matched by stock path/material/definition-name token: `tint` (`ui_editor_properties_color` rgb
+  multiplier), `opacity` (`ui_editor_properties_opacity`/`_alpha`), `brightness`
+  (`ui_editor_properties_brightness`), `scroll` (`ui_editor_properties_speed` vec2 default 0.2 0.2,
+  `ui_editor_properties_repeat` vec2 default 1 1 -> `uv' = uv*repeat + speed*time` after
+  sprite-frame mapping, wrap sampling: GPU wrap samplers / CPU wrapped bilinear indices; makes
+  the scene dynamic), `blur` (`ui_editor_properties_scale` vec2 default 1 1 -> radius
+  `round(scale*8)` px capped 64; separable running-sum box blur H+V over the single layer
+  rendered into a premultiplied full-canvas float scratch, then composited). Parameters read from
+  every pass's `constantshadervalues` (last pass wins; project effect-definition passes as
+  fallback). Hidden effects ignored silently; unsupported effects counted once per scene with
+  first names (`N unsupported effect(s) skipped (first: ...)`). GPU path: tint/opacity/brightness
+  in vertex color, scroll via affine UV + wrap samplers; blur scenes make `gpu_prepare` return -9
+  ("scene has blur effects; using the CPU compositor") so the host falls back once to CPU.
+- Particles (`LayerKind::Particle`, `ParticleSystem`): `particles/<file>.json` + `genericparticle`
+  material subset. Emitters: `boxrandom` (rate, origin, distancemin/max vec3, directions,
+  instantaneous burst) and `sphererandom` (distancemin/max scalar, radial speedmin/max).
+  Initializers: lifetimerandom, sizerandom, alpharandom, colorrandom (0-255 rgb), velocityrandom,
+  rotationrandom, angularvelocityrandom (min/max/exponent). Operators: movement (gravity,
+  exponential drag), alphafade (life shares), sizechange/alphachange/colorchange (starttime/
+  endtime shares). Material: one texture, optional overbright, blending translucent/additive/
+  normal, TEXS frames (sequence*multiplier or randomframe, equal frame sizes). flags 0 or 1
+  (world-space = ignore layer transform); children/trails/other features refused with a
+  diagnostic. Deterministic 1/60 s CPU simulation stored in the scene (seeded LCG, warmup
+  `starttime`, reset on backward time, >4 s jumps resync with 2 s history, maxcount capped 2000)
+  advanced identically by CPU compose and GPU draw (`fb_p_advance_to`); sprite size in scene
+  units through layer world matrix + parallax. CPU rasterizes premultiplied sprites; GPU appends
+  particle quads to the dynamic vertex buffer with additive (ONE/ONE) or premultiplied blend,
+  uploading particle texture images at prepare.
+- Fixtures: `we-scene` gains `particles/dust.json` (translucent, boxrandom, movement+alphafade),
+  `particles/sparks.json` (additive, sphererandom, movement+alphafade+sizechange) and `fx-gpu`
+  image layer (tint+opacity+scroll on checker); new loose `tests/fixtures/we-fx` +
+  `tools/make_fx_fixture.ps1` (tint+opacity exact pixels, brightness, scroll toggle, blur halo,
+  hidden effect ignored, unsupported `bloom` diagnostic).
+- Verified: `fb_win_scene_selftest` rc=0 (effects/blur/scroll pixel checks, dust present & moving
+  -72/-73, sparks present -74, we-fx -63..-71); `fb_win_scene_gpu_selftest` rc=0 (4 times x 2
+  cursors with particles + effects; compare tolerance: <=1% pixels >4 LSB, <=0.1% edge pixels
+  >16 LSB); live 2-monitor GPU smoke + screenshot showed dust, additive sparks and tinted/faded
+  checker, no GPU fallback warning; 55 VM tests, check/lint/build OK.
+- Non-goal kept: general WE shader/GLSL translator (M3.2). Not implemented: GPU blur, particle
+  trails/children/oscillate/turbulence/attract, texture masks on effects, effect timelines.
 
 ### M3.2 — Deep WE compatibility (separate go/no-go per item)
 - Stock WE shader/effect pipeline (needs a shader translator + user's WE `assets/` dir;
@@ -97,5 +133,6 @@ deferred (`docs/linux-status.md`).
    GPU-vs-CPU selftest (max diff 1 LSB) and live `scene` smoke.
 3. M3.1b spritesheets/timeline - **done (0.14.0)**: TEXS multi-image spritesheets, timeline
    keyframes (loop/single/mirror, easing/magic/linear, relative), host clock with pause reuse.
-4. Next: M3.1c effects whitelist + particles subset.
+4. M3.1c effects whitelist + particles subset - **done (0.15.0)**: tint/opacity/brightness/scroll/
+   blur effects with diagnostics; particle CPU subset shared by CPU and GPU presenters.
 5. M3.2 items only after M3.1 runs on real scenes and the gaps are measured.

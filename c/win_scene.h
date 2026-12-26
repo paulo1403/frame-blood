@@ -14,6 +14,13 @@
  *     mirror modes, wraploop, relative), and TEXS sprite-sheet frames (multi-image TEXB,
  *     corner + across + down frame vectors) when the material combo SPRITESHEET is 1;
  *     both sampled at the scene playback clock (fb_win_scene_set_time).
+ *   - M3.1c subset: effects whitelist by stock path/material/definition name (tint, opacity,
+ *     brightness, scroll, blur; parameters from passes[].constantshadervalues
+ *     ui_editor_properties_*; unsupported effects are reported once and skipped) and a CPU
+ *     particle system subset (boxrandom/sphererandom emitters, lifetime/size/alpha/color/
+ *     velocity/rotation initializers, movement/alphafade/sizechange/alphachange/colorchange
+ *     operators, genericparticle sprite renderer with additive/translucent blending and TEXS
+ *     sprite sheets); deterministic 1/60 s simulation driven by the scene clock.
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes
@@ -132,6 +139,8 @@ int32_t fb_win_scene_is_animated(const FbScene *scene);
  *   a headless D3D11 device, renders a small offscreen target at cursor (0,0), reads
  *   it back and compares against fb_win_scene_compose (returns 0 when within
  *   tolerance, negative otherwise). Used by tests; not needed on the hot path.
+ *   Scenes with a blur effect are refused by prepare (-9) so the host falls back to the
+ *   CPU compositor (only it implements blur in M3.1c).
  */
 int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, void *d3d_context,
                                  char *diag, size_t diag_len);

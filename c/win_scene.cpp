@@ -1029,7 +1029,89 @@ static bool fb_mat_finite(const Mat2 &m) {
            std::isfinite(m.tx) && std::isfinite(m.ty);
 }
 
-enum class LayerKind { Solid, Image };
+enum class LayerKind { Solid, Image, Particle };
+
+/* ---- M3.1c effect whitelist (native approximations, not WE shader parity) ----
+ * Built-in stock effect names recognised by path (effects/<kind>/effect.json) or by the
+ * project-local effect definition/material text. Parameters are read from every pass's
+ * constantshadervalues with the editor's ui_editor_properties_* uniforms. */
+enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4 };
+
+constexpr double kBlurPxPerScale = 8.0;
+constexpr int kMaxBlurRadiusPx = 64;
+
+struct LayerEffect {
+    EffectKind kind = EffectKind::Tint;
+    double r = 1.0, g = 1.0, b = 1.0;       /* Tint: color multiplier */
+    double alpha = 1.0;                     /* Opacity: alpha multiplier */
+    double brightness = 1.0;                /* Brightness: color multiplier */
+    double scroll_x = 0.2, scroll_y = 0.2;  /* Scroll: UV speed per second */
+    double repeat_x = 1.0, repeat_y = 1.0;  /* Scroll: UV repeat/scale */
+    double blur_x = 1.0, blur_y = 1.0;      /* Blur: radius = scale * kBlurPxPerScale */
+};
+
+/* ---- M3.1c particle subset (CPU simulation, native approximation) ---- */
+struct ParticleRange {
+    double lo = 0.0, hi = 0.0, exponent = 1.0;
+};
+struct ParticleVecRange {
+    double lo[3] = {0, 0, 0}, hi[3] = {0, 0, 0}, exponent = 1.0;
+};
+struct ParticleEmitter {
+    int shape = 0; /* 0 boxrandom, 1 sphererandom */
+    double rate = 5.0;
+    double origin[3] = {0, 0, 0};
+    double min[3] = {0, 0, 0}, max[3] = {0, 0, 0};
+    double directions[3] = {1, 1, 0};
+    double speed_min = 0.0, speed_max = 0.0;
+    int burst = 0;
+};
+struct ParticleSpawn {
+    ParticleRange life{1.0, 1.0, 1.0}, size{20.0, 20.0, 1.0}, alpha{1.0, 1.0, 1.0};
+    ParticleRange rotation{0.0, 0.0, 1.0}, spin{0.0, 0.0, 1.0};
+    ParticleVecRange color{{1, 1, 1}, {1, 1, 1}, 1.0};
+    ParticleVecRange velocity{{0, 0, 0}, {0, 0, 0}, 1.0};
+};
+struct ParticleOp {
+    enum Kind { Movement = 0, AlphaFade, SizeChange, AlphaChange, ColorChange };
+    Kind kind = Movement;
+    double gravity[3] = {0, 0, 0}, drag = 0.0;
+    double fade_in = 0.5, fade_out = 0.5;
+    double t0 = 0.0, t1 = 1.0;
+    double start = 1.0, end = 0.0;
+    double start3[3] = {1, 1, 1}, end3[3] = {1, 1, 1};
+};
+struct ParticleAlive {
+    double px = 0, py = 0, vx = 0, vy = 0;
+    double age = 0, life = 1;
+    double size = 20, alpha = 1;
+    double r = 1, g = 1, b = 1;
+    double rot = 0, spin = 0;
+    int rand_frame = 0;
+    bool alive = false;
+};
+struct ParticleSystem {
+    std::shared_ptr<Texture> tex;
+    int max = 100;
+    double warmup = 0.0;
+    bool additive = false;
+    bool opaque = false;
+    bool world_space = false;
+    bool animation_random = false;
+    double sequence_mult = 1.0;
+    double overbright = 1.0;
+    std::vector<ParticleEmitter> emitters;
+    ParticleSpawn spawn;
+    std::vector<ParticleOp> ops;
+
+    /* runtime (reset when scene time jumps backwards) */
+    bool started = false;
+    bool burst_done = false;
+    uint64_t rng = 0x243f6a8885a308d3ull;
+    double sim_time = 0.0;
+    std::vector<ParticleAlive> parts;
+    std::vector<double> emit_acc;
+};
 
 /* ---- M3.1b timeline animation (clean-room keyframe playback from scene.json) ---- */
 struct AnimKey {
@@ -1074,6 +1156,8 @@ struct Layer {
     bool skip = false;                     /* invalid transform detected at open */
     bool sprite = false;                   /* play texture TEXS frames (SPRITESHEET combo) */
     Timeline anim_origin, anim_scale, anim_angles, anim_color, anim_alpha, anim_brightness;
+    std::vector<LayerEffect> effects;      /* whitelisted visible effects, in list order */
+    std::shared_ptr<ParticleSystem> particle; /* M3.1c particle layer (kind == Particle) */
     std::shared_ptr<Texture> tex;
     Mat2 local;
     Mat2 world;
@@ -1099,12 +1183,14 @@ struct FbScene {
     double cam_mouse = kDefaultCameraParallaxMouseInfluence;
     std::vector<Layer> layers;
     std::vector<float> canvas; /* reusable scratch buffer (npix * 4 floats) */
+    std::vector<float> blur_a, blur_b; /* M3.1c blur-layer scratch (allocated only for blur scenes) */
     double smooth_x = 0.0, smooth_y = 0.0;
     bool have_smooth = false;
     double last_ms = 0.0;
     double anim_time = 0.0; /* M3.1b playback clock in seconds (timelines and sprite frames) */
     bool animated = false;  /* any timeline animation or sprite layer present (eval per frame) */
     bool dynamic = false;   /* plays with time: a sprite or a non-paused timeline (host presents) */
+    bool has_blur = false;  /* a layer uses the blur effect (CPU compositor; GPU prepare refuses) */
     std::vector<Layer> eval_layers; /* per-frame evaluated layers when animated */
     std::vector<int> order;         /* layer indices parent-before-child */
     FbGpu *gpu = nullptr; /* M3.1a D3D11 state, created lazily by fb_win_scene_gpu_prepare */
@@ -1472,6 +1558,648 @@ static int fb_sprite_frame_at(const Texture &tex, double time_s) {
     return pick;
 }
 
+static int fb_effect_kind_token(const std::string &text) {
+    std::string l;
+    l.reserve(text.size());
+    for (char ch : text) l.push_back((char)std::tolower((unsigned char)ch));
+    if (l.find("tint") != std::string::npos) return (int)EffectKind::Tint;
+    if (l.find("opacity") != std::string::npos) return (int)EffectKind::Opacity;
+    if (l.find("brightness") != std::string::npos) return (int)EffectKind::Brightness;
+    if (l.find("scroll") != std::string::npos) return (int)EffectKind::Scroll;
+    if (l.find("blur") != std::string::npos) return (int)EffectKind::Blur;
+    return -1;
+}
+
+/* Reads a numeric constant from the last pass that defines it (instance passes first, then
+ * the project-local effect definition's passes, then material defaults if present). */
+static bool fb_passes_const_num(const Json *passes, const char *key, double &out) {
+    if (!passes || passes->type != Json::Arr) return false;
+    for (int pi = (int)passes->a.size() - 1; pi >= 0; pi--) {
+        const Json &p = passes->a[(size_t)pi];
+        if (p.type != Json::Obj) continue;
+        const Json *cs = p.get("constantshadervalues");
+        if (!cs || cs->type != Json::Obj) continue;
+        const Json *v = cs->get(key);
+        if (!v) continue;
+        double s = 0.0;
+        if (fb_json_num(v, s) && std::isfinite(s)) {
+            out = s;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool fb_passes_const_vec(const Json *passes, const char *key, double *out, int n) {
+    if (!passes || passes->type != Json::Arr) return false;
+    for (int pi = (int)passes->a.size() - 1; pi >= 0; pi--) {
+        const Json &p = passes->a[(size_t)pi];
+        if (p.type != Json::Obj) continue;
+        const Json *cs = p.get("constantshadervalues");
+        if (!cs || cs->type != Json::Obj) continue;
+        const Json *v = cs->get(key);
+        if (!v) continue;
+        double s = 0.0;
+        if (fb_json_num(v, s) && std::isfinite(s)) {
+            for (int k = 0; k < n; k++) out[k] = s;
+            return true;
+        }
+        double t[4] = {0, 0, 0, 0};
+        int got = fb_json_vec(v, t, n);
+        if (got > 0) {
+            for (int k = 0; k < n; k++) out[k] = (k < got) ? t[k] : (n == 2 ? t[0] : 0.0);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool fb_load_json_vfs(const Vfs &vfs, const std::string &rel, Json &out) {
+    std::vector<uint8_t> bytes;
+    std::string err;
+    if (!fb_vfs_read(vfs, rel, bytes, err)) return false;
+    std::string jerr;
+    if (!fb_parse_json(bytes.data(), bytes.size(), out, jerr)) return false;
+    return out.type == Json::Obj;
+}
+
+static int fb_detect_effect_kind(const std::string &file, const Vfs &vfs) {
+    int k = fb_effect_kind_token(file);
+    if (k >= 0) return k;
+    Json def;
+    if (!fb_load_json_vfs(vfs, file, def)) return -1;
+    std::string nm;
+    if (def.get("name") && fb_json_str(def.get("name"), nm)) {
+        k = fb_effect_kind_token(nm);
+        if (k >= 0) return k;
+    }
+    const Json *passes = def.get("passes");
+    if (passes && passes->type == Json::Arr) {
+        for (const Json &p : passes->a) {
+            if (p.type != Json::Obj) continue;
+            std::string mat;
+            if (p.get("material") && fb_json_str(p.get("material"), mat)) {
+                k = fb_effect_kind_token(mat);
+                if (k >= 0) return k;
+            }
+            if (const Json *mats = p.get("materials"); mats && mats->type == Json::Arr) {
+                for (const Json &m : mats->a)
+                    if (fb_json_str(&m, mat)) {
+                        k = fb_effect_kind_token(mat);
+                        if (k >= 0) return k;
+                    }
+            }
+        }
+    }
+    return -1;
+}
+
+static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, const std::string &label, Layer &L,
+                                   std::vector<std::string> &unsupported, int &unsupported_n) {
+    if (!fx || fx->type != Json::Arr) return;
+    for (const Json &ef : fx->a) {
+        if (ef.type != Json::Obj) {
+            unsupported_n++;
+            continue;
+        }
+        bool visible = true;
+        if (ef.get("visible")) {
+            bool vb = true;
+            if (fb_json_bool(ef.get("visible"), vb)) visible = vb;
+        }
+        if (!visible) continue;
+        std::string file;
+        if (ef.get("file")) fb_json_str(ef.get("file"), file);
+        int kind = file.empty() ? -1 : fb_detect_effect_kind(file, vfs);
+        if (kind < 0) {
+            std::string name = file.empty() ? "(no file)" : file;
+            size_t slash = name.find_last_of('/');
+            if (slash != std::string::npos) name = name.substr(slash + 1);
+            if (name == "effect.json" && file.size() >= 8) {
+                std::string dir = file.substr(0, file.size() - 12);
+                size_t s2 = dir.find_last_of('/');
+                name = s2 != std::string::npos ? dir.substr(s2 + 1) : dir;
+            }
+            if (std::find(unsupported.begin(), unsupported.end(), name) == unsupported.end()) unsupported.push_back(name);
+            unsupported_n++;
+            continue;
+        }
+        const Json *inst_passes = ef.get("passes");
+        Json def;
+        const Json *def_passes = nullptr;
+        if (!file.empty() && fb_load_json_vfs(vfs, file, def)) def_passes = def.get("passes");
+        auto get_num = [&](const char *key, double fallback) {
+            double v = 0.0;
+            if (fb_passes_const_num(inst_passes, key, v)) return v;
+            if (fb_passes_const_num(def_passes, key, v)) return v;
+            return fallback;
+        };
+        auto get_vec = [&](const char *key, double *out, int n) {
+            if (fb_passes_const_vec(inst_passes, key, out, n)) return true;
+            if (fb_passes_const_vec(def_passes, key, out, n)) return true;
+            return false;
+        };
+        LayerEffect le;
+        le.kind = (EffectKind)kind;
+        switch (le.kind) {
+        case EffectKind::Tint: {
+            double c[3] = {1.0, 1.0, 1.0};
+            get_vec("ui_editor_properties_color", c, 3);
+            le.r = std::clamp(c[0], 0.0, 4.0);
+            le.g = std::clamp(c[1], 0.0, 4.0);
+            le.b = std::clamp(c[2], 0.0, 4.0);
+            break;
+        }
+        case EffectKind::Opacity: {
+            double a = get_num("ui_editor_properties_opacity", 1.0);
+            if (a == 1.0 && get_num("ui_editor_properties_alpha", 1.0) != 1.0)
+                a = get_num("ui_editor_properties_alpha", 1.0);
+            le.alpha = std::clamp(a, 0.0, 4.0);
+            break;
+        }
+        case EffectKind::Brightness: {
+            le.brightness = std::clamp(get_num("ui_editor_properties_brightness", 1.0), 0.0, 8.0);
+            break;
+        }
+        case EffectKind::Scroll: {
+            double sp[2] = {0.2, 0.2}, rp[2] = {1.0, 1.0};
+            get_vec("ui_editor_properties_speed", sp, 2);
+            get_vec("ui_editor_properties_repeat", rp, 2);
+            le.scroll_x = std::clamp(sp[0], -100.0, 100.0);
+            le.scroll_y = std::clamp(sp[1], -100.0, 100.0);
+            for (int k = 0; k < 2; k++) {
+                if (!std::isfinite(rp[k]) || std::fabs(rp[k]) < 1e-3) rp[k] = rp[k] < 0.0 ? -0.01 : 0.01;
+            }
+            le.repeat_x = std::clamp(rp[0], -100.0, 100.0);
+            le.repeat_y = std::clamp(rp[1], -100.0, 100.0);
+            break;
+        }
+        case EffectKind::Blur: {
+            double sc[2] = {1.0, 1.0};
+            get_vec("ui_editor_properties_scale", sc, 2);
+            le.blur_x = std::clamp(std::fabs(sc[0]), 0.0, 32.0);
+            le.blur_y = std::clamp(std::fabs(sc[1]), 0.0, 32.0);
+            break;
+        }
+        }
+        L.effects.push_back(le);
+    }
+}
+
+/* ---------------- M3.1c particle subset: parsing + CPU simulation ---------------- */
+
+static double fb_pj_num(const Json *o, const char *key, double fill) {
+    if (o && o->type == Json::Obj) {
+        const Json *v = o->get(key);
+        double x = fill;
+        if (v && fb_json_num(v, x) && std::isfinite(x)) return x;
+    }
+    return fill;
+}
+
+static void fb_pj_vec(const Json *o, const char *key, double *out, int n, const double *fill) {
+    for (int i = 0; i < n; i++) out[i] = fill ? fill[i] : 0.0;
+    if (!o || o->type != Json::Obj) return;
+    const Json *v = o->get(key);
+    if (!v) return;
+    double t[4] = {0, 0, 0, 0};
+    int got = fb_json_vec(v, t, n);
+    if (got > 0)
+        for (int i = 0; i < got && i < n; i++) out[i] = std::isfinite(t[i]) ? t[i] : out[i];
+}
+
+static double fb_prng(uint64_t &s) {
+    s = s * 6364136223846793005ull + 1442695040888963407ull;
+    return (double)(s >> 11) * (1.0 / 9007199254740992.0);
+}
+
+static double fb_prange(uint64_t &s, double lo, double hi, double exponent) {
+    double r = fb_prng(s);
+    if (exponent != 1.0 && exponent > 0.0) r = std::pow(r, exponent);
+    if (hi < lo) {
+        double t = lo;
+        lo = hi;
+        hi = t;
+    }
+    return lo + (hi - lo) * r;
+}
+
+static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const std::string &label,
+                       std::shared_ptr<ParticleSystem> &out, Diag &diag) {
+    auto refuse = [&](const std::string &why) {
+        diag.add("%s: particle layer skipped (%s)", label.c_str(), why.c_str());
+        return false;
+    };
+    std::string pfile;
+    if (obj && obj->get("particle")) fb_json_str(obj->get("particle"), pfile);
+    if (pfile.empty()) return refuse("no particle file");
+    std::vector<uint8_t> bytes;
+    std::string rerr;
+    if (!fb_vfs_read(vfs, pfile, bytes, rerr)) return refuse(rerr);
+    Json root;
+    std::string jerr;
+    if (!fb_parse_json(bytes.data(), bytes.size(), root, jerr) || root.type != Json::Obj) {
+        char b[160];
+        snprintf(b, sizeof(b), "bytes %zu, %s", bytes.size(), jerr.empty() ? "not an object" : jerr.c_str());
+        return refuse("particle file '" + pfile + "' is not valid JSON (" + b + ")");
+    }
+    auto ps = std::make_shared<ParticleSystem>();
+    double flags_d = fb_pj_num(&root, "flags", 0.0);
+    if (flags_d < 0.0 || flags_d != std::floor(flags_d) || ((int)flags_d & ~1) != 0)
+        return refuse("unsupported particle flags");
+    ps->world_space = ((int)flags_d & 1) != 0;
+    ps->max = (int)std::clamp(fb_pj_num(&root, "maxcount", 100.0), 0.0, 2000.0);
+    ps->warmup = std::clamp(fb_pj_num(&root, "starttime", 0.0), 0.0, 30.0);
+    std::string amode;
+    if (root.get("animationmode")) fb_json_str(root.get("animationmode"), amode);
+    if (amode.empty() || amode == "sequence") ps->animation_random = false;
+    else if (amode == "randomframe") ps->animation_random = true;
+    else return refuse("unsupported particle sprite animation mode '" + amode + "'");
+    ps->sequence_mult = std::clamp(fb_pj_num(&root, "sequencemultiplier", 1.0), 0.001, 1000.0);
+    if (const Json *ch = root.get("children"); ch && ch->type == Json::Arr && !ch->a.empty())
+        return refuse("child particle systems unsupported");
+    if (const Json *rd = root.get("renderer"); rd && rd->type == Json::Arr && !rd->a.empty()) {
+        for (const Json &r : rd->a) {
+            std::string nm, ori;
+            if (r.type == Json::Obj && r.get("name")) fb_json_str(r.get("name"), nm);
+            if (nm != "sprite") return refuse("particle renderer '" + (nm.empty() ? std::string("?") : nm) + "' unsupported");
+            if (r.type == Json::Obj && r.get("orientation")) fb_json_str(r.get("orientation"), ori);
+            if (!ori.empty() && ori != "screen") return refuse("particle sprite orientation unsupported");
+        }
+    }
+    const Json *ems = root.get("emitter");
+    if (!ems || ems->type != Json::Arr || ems->a.empty()) return refuse("particle system has no emitter");
+    if (ems->a.size() > 8) return refuse("too many particle emitters");
+    for (const Json &ej : ems->a) {
+        if (ej.type != Json::Obj) return refuse("bad emitter entry");
+        std::string nm;
+        if (ej.get("name")) fb_json_str(ej.get("name"), nm);
+        ParticleEmitter em;
+        if (nm == "boxrandom") em.shape = 0;
+        else if (nm == "sphererandom") em.shape = 1;
+        else return refuse("emitter '" + nm + "' unsupported");
+        if (fb_pj_num(&ej, "flags", 0.0) != 0.0 || fb_pj_num(&ej, "duration", 0.0) != 0.0)
+            return refuse("emitter flags/duration unsupported");
+        em.rate = std::clamp(fb_pj_num(&ej, "rate", 5.0), 0.0, 100000.0);
+        em.burst = (int)std::clamp(fb_pj_num(&ej, "instantaneous", 0.0), 0.0, 10000.0);
+        double z3[3] = {0, 0, 0};
+        fb_pj_vec(&ej, "origin", em.origin, 3, z3);
+        double dirfill[3] = {1, 1, 0};
+        fb_pj_vec(&ej, "directions", em.directions, 3, dirfill);
+        if (em.shape == 0) {
+            double mn[3] = {0, 0, 0}, mx[3] = {256, 256, 256};
+            fb_pj_vec(&ej, "distancemin", em.min, 3, mn);
+            fb_pj_vec(&ej, "distancemax", em.max, 3, mx);
+            for (int a = 0; a < 3; a++) {
+                em.min[a] = std::max(0.0, em.min[a]);
+                em.max[a] = std::max(em.min[a], em.max[a]);
+            }
+            em.speed_min = em.speed_max = 0.0;
+        } else {
+            double dmin = std::max(0.0, fb_pj_num(&ej, "distancemin", 0.0));
+            double dmax = std::max(dmin, fb_pj_num(&ej, "distancemax", 256.0));
+            em.min[0] = em.min[1] = dmin;
+            em.max[0] = em.max[1] = dmax;
+            em.speed_min = fb_pj_num(&ej, "speedmin", 0.0);
+            em.speed_max = std::max(em.speed_min, fb_pj_num(&ej, "speedmax", 0.0));
+        }
+        ps->emitters.push_back(em);
+    }
+    if (const Json *inits = root.get("initializer"); inits && inits->type == Json::Arr) {
+        for (const Json &ij : inits->a) {
+            if (ij.type != Json::Obj) continue;
+            std::string nm;
+            if (ij.get("name")) fb_json_str(ij.get("name"), nm);
+            double ex = std::clamp(fb_pj_num(&ij, "exponent", 1.0), 0.01, 100.0);
+            if (nm == "lifetimerandom") {
+                double lo = fb_pj_num(&ij, "min", 1.0), hi = fb_pj_num(&ij, "max", 1.0);
+                if (hi < lo) std::swap(lo, hi);
+                ps->spawn.life = {std::clamp(lo, 0.001, 600.0), std::clamp(hi, 0.001, 600.0), ex};
+            } else if (nm == "sizerandom") {
+                ps->spawn.size = {fb_pj_num(&ij, "min", 20.0), fb_pj_num(&ij, "max", 20.0), ex};
+            } else if (nm == "alpharandom") {
+                ps->spawn.alpha = {fb_pj_num(&ij, "min", 1.0), fb_pj_num(&ij, "max", 1.0), ex};
+            } else if (nm == "rotationrandom" || nm == "angularvelocityrandom") {
+                double z3[3] = {0, 0, 0};
+                ParticleVecRange r{{0, 0, 0}, {0, 0, 0}, ex};
+                fb_pj_vec(&ij, "min", r.lo, 3, z3);
+                fb_pj_vec(&ij, "max", r.hi, 3, z3);
+                if (nm == "rotationrandom") ps->spawn.rotation = {r.lo[0], r.hi[0], ex};
+                else ps->spawn.spin = {r.lo[0], r.hi[0], ex};
+            } else if (nm == "colorrandom") {
+                double c255[3] = {255, 255, 255};
+                ParticleVecRange r{{1, 1, 1}, {1, 1, 1}, ex};
+                fb_pj_vec(&ij, "min", r.lo, 3, c255);
+                fb_pj_vec(&ij, "max", r.hi, 3, c255);
+                for (int k = 0; k < 3; k++) {
+                    r.lo[k] = std::clamp(r.lo[k] / 255.0, 0.0, 1.0);
+                    r.hi[k] = std::clamp(r.hi[k] / 255.0, 0.0, 1.0);
+                }
+                ps->spawn.color = r;
+            } else if (nm == "velocityrandom") {
+                double z3[3] = {0, 0, 0};
+                ParticleVecRange r{{0, 0, 0}, {0, 0, 0}, ex};
+                fb_pj_vec(&ij, "min", r.lo, 3, z3);
+                fb_pj_vec(&ij, "max", r.hi, 3, z3);
+                ps->spawn.velocity = r;
+            } else {
+                return refuse("particle initializer '" + nm + "' unsupported");
+            }
+        }
+    }
+    if (const Json *ops = root.get("operator"); ops && ops->type == Json::Arr) {
+        for (const Json &oj : ops->a) {
+            if (oj.type != Json::Obj) continue;
+            std::string nm;
+            if (oj.get("name")) fb_json_str(oj.get("name"), nm);
+            ParticleOp op;
+            if (nm == "movement") {
+                op.kind = ParticleOp::Movement;
+                double z3[3] = {0, 0, 0};
+                fb_pj_vec(&oj, "gravity", op.gravity, 3, z3);
+                op.drag = std::max(0.0, fb_pj_num(&oj, "drag", 0.0));
+            } else if (nm == "alphafade") {
+                op.kind = ParticleOp::AlphaFade;
+                op.fade_in = std::clamp(fb_pj_num(&oj, "fadeintime", 0.5), 0.0, 1.0);
+                op.fade_out = std::clamp(fb_pj_num(&oj, "fadeouttime", 0.5), 0.0, 1.0);
+            } else if (nm == "sizechange" || nm == "alphachange") {
+                op.kind = nm == "sizechange" ? ParticleOp::SizeChange : ParticleOp::AlphaChange;
+                op.t0 = fb_pj_num(&oj, "starttime", 0.0);
+                op.t1 = fb_pj_num(&oj, "endtime", 1.0);
+                op.start = fb_pj_num(&oj, "startvalue", 1.0);
+                op.end = fb_pj_num(&oj, "endvalue", 0.0);
+            } else if (nm == "colorchange") {
+                op.kind = ParticleOp::ColorChange;
+                op.t0 = fb_pj_num(&oj, "starttime", 0.0);
+                op.t1 = fb_pj_num(&oj, "endtime", 1.0);
+                double one[3] = {1, 1, 1};
+                fb_pj_vec(&oj, "startvalue", op.start3, 3, one);
+                fb_pj_vec(&oj, "endvalue", op.end3, 3, one);
+            } else {
+                return refuse("particle operator '" + nm + "' unsupported");
+            }
+            ps->ops.push_back(op);
+        }
+    }
+    std::string matfile;
+    if (root.get("material")) fb_json_str(root.get("material"), matfile);
+    if (matfile.empty()) return refuse("no particle material");
+    std::vector<uint8_t> mb;
+    std::string me;
+    if (!fb_vfs_read(vfs, matfile, mb, me)) return refuse(me);
+    Json mat;
+    std::string mjerr;
+    if (!fb_parse_json(mb.data(), mb.size(), mat, mjerr) || mat.type != Json::Obj)
+        return refuse("particle material is not valid JSON");
+    const Json *passes = mat.get("passes");
+    if (!passes || passes->type != Json::Arr || passes->a.empty() || passes->a[0].type != Json::Obj)
+        return refuse("particle material has no pass");
+    const Json &p0 = passes->a[0];
+    std::string shader;
+    if (p0.get("shader")) fb_json_str(p0.get("shader"), shader);
+    if (!shader.empty() && shader != "genericparticle")
+        return refuse("particle shader '" + shader + "' unsupported");
+    if (const Json *combos = p0.get("combos"); combos && combos->type == Json::Obj) {
+        for (const auto &kv : combos->o) {
+            double cv = 0.0;
+            if (fb_json_num(&kv.second, cv) && cv != 0.0)
+                return refuse("particle shader combo '" + kv.first + "' unsupported");
+        }
+    }
+    std::string blending = "translucent";
+    if (p0.get("blending")) fb_json_str(p0.get("blending"), blending);
+    if (blending == "translucent" || blending.empty()) {
+        ps->additive = false;
+    } else if (blending == "additive") {
+        ps->additive = true;
+    } else if (blending == "normal" || blending == "disabled" || blending == "opaque") {
+        ps->additive = false;
+        ps->opaque = true;
+    } else {
+        return refuse("particle blending '" + blending + "' unsupported");
+    }
+    if (const Json *cs = p0.get("constantshadervalues"); cs && cs->type == Json::Obj) {
+        for (const auto &kv : cs->o) {
+            if (kv.first == "ui_editor_properties_overbright") {
+                double ob = 1.0;
+                if (fb_json_num(&kv.second, ob) && std::isfinite(ob)) ps->overbright = std::clamp(ob, 0.0, 100.0);
+            } else {
+                return refuse("particle material constant '" + kv.first + "' unsupported");
+            }
+        }
+    }
+    std::string tex_raw;
+    const Json *textures = p0.get("textures");
+    if (textures && textures->type == Json::Arr && !textures->a.empty()) {
+        const Json *t0 = fb_dyn_value(&textures->a[0]);
+        if (t0 && t0->type == Json::Str) tex_raw = t0->s;
+    }
+    if (tex_raw.empty() || tex_raw.rfind("_rt_", 0) == 0) return refuse("particle material needs one texture");
+    std::string terr;
+    ps->tex = fb_load_texture(cache, tex_raw, matfile, terr);
+    if (!ps->tex) return refuse(terr);
+    if (!ps->tex->frames.empty()) {
+        const TexFrame &f0 = ps->tex->frames[0];
+        for (const TexFrame &f : ps->tex->frames) {
+            if (std::fabs(f.ax - f0.ax) > 1e-6 || std::fabs(f.ay - f0.ay) > 1e-6 || std::fabs(f.bx - f0.bx) > 1e-6 ||
+                std::fabs(f.by - f0.by) > 1e-6)
+                return refuse("animated particle sprites need equal frame sizes");
+        }
+    }
+    out = ps;
+    return true;
+}
+
+static bool fb_p_spawn_one(ParticleSystem &ps, int ei) {
+    int slot = -1;
+    for (int i = 0; i < (int)ps.parts.size(); i++) {
+        if (!ps.parts[(size_t)i].alive) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) return false;
+    const ParticleEmitter &em = ps.emitters[(size_t)ei];
+    ParticleAlive pt;
+    pt.alive = true;
+    if (em.shape == 0) {
+        double r1 = fb_prange(ps.rng, em.min[0], em.max[0], 1.0);
+        double r2 = fb_prange(ps.rng, em.min[1], em.max[1], 1.0);
+        if (fb_prng(ps.rng) < 0.5) r1 = -r1;
+        if (fb_prng(ps.rng) < 0.5) r2 = -r2;
+        pt.px = em.origin[0] + r1 * em.directions[0];
+        pt.py = em.origin[1] + r2 * em.directions[1];
+    } else {
+        double ang = fb_prng(ps.rng) * 6.28318530717958647692;
+        double rad = fb_prange(ps.rng, em.min[0], em.max[0], 1.0);
+        pt.px = em.origin[0] + std::cos(ang) * rad * em.directions[0];
+        pt.py = em.origin[1] + std::sin(ang) * rad * em.directions[1];
+        if (em.speed_max > 0.0) {
+            double sp = fb_prange(ps.rng, em.speed_min, em.speed_max, 1.0);
+            pt.vx += std::cos(ang) * sp;
+            pt.vy += std::sin(ang) * sp;
+        }
+    }
+    pt.vx += fb_prange(ps.rng, ps.spawn.velocity.lo[0], ps.spawn.velocity.hi[0], ps.spawn.velocity.exponent);
+    pt.vy += fb_prange(ps.rng, ps.spawn.velocity.lo[1], ps.spawn.velocity.hi[1], ps.spawn.velocity.exponent);
+    pt.life = std::clamp(fb_prange(ps.rng, ps.spawn.life.lo, ps.spawn.life.hi, ps.spawn.life.exponent), 0.001, 600.0);
+    pt.age = 0.0;
+    pt.size = std::max(0.0, fb_prange(ps.rng, ps.spawn.size.lo, ps.spawn.size.hi, ps.spawn.size.exponent));
+    pt.alpha = std::clamp(fb_prange(ps.rng, ps.spawn.alpha.lo, ps.spawn.alpha.hi, ps.spawn.alpha.exponent), 0.0, 1.0);
+    pt.r = std::clamp(fb_prange(ps.rng, ps.spawn.color.lo[0], ps.spawn.color.hi[0], ps.spawn.color.exponent), 0.0, 1.0);
+    pt.g = std::clamp(fb_prange(ps.rng, ps.spawn.color.lo[1], ps.spawn.color.hi[1], ps.spawn.color.exponent), 0.0, 1.0);
+    pt.b = std::clamp(fb_prange(ps.rng, ps.spawn.color.lo[2], ps.spawn.color.hi[2], ps.spawn.color.exponent), 0.0, 1.0);
+    pt.rot = fb_prange(ps.rng, ps.spawn.rotation.lo, ps.spawn.rotation.hi, ps.spawn.rotation.exponent);
+    pt.spin = fb_prange(ps.rng, ps.spawn.spin.lo, ps.spawn.spin.hi, ps.spawn.spin.exponent);
+    if (ps.tex && !ps.tex->frames.empty())
+        pt.rand_frame = (int)(fb_prng(ps.rng) * (double)ps.tex->frames.size()) % (int)ps.tex->frames.size();
+    ps.parts[(size_t)slot] = pt;
+    return true;
+}
+
+static void fb_p_reset(ParticleSystem &ps) {
+    ps.started = false;
+    ps.burst_done = false;
+    ps.rng = 0x243f6a8885a308d3ull;
+    ps.sim_time = 0.0;
+    ps.parts.assign((size_t)std::max(0, ps.max), ParticleAlive{});
+    ps.emit_acc.assign(ps.emitters.size(), 0.0);
+}
+
+static void fb_p_step(ParticleSystem &ps, double dt) {
+    if (!ps.burst_done) {
+        for (size_t e = 0; e < ps.emitters.size(); e++) {
+            for (int k = 0; k < ps.emitters[e].burst; k++) {
+                if (!fb_p_spawn_one(ps, (int)e)) break;
+            }
+        }
+        ps.burst_done = true;
+    }
+    if (dt > 0.0) {
+        for (size_t e = 0; e < ps.emitters.size(); e++) {
+            const double rate = ps.emitters[e].rate;
+            if (rate <= 0.0) continue;
+            ps.emit_acc[e] += rate * dt;
+            int guard = 0;
+            while (ps.emit_acc[e] >= 1.0 && guard < 256) {
+                ps.emit_acc[e] -= 1.0;
+                guard++;
+                if (!fb_p_spawn_one(ps, (int)e)) break;
+            }
+            if (ps.emit_acc[e] >= 1.0) ps.emit_acc[e] = 0.0;
+        }
+        for (ParticleAlive &pt : ps.parts) {
+            if (!pt.alive) continue;
+            pt.age += dt;
+            if (pt.age >= pt.life) {
+                pt.alive = false;
+                continue;
+            }
+            for (const ParticleOp &op : ps.ops) {
+                if (op.kind != ParticleOp::Movement) continue;
+                pt.vx += op.gravity[0] * dt;
+                pt.vy += op.gravity[1] * dt;
+                if (op.drag > 0.0) {
+                    const double damp = std::exp(-op.drag * dt);
+                    pt.vx *= damp;
+                    pt.vy *= damp;
+                }
+            }
+            pt.px += pt.vx * dt;
+            pt.py += pt.vy * dt;
+        }
+    }
+}
+
+/* Advances the deterministic simulation to scene time `target` (seconds). Steps are 1/60 s;
+ * time going backwards resets and replays. */
+static void fb_p_advance_to(ParticleSystem &ps, double target) {
+    if (!std::isfinite(target) || target < 0.0) target = 0.0;
+    const double step = 1.0 / 60.0;
+    if (!ps.started || target < ps.sim_time - 1e-9) {
+        fb_p_reset(ps);
+        int warm = (int)std::ceil(ps.warmup / step);
+        for (int i = 0; i < warm; i++) fb_p_step(ps, step);
+        ps.started = true;
+        ps.sim_time = 0.0;
+    }
+    double todo = target - ps.sim_time;
+    if (todo <= 1e-9) return;
+    /* ponytail: a jump longer than 4 s resyncs with 2 s of history instead of replaying it. */
+    if (todo > 4.0) {
+        fb_p_reset(ps);
+        int warm = (int)std::ceil(ps.warmup / step);
+        for (int i = 0; i < warm; i++) fb_p_step(ps, step);
+        ps.started = true;
+        ps.sim_time = target - 2.0;
+        todo = 2.0;
+    }
+    int steps = std::clamp((int)std::ceil(todo / step), 1, 480);
+    const double dt = todo / steps;
+    for (int i = 0; i < steps; i++) fb_p_step(ps, dt);
+    ps.sim_time = target;
+}
+
+struct ParticleLook {
+    double size = 1.0, alpha = 1.0, r = 1.0, g = 1.0, b = 1.0, rot = 0.0;
+    int frame = 0;
+};
+
+static void fb_p_look(const ParticleSystem &ps, const ParticleAlive &pt, ParticleLook &out) {
+    const double u = pt.life > 0.0 ? std::clamp(pt.age / pt.life, 0.0, 1.0) : 0.0;
+    out.size = pt.size;
+    out.alpha = pt.alpha;
+    out.r = pt.r;
+    out.g = pt.g;
+    out.b = pt.b;
+    out.rot = pt.rot + pt.spin * pt.age;
+    for (const ParticleOp &op : ps.ops) {
+        switch (op.kind) {
+        case ParticleOp::AlphaFade: {
+            double fi = op.fade_in > 0.0 ? std::min(1.0, u / op.fade_in) : 1.0;
+            double fo = op.fade_out > 0.0 ? std::min(1.0, (1.0 - u) / op.fade_out) : 1.0;
+            out.alpha *= fi * fo;
+            break;
+        }
+        case ParticleOp::SizeChange: {
+            double t = op.t1 > op.t0 ? std::clamp((u - op.t0) / (op.t1 - op.t0), 0.0, 1.0)
+                                     : (u >= op.t0 ? 1.0 : 0.0);
+            out.size *= op.start + (op.end - op.start) * t;
+            break;
+        }
+        case ParticleOp::AlphaChange: {
+            double t = op.t1 > op.t0 ? std::clamp((u - op.t0) / (op.t1 - op.t0), 0.0, 1.0)
+                                     : (u >= op.t0 ? 1.0 : 0.0);
+            out.alpha *= op.start + (op.end - op.start) * t;
+            break;
+        }
+        case ParticleOp::ColorChange: {
+            double t = op.t1 > op.t0 ? std::clamp((u - op.t0) / (op.t1 - op.t0), 0.0, 1.0)
+                                     : (u >= op.t0 ? 1.0 : 0.0);
+            out.r *= op.start3[0] + (op.end3[0] - op.start3[0]) * t;
+            out.g *= op.start3[1] + (op.end3[1] - op.start3[1]) * t;
+            out.b *= op.start3[2] + (op.end3[2] - op.start3[2]) * t;
+            break;
+        }
+        default: break;
+        }
+    }
+    out.alpha = std::clamp(out.alpha, 0.0, 1.0);
+    out.r = std::clamp(out.r * ps.overbright, 0.0, 1.0);
+    out.g = std::clamp(out.g * ps.overbright, 0.0, 1.0);
+    out.b = std::clamp(out.b * ps.overbright, 0.0, 1.0);
+    out.frame = 0;
+    if (ps.tex && !ps.tex->frames.empty()) {
+        int n = (int)ps.tex->frames.size();
+        if (ps.animation_random) {
+            out.frame = std::clamp(pt.rand_frame, 0, n - 1);
+        } else {
+            int f = (int)std::floor(u * ps.sequence_mult * (double)n);
+            out.frame = ((f % n) + n) % n;
+        }
+    }
+}
+
 static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
     Vfs vfs;
     int err_code = 0;
@@ -1548,6 +2276,8 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
     sc.cam_mouse = cam_mouse;
 
     std::vector<Layer> layers;
+    std::vector<std::string> unsupported_fx;
+    int unsupported_fx_n = 0;
     TexCache cache;
     cache.vfs = &vfs;
     int script_bound = 0;
@@ -1690,9 +2420,6 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             bool has_text = obj.get("text") != nullptr;
             const Json *soundv = obj.get("sound");
             bool has_sound = soundv && soundv->type == Json::Arr && !soundv->a.empty();
-            const Json *fx = obj.get("effects");
-            size_t fx_n = (fx && fx->type == Json::Arr) ? fx->a.size() : 0;
-
             Layer L;
             L.label = label;
             L.lx = origin[0];
@@ -1854,7 +2581,13 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             } else if (copybg) {
                 diag.add("%s: copybackground layer skipped (unsupported)", label.c_str());
             } else if (!particle.empty()) {
-                diag.add("%s: particle layer skipped (unsupported in M3.0)", label.c_str());
+                std::shared_ptr<ParticleSystem> ps;
+                if (!fb_p_parse(vfs, cache, &obj, label, ps, diag)) continue;
+                L.kind = LayerKind::Particle;
+                L.particle = ps;
+                L.w = 1.0;
+                L.h = 1.0;
+                added = true;
             } else if (has_text) {
                 diag.add("%s: text layer skipped (unsupported)", label.c_str());
             } else if (!light.empty()) {
@@ -1873,7 +2606,6 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                 if (fb_json_num(cbm, m) && std::fabs(m) > 1e-9)
                     diag.add("%s: colorBlendMode %g rendered as normal blending", label.c_str(), m);
             }
-            if (fx_n > 0) diag.add("%s: %zu effect(s) skipped (not supported in M3.0)", label.c_str(), fx_n);
             if (L.w <= 0 || L.h <= 0) {
                 diag.add("%s: non-positive size; layer skipped", label.c_str());
                 continue;
@@ -1907,10 +2639,20 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             parse_prop_anim("color", L.anim_color, 3);
             parse_prop_anim("alpha", L.anim_alpha, 1);
             parse_prop_anim("brightness", L.anim_brightness, 1);
+            fb_parse_layer_effects(obj.get("effects"), vfs, label, L, unsupported_fx, unsupported_fx_n);
             layers.push_back(std::move(L));
         }
     }
     if (script_bound > 0) diag.add("%d script-bound value(s) rendered at their default values", script_bound);
+    if (unsupported_fx_n > 0) {
+        std::string names;
+        for (size_t i = 0; i < unsupported_fx.size() && i < 4; i++) {
+            if (i) names += ", ";
+            names += unsupported_fx[i];
+        }
+        if (unsupported_fx.size() > 4) names += ", ...";
+        diag.add("%d unsupported effect(s) skipped (first: %s)", unsupported_fx_n, names.c_str());
+    }
 
     /* id -> layer index (first wins) */
     std::map<long long, int> ids;
@@ -1996,6 +2738,9 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
     sc.anim_time = 0.0;
     sc.animated = false;
     sc.dynamic = false;
+    sc.has_blur = false;
+    sc.blur_a.clear();
+    sc.blur_b.clear();
     for (const Layer &L : sc.layers) {
         if (L.skip) continue;
         auto playing = [](const Timeline &tl) { return tl.any() && !tl.paused; };
@@ -2004,7 +2749,14 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
         bool has_playing = playing(L.anim_origin) || playing(L.anim_scale) || playing(L.anim_angles) ||
                            playing(L.anim_color) || playing(L.anim_alpha) || playing(L.anim_brightness);
         if (L.sprite || has_tl) sc.animated = true;
-        if (L.sprite || has_playing) sc.dynamic = true;
+        bool has_scroll = false, has_blur = false;
+        for (const LayerEffect &ef : L.effects) {
+            if (ef.kind == EffectKind::Scroll && (std::fabs(ef.scroll_x) > 1e-9 || std::fabs(ef.scroll_y) > 1e-9))
+                has_scroll = true;
+            if (ef.kind == EffectKind::Blur && (ef.blur_x > 1e-9 || ef.blur_y > 1e-9)) has_blur = true;
+        }
+        if (L.sprite || has_playing || has_scroll) sc.dynamic = true;
+        if (has_blur) sc.has_blur = true;
     }
     sc.eval_layers.clear();
     return 0;
@@ -2107,6 +2859,101 @@ static void fb_parallax_offset(const FbScene &sc, const Layer &L, double cx, dou
     oy = -std::clamp(L.parallax_y * amp * cy, -kMaxParallaxOffsetUnits, kMaxParallaxOffsetUnits);
 }
 
+/* Effective per-layer look: timeline state is already in L; effects fold into color/alpha
+ * multipliers, a UV scroll affine (applied after sprite-frame mapping) and blur radii. */
+struct LayerLook {
+    double tint_r = 1.0, tint_g = 1.0, tint_b = 1.0;
+    double alpha_mul = 1.0;
+    bool has_scroll = false;
+    double u_scale = 1.0, u_add = 0.0, v_scale = 1.0, v_add = 0.0;
+    bool has_blur = false;
+    double blur_x = 0.0, blur_y = 0.0;
+};
+
+static void fb_layer_look(const Layer &L, double t, LayerLook &lk) {
+    for (const LayerEffect &ef : L.effects) {
+        switch (ef.kind) {
+        case EffectKind::Tint:
+            lk.tint_r *= ef.r;
+            lk.tint_g *= ef.g;
+            lk.tint_b *= ef.b;
+            break;
+        case EffectKind::Opacity:
+            lk.alpha_mul *= ef.alpha;
+            break;
+        case EffectKind::Brightness:
+            lk.tint_r *= ef.brightness;
+            lk.tint_g *= ef.brightness;
+            lk.tint_b *= ef.brightness;
+            break;
+        case EffectKind::Scroll: {
+            double ns = lk.u_scale * ef.repeat_x;
+            double na = lk.u_add * ef.repeat_x + ef.scroll_x * t;
+            lk.u_scale = ns;
+            lk.u_add = na;
+            ns = lk.v_scale * ef.repeat_y;
+            na = lk.v_add * ef.repeat_y + ef.scroll_y * t;
+            lk.v_scale = ns;
+            lk.v_add = na;
+            lk.has_scroll = true;
+            break;
+        }
+        case EffectKind::Blur:
+            lk.has_blur = true;
+            lk.blur_x = ef.blur_x;
+            lk.blur_y = ef.blur_y;
+            break;
+        }
+    }
+}
+
+/* Running-sum box blur (clamped edges) on premultiplied float RGBA canvas. */
+static void fb_box_blur_h(const float *src, float *dst, int w, int h, int r) {
+    if (r <= 0) {
+        memcpy(dst, src, (size_t)w * (size_t)h * 4 * sizeof(float));
+        return;
+    }
+    const double inv = 1.0 / (double)(2 * r + 1);
+    for (int y = 0; y < h; y++) {
+        const float *srow = src + (size_t)y * (size_t)w * 4;
+        float *drow = dst + (size_t)y * (size_t)w * 4;
+        double sum[4] = {0, 0, 0, 0};
+        for (int k = -r; k <= r; k++) {
+            int c = std::clamp(k, 0, w - 1);
+            for (int ch = 0; ch < 4; ch++) sum[ch] += srow[(size_t)c * 4 + ch];
+        }
+        for (int x = 0; x < w; x++) {
+            for (int ch = 0; ch < 4; ch++) drow[(size_t)x * 4 + ch] = (float)(sum[ch] * inv);
+            int add = std::min(x + r + 1, w - 1), sub = std::max(x - r, 0);
+            for (int ch = 0; ch < 4; ch++) sum[ch] += srow[(size_t)add * 4 + ch] - srow[(size_t)sub * 4 + ch];
+        }
+    }
+}
+
+static void fb_box_blur_v(const float *src, float *dst, int w, int h, int r) {
+    if (r <= 0) {
+        memcpy(dst, src, (size_t)w * (size_t)h * 4 * sizeof(float));
+        return;
+    }
+    const double inv = 1.0 / (double)(2 * r + 1);
+    for (int x = 0; x < w; x++) {
+        double sum[4] = {0, 0, 0, 0};
+        for (int k = -r; k <= r; k++) {
+            int c = std::clamp(k, 0, h - 1);
+            const float *p = src + ((size_t)c * (size_t)w + (size_t)x) * 4;
+            for (int ch = 0; ch < 4; ch++) sum[ch] += p[ch];
+        }
+        for (int y = 0; y < h; y++) {
+            float *d = dst + ((size_t)y * (size_t)w + (size_t)x) * 4;
+            for (int ch = 0; ch < 4; ch++) d[ch] = (float)(sum[ch] * inv);
+            int add = std::min(y + r + 1, h - 1), sub = std::max(y - r, 0);
+            const float *pa = src + ((size_t)add * (size_t)w + (size_t)x) * 4;
+            const float *ps = src + ((size_t)sub * (size_t)w + (size_t)x) * 4;
+            for (int ch = 0; ch < 4; ch++) sum[ch] += pa[ch] - ps[ch];
+        }
+    }
+}
+
 /* Composites cached layers over the clear color, premultiplied source-over. */
 static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out, int ow, int oh) {
     if (!out || ow <= 0 || oh <= 0) return -1;
@@ -2151,9 +2998,9 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
 
     fb_build_eval(sc);
     const std::vector<Layer> &layers_now = sc.animated ? sc.eval_layers : sc.layers;
-    for (const Layer &L : layers_now) {
-        if (L.skip) continue;
-        if (L.w <= 0 || L.h <= 0) continue;
+
+    /* Rasterizes one layer (quad, sprite frame, tint/alpha, scroll) over dst_canvas. */
+    auto raster_layer = [&](const Layer &L, float *dst_canvas, const LayerLook &look) {
         /* Cursor parallax: shift the composed world translation for layers with a non-zero
          * parallaxDepth; layers without it (0, 0) never move. */
         double off_x = 0.0, off_y = 0.0;
@@ -2161,9 +3008,9 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
         Mat2 W = L.world;
         W.tx += off_x;
         W.ty += off_y;
-        if (!fb_mat_finite(W)) continue;
+        if (!fb_mat_finite(W)) return;
         const double det = W.a * W.d - W.b * W.c;
-        if (!std::isfinite(det) || std::fabs(det) < 1e-12) continue;
+        if (!std::isfinite(det) || std::fabs(det) < 1e-12) return;
         const double hw = L.w * 0.5, hh = L.h * 0.5;
         const double cdx[4] = {-hw, hw, hw, -hw};
         const double cdy[4] = {-hh, -hh, hh, hh};
@@ -2180,12 +3027,12 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
         }
         double fx0 = std::floor(minx) - 1.0, fx1 = std::ceil(maxx) + 1.0;
         double fy0 = std::floor(miny) - 1.0, fy1 = std::ceil(maxy) + 1.0;
-        if (!(fx1 > 0) || !(fy1 > 0) || !(fx0 < ow) || !(fy0 < oh)) continue;
+        if (!(fx1 > 0) || !(fy1 > 0) || !(fx0 < ow) || !(fy0 < oh)) return;
         int x0 = (int)std::max(0.0, fx0);
         int x1 = (int)std::min((double)ow, fx1);
         int y0 = (int)std::max(0.0, fy0);
         int y1 = (int)std::min((double)oh, fy1);
-        if (x0 >= x1 || y0 >= y1) continue;
+        if (x0 >= x1 || y0 >= y1) return;
 
         const double inv_det = 1.0 / det;
         const double ia = W.d * inv_det, ib = -W.b * inv_det;
@@ -2194,7 +3041,7 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
         const double ity = -(ic * W.tx + id * W.ty);
         const bool solid = (L.kind == LayerKind::Solid);
         const Texture *tex = solid ? nullptr : L.tex.get();
-        if (!solid && (!tex || tex->w <= 0 || tex->h <= 0)) continue;
+        if (!solid && (!tex || tex->w <= 0 || tex->h <= 0)) return;
         int img_idx = 0;
         double sp_u0 = 0.0, sp_v0 = 0.0, sp_ax = 1.0, sp_ay = 0.0, sp_bx = 0.0, sp_by = 1.0;
         if (!solid && L.sprite && !tex->frames.empty()) {
@@ -2214,16 +3061,17 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
         }
         const int tw = solid ? 0 : tex->image_w(img_idx), th = solid ? 0 : tex->image_h(img_idx);
         const uint8_t *trgba = solid ? nullptr : tex->image_rgba(img_idx);
-        if (!solid && (!trgba || tw <= 0 || th <= 0)) continue;
+        if (!solid && (!trgba || tw <= 0 || th <= 0)) return;
         const bool nearest = solid ? true : tex->nearest;
         const double br = std::clamp(L.brightness, 0.0, 1.0);
-        const double cr = std::clamp(L.cr * br, 0.0, 1.0), cg = std::clamp(L.cg * br, 0.0, 1.0),
-                     cb = std::clamp(L.cb * br, 0.0, 1.0);
-        const double la = std::clamp(L.alpha, 0.0, 1.0);
+        const double cr = std::clamp(L.cr * br * look.tint_r, 0.0, 1.0);
+        const double cg = std::clamp(L.cg * br * look.tint_g, 0.0, 1.0);
+        const double cb = std::clamp(L.cb * br * look.tint_b, 0.0, 1.0);
+        const double la = std::clamp(std::clamp(L.alpha, 0.0, 1.0) * look.alpha_mul, 0.0, 1.0);
 
         for (int y = y0; y < y1; y++) {
             const double sy_s = scene_top - (y + 0.5) / cover;
-            float *row = canvas.data() + ((size_t)y * (size_t)ow) * 4;
+            float *row = dst_canvas + ((size_t)y * (size_t)ow) * 4;
             for (int x = x0; x < x1; x++) {
                 const double sx_s = scene_left + (x + 0.5) / cover;
                 const double lx = ia * sx_s + ib * sy_s + itx;
@@ -2239,9 +3087,16 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                     sa = la;
                 } else {
                     /* TEXS sprite frame: map the quad's (u,v) through the frame's corner and
-                     * edge vectors into image UV space (identity for plain textures). */
-                    const double su = sp_u0 + sp_ax * u + sp_bx * v;
-                    const double sv = sp_v0 + sp_ay * u + sp_by * v;
+                     * edge vectors into image UV space (identity for plain textures), then the
+                     * scroll effect's UV affine (wrapped for repeat). */
+                    double su = sp_u0 + sp_ax * u + sp_bx * v;
+                    double sv = sp_v0 + sp_ay * u + sp_by * v;
+                    if (look.has_scroll) {
+                        su = su * look.u_scale + look.u_add;
+                        sv = sv * look.v_scale + look.v_add;
+                        su -= std::floor(su);
+                        sv -= std::floor(sv);
+                    }
                     double pr, pg, pb, pa;
                     if (nearest) {
                         int tx = (int)std::floor(su * tw);
@@ -2261,14 +3116,22 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                         const double wx = fx - flx, wy = fy - fly;
                         int ix0 = (int)flx, iy0 = (int)fly;
                         int ix1 = ix0 + 1, iy1 = iy0 + 1;
-                        if (ix0 < 0) ix0 = 0;
-                        if (ix0 > tw - 1) ix0 = tw - 1;
-                        if (ix1 < 0) ix1 = 0;
-                        if (ix1 > tw - 1) ix1 = tw - 1;
-                        if (iy0 < 0) iy0 = 0;
-                        if (iy0 > th - 1) iy0 = th - 1;
-                        if (iy1 < 0) iy1 = 0;
-                        if (iy1 > th - 1) iy1 = th - 1;
+                        if (look.has_scroll) {
+                            /* Scroll repeats: bilinear footprint wraps across the texture edge. */
+                            ix0 = ((ix0 % tw) + tw) % tw;
+                            ix1 = ((ix1 % tw) + tw) % tw;
+                            iy0 = ((iy0 % th) + th) % th;
+                            iy1 = ((iy1 % th) + th) % th;
+                        } else {
+                            if (ix0 < 0) ix0 = 0;
+                            if (ix0 > tw - 1) ix0 = tw - 1;
+                            if (ix1 < 0) ix1 = 0;
+                            if (ix1 > tw - 1) ix1 = tw - 1;
+                            if (iy0 < 0) iy0 = 0;
+                            if (iy0 > th - 1) iy0 = th - 1;
+                            if (iy1 < 0) iy1 = 0;
+                            if (iy1 > th - 1) iy1 = th - 1;
+                        }
                         const uint8_t *p00 = trgba + ((size_t)iy0 * (size_t)tw + (size_t)ix0) * 4;
                         const uint8_t *p10 = trgba + ((size_t)iy0 * (size_t)tw + (size_t)ix1) * 4;
                         const uint8_t *p01 = trgba + ((size_t)iy1 * (size_t)tw + (size_t)ix0) * 4;
@@ -2295,6 +3158,175 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                 dst[2] = (float)(sb + dst[2] * inv);
                 dst[3] = (float)(sa + dst[3] * inv);
             }
+        }
+    };
+
+    /* Renders a particle layer's alive particles (premultiplied sprites) over canvas. */
+    auto raster_particles = [&](const Layer &L, ParticleSystem &ps, const LayerLook &look) {
+        if (!ps.tex || !ps.tex->w) return;
+        fb_p_advance_to(ps, sc.anim_time);
+        double off_x = 0.0, off_y = 0.0;
+        fb_parallax_offset(sc, L, cx, cy, off_x, off_y);
+        Mat2 W = L.world;
+        W.tx += off_x;
+        W.ty += off_y;
+        if (ps.world_space) W = Mat2();
+        if (!fb_mat_finite(W)) return;
+        const double det = W.a * W.d - W.b * W.c;
+        if (!std::isfinite(det) || std::fabs(det) < 1e-12) return;
+        const double inv_det = 1.0 / det;
+        const double ia = W.d * inv_det, ib = -W.b * inv_det;
+        const double ic = -W.c * inv_det, id = W.a * inv_det;
+        const double itx = -(ia * W.tx + ib * W.ty);
+        const double ity = -(ic * W.tx + id * W.ty);
+        const double lbr = std::clamp(L.brightness, 0.0, 1.0);
+        const double lr = std::clamp(L.cr * lbr * look.tint_r, 0.0, 1.0);
+        const double lg = std::clamp(L.cg * lbr * look.tint_g, 0.0, 1.0);
+        const double lb = std::clamp(L.cb * lbr * look.tint_b, 0.0, 1.0);
+        const double la = std::clamp(std::clamp(L.alpha, 0.0, 1.0) * look.alpha_mul, 0.0, 1.0);
+        for (const ParticleAlive &pt : ps.parts) {
+            if (!pt.alive) continue;
+            ParticleLook pl;
+            fb_p_look(ps, pt, pl);
+            const double alpha = pl.alpha * la;
+            if (alpha <= 0.0 || pl.size <= 0.0) continue;
+            const double r = pl.r * lr, g = pl.g * lg, b = pl.b * lb;
+            const double half = pl.size * 0.5;
+            const double ca = std::cos(pl.rot), sa = std::sin(pl.rot);
+            double minx = 1e300, maxx = -1e300, miny = 1e300, maxy = -1e300;
+            for (int k = 0; k < 4; k++) {
+                double ddx = ((k == 0 || k == 3) ? -half : half);
+                double ddy = (k < 2) ? half : -half;
+                double lx = pt.px + ca * ddx - sa * ddy;
+                double ly = pt.py + sa * ddx + ca * ddy;
+                double sx = W.a * lx + W.b * ly + W.tx;
+                double sy = W.c * lx + W.d * ly + W.ty;
+                double pxf = (sx - scene_left) * cover, pyf = (scene_top - sy) * cover;
+                minx = std::min(minx, pxf);
+                maxx = std::max(maxx, pxf);
+                miny = std::min(miny, pyf);
+                maxy = std::max(maxy, pyf);
+            }
+            int px0 = std::max(0, (int)std::floor(minx) - 1), px1 = std::min(ow, (int)std::ceil(maxx) + 1);
+            int py0 = std::max(0, (int)std::floor(miny) - 1), py1 = std::min(oh, (int)std::ceil(maxy) + 1);
+            if (px0 >= px1 || py0 >= py1) continue;
+            int img_idx = 0;
+            double fu0 = 0, fv0 = 0, fax = 1, fay = 0, fbx = 0, fby = 1;
+            if (!ps.tex->frames.empty()) {
+                const TexFrame &fr = ps.tex->frames[(size_t)pl.frame];
+                if (!ps.tex->valid_image(fr.image)) continue;
+                img_idx = fr.image;
+                fu0 = fr.u0;
+                fv0 = fr.v0;
+                fax = fr.ax;
+                fay = fr.ay;
+                fbx = fr.bx;
+                fby = fr.by;
+            }
+            const int tw = ps.tex->image_w(img_idx), th = ps.tex->image_h(img_idx);
+            const uint8_t *trgba = ps.tex->image_rgba(img_idx);
+            if (!trgba || tw <= 0 || th <= 0) continue;
+            const bool nearest = ps.tex->nearest;
+            for (int y = py0; y < py1; y++) {
+                const double sy_s = scene_top - (y + 0.5) / cover;
+                float *row = canvas.data() + ((size_t)y * (size_t)ow) * 4;
+                for (int x = px0; x < px1; x++) {
+                    const double sx_s = scene_left + (x + 0.5) / cover;
+                    const double lx = ia * sx_s + ib * sy_s + itx;
+                    const double ly = ic * sx_s + id * sy_s + ity;
+                    const double dxl = lx - pt.px, dyl = ly - pt.py;
+                    const double rx = ca * dxl + sa * dyl;
+                    const double ry = -sa * dxl + ca * dyl;
+                    const double u = rx / pl.size + 0.5;
+                    const double v = 0.5 - ry / pl.size;
+                    if (u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0) continue;
+                    const double su = fu0 + fax * u + fbx * v;
+                    const double sv = fv0 + fay * u + fby * v;
+                    double pr, pg, pb, pa;
+                    if (nearest) {
+                        int tx = std::clamp((int)std::floor(su * tw), 0, tw - 1);
+                        int ty = std::clamp((int)std::floor(sv * th), 0, th - 1);
+                        const uint8_t *p = trgba + ((size_t)ty * (size_t)tw + (size_t)tx) * 4;
+                        pa = p[3] / 255.0;
+                        pr = (p[0] / 255.0) * pa;
+                        pg = (p[1] / 255.0) * pa;
+                        pb = (p[2] / 255.0) * pa;
+                    } else {
+                        const double fx = su * tw - 0.5, fy = sv * th - 0.5;
+                        const double flx = std::floor(fx), fly = std::floor(fy);
+                        const double wx = fx - flx, wy = fy - fly;
+                        int ix0 = (int)flx, iy0 = (int)fly, ix1 = ix0 + 1, iy1 = iy0 + 1;
+                        ix0 = std::clamp(ix0, 0, tw - 1);
+                        ix1 = std::clamp(ix1, 0, tw - 1);
+                        iy0 = std::clamp(iy0, 0, th - 1);
+                        iy1 = std::clamp(iy1, 0, th - 1);
+                        const uint8_t *p00 = trgba + ((size_t)iy0 * (size_t)tw + (size_t)ix0) * 4;
+                        const uint8_t *p10 = trgba + ((size_t)iy0 * (size_t)tw + (size_t)ix1) * 4;
+                        const uint8_t *p01 = trgba + ((size_t)iy1 * (size_t)tw + (size_t)ix0) * 4;
+                        const uint8_t *p11 = trgba + ((size_t)iy1 * (size_t)tw + (size_t)ix1) * 4;
+                        const double w00 = (1 - wx) * (1 - wy), w10 = wx * (1 - wy);
+                        const double w01 = (1 - wx) * wy, w11 = wx * wy;
+                        const double a00 = p00[3] / 255.0, a10 = p10[3] / 255.0;
+                        const double a01 = p01[3] / 255.0, a11 = p11[3] / 255.0;
+                        pr = (p00[0] * a00 * w00 + p10[0] * a10 * w10 + p01[0] * a01 * w01 + p11[0] * a11 * w11) / 255.0;
+                        pg = (p00[1] * a00 * w00 + p10[1] * a10 * w10 + p01[1] * a01 * w01 + p11[1] * a11 * w11) / 255.0;
+                        pb = (p00[2] * a00 * w00 + p10[2] * a10 * w10 + p01[2] * a01 * w01 + p11[2] * a11 * w11) / 255.0;
+                        pa = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
+                    }
+                    const double sr = pr * r * alpha, sg = pg * g * alpha, sb = pb * b * alpha, sa2 = pa * alpha;
+                    if (sa2 <= 0.0) continue;
+                    float *dst = row + (size_t)x * 4;
+                    if (ps.additive) {
+                        dst[0] += (float)sr;
+                        dst[1] += (float)sg;
+                        dst[2] += (float)sb;
+                    } else {
+                        const float inv = (float)(1.0 - sa2);
+                        dst[0] = (float)(sr + dst[0] * inv);
+                        dst[1] = (float)(sg + dst[1] * inv);
+                        dst[2] = (float)(sb + dst[2] * inv);
+                        dst[3] = (float)(sa2 + dst[3] * inv);
+                    }
+                }
+            }
+        }
+    };
+
+    for (const Layer &L : layers_now) {
+        if (L.skip) continue;
+        if (L.w <= 0 || L.h <= 0) continue;
+        LayerLook look;
+        fb_layer_look(L, sc.anim_time, look);
+        if (L.kind == LayerKind::Particle) {
+            if (L.particle) raster_particles(L, *L.particle, look);
+            continue;
+        }
+        int brx = 0, bry = 0;
+        if (look.has_blur) {
+            brx = std::clamp((int)std::llround(look.blur_x * kBlurPxPerScale), 0, kMaxBlurRadiusPx);
+            bry = std::clamp((int)std::llround(look.blur_y * kBlurPxPerScale), 0, kMaxBlurRadiusPx);
+        }
+        if (brx == 0 && bry == 0) {
+            raster_layer(L, canvas.data(), look);
+            continue;
+        }
+        /* Blur: render the layer alone (premultiplied), box blur H+V, composite over canvas.
+         * ponytail: full-canvas float scratch per FbScene (~60 MB each at 2560x1440), only
+         * allocated for scenes with an active blur effect; region-sized buffers if memory matters. */
+        if (sc.blur_a.size() != npix * 4) sc.blur_a.assign(npix * 4, 0.0f);
+        if (sc.blur_b.size() != npix * 4) sc.blur_b.assign(npix * 4, 0.0f);
+        std::fill(sc.blur_a.begin(), sc.blur_a.end(), 0.0f);
+        raster_layer(L, sc.blur_a.data(), look);
+        fb_box_blur_h(sc.blur_a.data(), sc.blur_b.data(), ow, oh, brx);
+        fb_box_blur_v(sc.blur_b.data(), sc.blur_a.data(), ow, oh, bry);
+        for (size_t i = 0; i < npix; i++) {
+            const float *s = sc.blur_a.data() + i * 4;
+            float *d = canvas.data() + i * 4;
+            const float inv = 1.0f - s[3];
+            d[0] = s[0] + d[0] * inv;
+            d[1] = s[1] + d[1] * inv;
+            d[2] = s[2] + d[2] * inv;
+            d[3] = s[3] + d[3] * inv;
         }
     }
 
@@ -2753,12 +3785,136 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                     fb_win_scene_close(fx);
                     return -60;
                 }
-                /* loop length 1.0s: t=1.0 returns to the t=0 picture (within 1 LSB) */
-                for (size_t i = 0; i < a.size(); i++) {
-                    if (std::abs((int)a[i] - (int)c[i]) > 1) { fb_win_scene_close(fx); return -61; }
+                /* loop length 1.0s: t=1.0 returns to the t=0 picture (within 1 LSB), except the
+                 * fx-gpu scroll layer which moves continuously (x 22..30, y 26..34 pixels) */
+                for (size_t i = 0; i < a.size(); i += 4) {
+                    size_t px = (i / 4) % (size_t)W, py = (i / 4) / (size_t)W;
+                    if (px >= 22 && px < 30 && py >= 26 && py < 34) continue; /* fx-gpu scroll */
+                    if (px >= 22 && px < 42 && py >= 8 && py < 28) continue;  /* dust particle system */
+                    if (px >= 30 && px < 40 && py < 10) continue;             /* sparks particle system */
+                    for (int ch = 0; ch < 4; ch++) {
+                        if (std::abs((int)a[i + ch] - (int)c[i + ch]) > 1) {
+                            fb_win_scene_close(fx);
+                            return -61;
+                        }
+                    }
+                }
+                /* particles (dust, translucent yellow sprites around scene 32,18): drawn and moving */
+                {
+                    int dust_px = 0, dust_diff = 0;
+                    for (int py = 8; py < 28; py++) {
+                        for (int px = 22; px < 42; px++) {
+                            size_t idx = ((size_t)py * W + px) * 4;
+                            if (std::abs((int)b[idx + 0] - 77) > 3 || std::abs((int)b[idx + 1] - 51) > 3 ||
+                                std::abs((int)b[idx + 2] - 26) > 3)
+                                dust_px++;
+                            if (std::abs((int)b[idx] - (int)a[idx]) + std::abs((int)b[idx + 1] - (int)a[idx + 1]) +
+                                    std::abs((int)b[idx + 2] - (int)a[idx + 2]) >
+                                9)
+                                dust_diff++;
+                        }
+                    }
+                    if (dust_px < 15) {
+                        fb_win_scene_close(fx);
+                        return -72;
+                    }
+                    if (dust_diff < 10) {
+                        fb_win_scene_close(fx);
+                        return -73;
+                    }
+                    /* sparks (additive cyan, sphererandom around 36,33): present at t=0.6 */
+                    int sparks_px = 0;
+                    for (int py = 0; py < 9; py++) {
+                        for (int px = 31; px < 40; px++) {
+                            size_t idx = ((size_t)py * W + px) * 4;
+                            if ((int)b[idx + 0] > 97 && (int)b[idx + 1] > 71) sparks_px++;
+                        }
+                    }
+                    if (sparks_px < 3) {
+                        fb_win_scene_close(fx);
+                        return -74;
+                    }
                 }
                 fb_win_scene_set_time(fx, -3.0);
                 if (fb_win_scene_get_time(fx) != 0.0) { fb_win_scene_close(fx); return -62; }
+                fb_win_scene_close(fx);
+            }
+        }
+        /* M3.1c effects fixture: tint+opacity, brightness, scroll (time), blur (CPU), diag. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-fx";
+            char diag[2048];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                const int W = 64, H = 36;
+                std::vector<uint8_t> a((size_t)W * H * 4), b((size_t)W * H * 4);
+                auto at = [&](const std::vector<uint8_t> &img, int x, int y, int ch) {
+                    return (int)img[((size_t)y * W + x) * 4 + ch];
+                };
+                if (strstr(diag, "1 unsupported effect(s) skipped (first: bloom)") == nullptr ||
+                    strstr(diag, "invert") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -63;
+                }
+                if (!fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -64;
+                }
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, a.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -65;
+                }
+                fb_win_scene_set_time(fx, 0.5);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, b.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -65;
+                }
+                /* tint (0.2 1 0.4), opacity 0.5 over clear (0.1 0.2 0.3) -> (38,153,89) */
+                if (std::abs(at(a, 8, 8, 2) - 38) > 3 || std::abs(at(a, 8, 8, 1) - 153) > 3 ||
+                    std::abs(at(a, 8, 8, 0) - 89) > 3) {
+                    fb_win_scene_close(fx);
+                    return -66;
+                }
+                if (std::abs(at(a, 8, 8, 2) - at(b, 8, 8, 2)) > 1) {
+                    fb_win_scene_close(fx);
+                    return -66;
+                }
+                /* brightness 0.5 on 0.5 grey -> 0.25 -> 64 */
+                if (std::abs(at(a, 8, 26, 2) - 64) > 2 || std::abs(at(a, 8, 26, 1) - 64) > 2) {
+                    fb_win_scene_close(fx);
+                    return -67;
+                }
+                /* scroll speed 1, repeat 1: (21,6) red->blue at t=0.5; (33,6) blue->red */
+                if (at(a, 21, 6, 2) < 200 || at(a, 21, 6, 0) > 60) {
+                    fb_win_scene_close(fx);
+                    return -68;
+                }
+                if (at(b, 21, 6, 2) > 60 || at(b, 21, 6, 0) < 200) {
+                    fb_win_scene_close(fx);
+                    return -68;
+                }
+                if (at(a, 33, 6, 2) > 60 || at(b, 33, 6, 2) < 200) {
+                    fb_win_scene_close(fx);
+                    return -68;
+                }
+                /* blur (scale 0.5 -> radius 4 px): center (46,8) ~ (71,41,61), tail (41,8) ~ (48,46,69) */
+                if (std::abs(at(a, 46, 8, 2) - 71) > 4 || std::abs(at(a, 46, 8, 1) - 41) > 4 ||
+                    std::abs(at(a, 46, 8, 0) - 61) > 4) {
+                    fb_win_scene_close(fx);
+                    return -69;
+                }
+                if (std::abs(at(a, 41, 8, 2) - 48) > 4 || std::abs(at(a, 41, 8, 1) - 46) > 4 ||
+                    std::abs(at(a, 41, 8, 0) - 69) > 4) {
+                    fb_win_scene_close(fx);
+                    return -70;
+                }
+                /* outside the blur halo stays clear */
+                if (at(a, 36, 8, 2) > 32 || at(a, 36, 8, 0) > 83) {
+                    fb_win_scene_close(fx);
+                    return -71;
+                }
                 fb_win_scene_close(fx);
             }
         }
@@ -2780,9 +3936,12 @@ struct FbGpu {
     ID3D11PixelShader *ps = nullptr;
     ID3D11InputLayout *layout = nullptr;
     ID3D11BlendState *blend = nullptr;
+    ID3D11BlendState *blend_add = nullptr; /* additive particle blending (ONE, ONE) */
     ID3D11RasterizerState *raster = nullptr;
     ID3D11SamplerState *sampler_linear = nullptr;
     ID3D11SamplerState *sampler_point = nullptr;
+    ID3D11SamplerState *sampler_linear_wrap = nullptr; /* scroll effects repeat instead of clamping */
+    ID3D11SamplerState *sampler_point_wrap = nullptr;
     ID3D11ShaderResourceView *white_srv = nullptr;
     ID3D11Buffer *vb = nullptr;
     UINT vb_verts = 0;
@@ -2815,9 +3974,12 @@ static void fb_gpu_destroy(FbGpu *g) {
     for (auto &kv : g->srvs)
         if (kv.second) kv.second->Release();
     if (g->white_srv) g->white_srv->Release();
+    if (g->sampler_point_wrap) g->sampler_point_wrap->Release();
+    if (g->sampler_linear_wrap) g->sampler_linear_wrap->Release();
     if (g->sampler_point) g->sampler_point->Release();
     if (g->sampler_linear) g->sampler_linear->Release();
     if (g->raster) g->raster->Release();
+    if (g->blend_add) g->blend_add->Release();
     if (g->blend) g->blend->Release();
     if (g->layout) g->layout->Release();
     if (g->ps) g->ps->Release();
@@ -2878,7 +4040,7 @@ static bool fb_gpu_upload_texture(ID3D11Device *dev, const uint8_t *rgba, int w,
 static bool fb_gpu_compare(const uint8_t *gpu_rgba, UINT pitch, const uint8_t *cpu_bgra, int w, int h,
                            size_t *out_bad, int *out_max_diff) {
     const size_t total = (size_t)w * (size_t)h;
-    size_t bad = 0;
+    size_t bad = 0, extreme = 0;
     int max_diff = 0;
     for (int y = 0; y < h; y++) {
         const uint8_t *row = gpu_rgba + (size_t)y * pitch;
@@ -2891,15 +4053,17 @@ static bool fb_gpu_compare(const uint8_t *gpu_rgba, UINT pitch, const uint8_t *c
             d = std::max(d, std::abs((int)g[2] - (int)c[0]));
             d = std::max(d, std::abs((int)g[3] - (int)c[3]));
             if (d > max_diff) max_diff = d;
-            /* Per-channel rounding tolerance: <= 4.
-             * ponytail: 1% mismatch budget + max 16 ceiling covers rasterizer edge pixels;
-             * fixture currently matches within 1 LSB on every pixel. */
+            /* Per-channel rounding tolerance: <= 4 on at least 99% of pixels. Geometry edges
+             * of tiny particle quads can land exactly on a pixel centre: the rasterizer's
+             * top-left rule then drops/keeps that single pixel while the CPU point test
+             * does the opposite, so up to 0.1% of pixels may differ arbitrarily. */
             if (d > 4) bad++;
+            if (d > 16) extreme++;
         }
     }
     if (out_bad) *out_bad = bad;
     if (out_max_diff) *out_max_diff = max_diff;
-    return bad * 100 <= total && max_diff <= 16;
+    return bad * 100 <= total && extreme * 1000 <= total;
 }
 
 } // namespace
@@ -2918,6 +4082,17 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
     }
     ID3D11Device *dev = reinterpret_cast<ID3D11Device *>(d3d_device);
     ID3D11DeviceContext *ctx = reinterpret_cast<ID3D11DeviceContext *>(d3d_context);
+    /* Blur effects use the CPU compositor in M3.1c (no GPU ping-pong blur yet); refuse the
+     * GPU path so the host falls back with a diagnostic instead of silently dropping blur. */
+    for (const Layer &L : scene->layers) {
+        if (L.skip) continue;
+        for (const LayerEffect &ef : L.effects) {
+            if (ef.kind == EffectKind::Blur && (ef.blur_x > 1e-9 || ef.blur_y > 1e-9)) {
+                d.add("scene has blur effects; using the CPU compositor");
+                return finish(-9);
+            }
+        }
+    }
     if (scene->gpu && scene->gpu->prepared && scene->gpu->device == dev) return finish(0);
     if (scene->gpu) {
         fb_gpu_destroy(scene->gpu);
@@ -3001,6 +4176,15 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
             d.add("CreateBlendState failed (0x%08lx)", (unsigned long)hr);
             return fail(-3);
         }
+        bd.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+        bd.RenderTarget[0].DestBlend = D3D11_BLEND_ONE;
+        bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+        hr = dev->CreateBlendState(&bd, &g->blend_add);
+        if (FAILED(hr) || !g->blend_add) {
+            d.add("CreateBlendState (additive) failed (0x%08lx)", (unsigned long)hr);
+            return fail(-3);
+        }
         D3D11_RASTERIZER_DESC rd = {};
         rd.FillMode = D3D11_FILL_SOLID;
         rd.CullMode = D3D11_CULL_NONE;
@@ -3011,16 +4195,18 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
             d.add("CreateRasterizerState failed (0x%08lx)", (unsigned long)hr);
             return fail(-3);
         }
-        for (int pass = 0; pass < 2; pass++) {
+        for (int pass = 0; pass < 4; pass++) {
             D3D11_SAMPLER_DESC sd = {};
-            sd.Filter = pass == 0 ? D3D11_FILTER_MIN_MAG_MIP_LINEAR : D3D11_FILTER_MIN_MAG_MIP_POINT;
-            sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
-            sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
-            sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+            sd.Filter = (pass == 0 || pass == 2) ? D3D11_FILTER_MIN_MAG_MIP_LINEAR : D3D11_FILTER_MIN_MAG_MIP_POINT;
+            sd.AddressU = sd.AddressV = sd.AddressW =
+                (pass < 2) ? D3D11_TEXTURE_ADDRESS_CLAMP : D3D11_TEXTURE_ADDRESS_WRAP;
             sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
             sd.MinLOD = 0;
             sd.MaxLOD = D3D11_FLOAT32_MAX;
-            ID3D11SamplerState **slot = pass == 0 ? &g->sampler_linear : &g->sampler_point;
+            ID3D11SamplerState **slot = pass == 0   ? &g->sampler_linear
+                                        : pass == 1 ? &g->sampler_point
+                                        : pass == 2 ? &g->sampler_linear_wrap
+                                                    : &g->sampler_point_wrap;
             hr = dev->CreateSamplerState(&sd, slot);
             if (FAILED(hr) || !*slot) {
                 d.add("CreateSamplerState failed (0x%08lx)", (unsigned long)hr);
@@ -3032,11 +4218,17 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
         if (!fb_gpu_upload_texture(dev, white, 1, 1, &g->white_srv, "solid white", d)) return fail(-4);
 
         UINT active = 0;
+        UINT particle_verts = 0;
         for (const Layer &L : scene->layers) {
             if (L.skip || L.w <= 0 || L.h <= 0) continue;
             active++;
-            if (L.kind != LayerKind::Image) continue;
-            const Texture *t = L.tex.get();
+            const Texture *t = nullptr;
+            if (L.kind == LayerKind::Image) {
+                t = L.tex.get();
+            } else if (L.kind == LayerKind::Particle && L.particle) {
+                t = L.particle->tex.get();
+                particle_verts += (UINT)std::clamp(L.particle->max, 0, 2000) * 6;
+            }
             if (!t) continue;
             for (int img = 0; img < t->image_count(); img++) {
                 if (!t->valid_image(img)) continue;
@@ -3049,7 +4241,8 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
                 g->srvs[key] = srv;
             }
         }
-        const UINT cap = std::max<UINT>(1, active) * 6;
+        UINT cap = std::max<UINT>(1, active) * 6 + particle_verts;
+        if (cap > 300000) cap = 300000; /* ponytail: 2000 particles * 6 verts per layer fits easily */
         D3D11_BUFFER_DESC vbd = {};
         vbd.ByteWidth = cap * (UINT)sizeof(FbGpuVertex);
         vbd.Usage = D3D11_USAGE_DYNAMIC;
@@ -3100,6 +4293,8 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         UINT start;
         ID3D11ShaderResourceView *srv;
         bool point;
+        bool wrap;
+        int blend; /* 0 premultiplied alpha, 1 additive (particles) */
     };
     try {
         fb_build_eval(*scene);
@@ -3114,6 +4309,85 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         bool overflow = false;
         for (const Layer &L : layers_now) {
             if (L.skip || L.w <= 0 || L.h <= 0) continue;
+            if (L.kind == LayerKind::Particle) {
+                if (!L.particle || !L.particle->tex) continue;
+                ParticleSystem &ps = *L.particle;
+                fb_p_advance_to(ps, scene->anim_time);
+                const Texture *ptex = ps.tex.get();
+                LayerLook plook;
+                fb_layer_look(L, scene->anim_time, plook);
+                double poff_x = 0.0, poff_y = 0.0;
+                fb_parallax_offset(*scene, L, nx, ny, poff_x, poff_y);
+                Mat2 PW = L.world;
+                PW.tx += poff_x;
+                PW.ty += poff_y;
+                if (ps.world_space) PW = Mat2();
+                if (!fb_mat_finite(PW)) continue;
+                const double pdet = PW.a * PW.d - PW.b * PW.c;
+                if (!std::isfinite(pdet) || std::fabs(pdet) < 1e-12) continue;
+                const double lbr = std::clamp(L.brightness, 0.0, 1.0);
+                const double lr = std::clamp(L.cr * lbr * plook.tint_r, 0.0, 1.0);
+                const double lg = std::clamp(L.cg * lbr * plook.tint_g, 0.0, 1.0);
+                const double lb = std::clamp(L.cb * lbr * plook.tint_b, 0.0, 1.0);
+                const double pla = std::clamp(std::clamp(L.alpha, 0.0, 1.0) * plook.alpha_mul, 0.0, 1.0);
+                const double dxs[4] = {-1, 1, 1, -1};
+                const double dys[4] = {1, 1, -1, -1};
+                const float uu[4] = {0.0f, 1.0f, 1.0f, 0.0f};
+                const float vv[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+                const int order[6] = {0, 1, 2, 0, 2, 3};
+                for (const ParticleAlive &pt : ps.parts) {
+                    if (!pt.alive) continue;
+                    ParticleLook pl;
+                    fb_p_look(ps, pt, pl);
+                    const double alpha = pl.alpha * pla;
+                    if (alpha <= 0.0 || pl.size <= 0.0) continue;
+                    if (cursor + 6 > g->vb_verts) {
+                        overflow = true;
+                        break;
+                    }
+                    int img_idx = 0;
+                    double fu0 = 0, fv0 = 0, fax = 1, fay = 0, fbx = 0, fby = 1;
+                    if (!ptex->frames.empty()) {
+                        const TexFrame &fr = ptex->frames[(size_t)pl.frame];
+                        if (!ptex->valid_image(fr.image)) continue;
+                        img_idx = fr.image;
+                        fu0 = fr.u0;
+                        fv0 = fr.v0;
+                        fax = fr.ax;
+                        fay = fr.ay;
+                        fbx = fr.bx;
+                        fby = fr.by;
+                    }
+                    auto sit = g->srvs.find(std::make_pair(ptex, img_idx));
+                    if (sit == g->srvs.end()) continue;
+                    const double half = pl.size * 0.5;
+                    const double pca = std::cos(pl.rot), psa = std::sin(pl.rot);
+                    const float cr = (float)(pl.r * lr * alpha), cg = (float)(pl.g * lg * alpha);
+                    const float cb = (float)(pl.b * lb * alpha), ca = (float)alpha;
+                    FbGpuVertex corner[4];
+                    for (int k = 0; k < 4; k++) {
+                        const double lx = pt.px + pca * (dxs[k] * half) - psa * (dys[k] * half);
+                        const double ly = pt.py + psa * (dxs[k] * half) + pca * (dys[k] * half);
+                        const double sx = PW.a * lx + PW.b * ly + PW.tx;
+                        const double sy = PW.c * lx + PW.d * ly + PW.ty;
+                        const double px = (sx - scene_left) * cover;
+                        const double py = (scene_top - sy) * cover;
+                        corner[k].x = (float)((px / (double)out_w) * 2.0 - 1.0);
+                        corner[k].y = (float)(1.0 - (py / (double)out_h) * 2.0);
+                        corner[k].u = (float)(fu0 + fax * uu[k] + fbx * vv[k]);
+                        corner[k].v = (float)(fv0 + fay * uu[k] + fby * vv[k]);
+                        corner[k].r = cr;
+                        corner[k].g = cg;
+                        corner[k].b = cb;
+                        corner[k].a = ca;
+                    }
+                    for (int k = 0; k < 6; k++) verts[cursor + k] = corner[order[k]];
+                    items.push_back({cursor, sit->second, ptex->nearest, false, ps.additive ? 1 : 0});
+                    cursor += 6;
+                }
+                if (overflow) break;
+                continue;
+            }
             if (cursor + 6 > g->vb_verts) {
                 overflow = true;
                 break;
@@ -3128,6 +4402,8 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
             if (!std::isfinite(det) || std::fabs(det) < 1e-12) continue;
             ID3D11ShaderResourceView *srv = g->white_srv;
             bool point = true;
+            LayerLook look;
+            fb_layer_look(L, scene->anim_time, look);
             double sp_u0 = 0.0, sp_v0 = 0.0, sp_ax = 1.0, sp_ay = 0.0, sp_bx = 0.0, sp_by = 1.0;
             if (L.kind == LayerKind::Image) {
                 const Texture *t = L.tex.get();
@@ -3159,9 +4435,10 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
             const float uu[4] = {0.0f, 1.0f, 1.0f, 0.0f};
             const float vv[4] = {1.0f, 1.0f, 0.0f, 0.0f};
             const double br = std::clamp(L.brightness, 0.0, 1.0);
-            const double la = std::clamp(L.alpha, 0.0, 1.0);
-            const double rr = std::clamp(L.cr * br, 0.0, 1.0), rg = std::clamp(L.cg * br, 0.0, 1.0),
-                         rb = std::clamp(L.cb * br, 0.0, 1.0);
+            const double la = std::clamp(std::clamp(L.alpha, 0.0, 1.0) * look.alpha_mul, 0.0, 1.0);
+            const double rr = std::clamp(L.cr * br * look.tint_r, 0.0, 1.0);
+            const double rg = std::clamp(L.cg * br * look.tint_g, 0.0, 1.0);
+            const double rb = std::clamp(L.cb * br * look.tint_b, 0.0, 1.0);
             const float cr = (float)(rr * la), cg = (float)(rg * la);
             const float cb = (float)(rb * la), ca = (float)la;
             FbGpuVertex corner[4];
@@ -3172,8 +4449,14 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 const double py = (scene_top - sy) * cover;
                 corner[k].x = (float)((px / (double)out_w) * 2.0 - 1.0);
                 corner[k].y = (float)(1.0 - (py / (double)out_h) * 2.0);
-                corner[k].u = (float)(sp_u0 + sp_ax * uu[k] + sp_bx * vv[k]);
-                corner[k].v = (float)(sp_v0 + sp_ay * uu[k] + sp_by * vv[k]);
+                double tu = sp_u0 + sp_ax * uu[k] + sp_bx * vv[k];
+                double tv = sp_v0 + sp_ay * uu[k] + sp_by * vv[k];
+                if (look.has_scroll) {
+                    tu = tu * look.u_scale + look.u_add;
+                    tv = tv * look.v_scale + look.v_add;
+                }
+                corner[k].u = (float)tu;
+                corner[k].v = (float)tv;
                 corner[k].r = cr;
                 corner[k].g = cg;
                 corner[k].b = cb;
@@ -3181,7 +4464,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
             }
             const int order[6] = {0, 1, 2, 0, 2, 3};
             for (int k = 0; k < 6; k++) verts[cursor + k] = corner[order[k]];
-            items.push_back({cursor, srv, point});
+            items.push_back({cursor, srv, point, look.has_scroll, 0});
             cursor += 6;
         }
         ctx->Unmap(g->vb, 0);
@@ -3209,7 +4492,10 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         ctx->PSSetShader(g->ps, nullptr, 0);
         ctx->GSSetShader(nullptr, 0, 0);
         for (const DrawItem &it : items) {
-            ID3D11SamplerState *smp = it.point ? g->sampler_point : g->sampler_linear;
+            ctx->OMSetBlendState(it.blend == 1 ? g->blend_add : g->blend, nullptr, 0xFFFFFFFFu);
+            ID3D11SamplerState *smp;
+            if (it.wrap) smp = it.point ? g->sampler_point_wrap : g->sampler_linear_wrap;
+            else smp = it.point ? g->sampler_point : g->sampler_linear;
             ctx->PSSetSamplers(0, 1, &smp);
             ctx->PSSetShaderResources(0, 1, &it.srv);
             ctx->Draw(6, it.start);
