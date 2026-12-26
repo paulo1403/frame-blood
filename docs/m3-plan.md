@@ -25,17 +25,11 @@ deferred (`docs/linux-status.md`).
   toggles parallax, Quit exits. `scene --resume` via `%APPDATA%\frame-blood\scene.json`.
 - Verified with fixture parallax marker (pixels change only in marker region) + `scene --resume` smoke.
 
-### M3.1a — D3D11 quad pipeline (Windows) — next big item
-- Keep swapchain/visual per monitor; render scene quads into backbuffer RTV instead of CPU
-  BGRA upload (CPU compositor stays for GDI/classic fallback and tests).
-- Vertex shader: per-layer model transform (origin/scale/angles.z/parent) + ortho cover-fit to
-  RTV size; pixel shader: texture * color * alpha (premultiplied blend state per `blending`).
-- Upload decoded textures once (RGBA8); support native BC1/BC3 textures later in this slice.
-- Interfaces: `c/win_scene_render_d3d11.cpp` (or split), host gets `FbScene` per monitor and
-  `fb_win_scene_draw(scene, rtv, ...)`; Blood unchanged (`scene <dir>` loop only pumps tick).
-- Tests: offscreen 64×36 render-target readback compared against CPU compositor reference on
-  the synthetic fixture; malformed input still errors; no per-frame CPU upload.
-- Risk: medium. No WE shaders yet.
+### M3.1a — D3D11 quad pipeline (Windows) — DONE (0.13.0)
+- `c/win_scene.cpp`: `fb_win_scene_gpu_prepare/draw/release/selftest` behind contract in `win_scene.h`; runtime-compiled HLSL VS/PS (`D3DCompile`, d3dcompiler lib), one `R8G8B8A8_UNORM` texture+SRV per decoded `Texture` (premultiplied upload), 1x1 white texture for solids, per-layer linear/point clamp sampler, dynamic vertex buffer (NDC corners computed with the same double-precision transform/parallax/cover-fit math as CPU), premultiplied blend `ONE/INV_SRC_ALPHA`, no depth/cull; `gpu_release` called from `scene_close`.
+- Host (`c/win_desktop.cpp`): `FbMonitor.scene_gpu`; `fb_gpu_present_scene` gets swapchain backbuffer, creates RTV, draws, unbinds/releases, presents; prepare/draw failures log once and fall back to CPU compositor (GDI/classic always CPU).
+- Selftest: headless hardware/WARP device 256x144 (and 160x100), compares readback vs CPU compose at cursor (0,0) and (0.5,-0.5): max diff 1, 0/36864 pixels >1. GPU path verified live in `scene` smoke (no "GPU unavailable" warning, fixture rendered behind icons).
+- Residual: no `cameraparallaxdelay` smoothing on GPU path (instant cursor, delay=0 semantics); 8-bit UNORM blending rounding vs CPU float canvas (≤1 LSB fixture); no mipmaps; unsupported layers still skipped at open.
 
 ### M3.1b — Spritesheets + timeline animation
 - TEXS frame tables (frame rects/times, atlas); object animations/timelines (keyframes for
@@ -69,7 +63,8 @@ deferred (`docs/linux-status.md`).
 
 1. M3.0.1 polish + infra polish — **done (0.12.0)**: parallax, tick/30 fps, tray pause,
    `scene --resume`, single-instance, autostart, lock-screen pause, notices, release workflow.
-2. M3.1a GPU quad pipeline (one owner; biggest risk of the "static scenes" line).
+2. M3.1a GPU quad pipeline — **done (0.13.0)**: D3D11 renderer in `win_scene`, host RTV path,
+   GPU-vs-CPU selftest (max diff 1 LSB) and live `scene` smoke.
 3. M3.1b spritesheets/timeline; M3.1c effects whitelist + particles.
 4. In parallel if desired: web wallpapers spike (WebView2), real-scene corpus validation.
 5. M3.2 items only after M3.1 runs on real scenes and the gaps are measured.

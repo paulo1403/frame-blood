@@ -126,6 +126,13 @@
 - [x] `polish/scene` (`ff2095a`): cached `FbScene` handles, parallaxDepth/cameraparallax compose, tick recomposite ≤30 fps on cursor move, tray Pause, `scene --resume` + `SceneConfig`; fixture parallax marker; smoke verified.
 - [x] Orchestrator: THIRD_PARTY_NOTICES.md, release.yml, docs/m3-plan.md; merged infra clean, then scene resolving cli.blood (enum/help/tests) + main.blood (run_scene_resume/autostart/dispatch) conflicts; 55 VM tests, check/lint/build; smoke autostart/single-instance/scene resume; version 0.12.0; CI; cleanup.
 
+### Task 14: M3.1a parallel subagents — D3D11 GPU scene renderer + host integration (0.13.0)
+
+- [x] Contract + stubs committed first (`38d56a8`): `fb_win_scene_gpu_prepare/draw/release/selftest` in `win_scene.h/.cpp`.
+- [x] `m31a/scene-gpu` (`a317008`): full D3D11 implementation + selftest (`d3dcompiler` lib; GPU vs CPU max diff 1; 55 VM tests; CPU path unchanged).
+- [x] `m31a/host-gpu` (`b58b57d`): `win_desktop.cpp` GPU present path, `scene_gpu` state, one-time fallback to CPU, leak-safe RTV/backbuffer handling; mock-harness validated GPU/fallback paths.
+- [x] Orchestrator merged both clean; check/lint/build/55 tests; live `scene` smoke: no fallback warning, GPU-rendered behind icons on both monitors; version 0.13.0; docs updated; CI; cleanup.
+
 ### Task 4: Verify + docs + push
 
 - [x] Local: two-screen screenshot — secondary DISPLAY2 shows `01-horizon`, primary DISPLAY1 shows `02-peak`, icons visible; rotation confirmed with 2s interval.
