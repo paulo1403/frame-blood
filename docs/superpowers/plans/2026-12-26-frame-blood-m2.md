@@ -210,6 +210,13 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 61: M3.4j user-defined functions in custom shaders (0.60.0)
+
+- [x] Parser/AST for typed helper functions; HLSL global-scope fb_fn_* emission with per-function type tracking and return-type inference.
+- [x] CPU call frames with parameter binding, depth limit and discard propagation.
+- [x] Fixture tools/make_shaderfunc_fixture.ps1 + tests/fixtures/we-shaderfunc selftest -294..-296; GPU-vs-CPU selftest -103..-106.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smokes; docs+version 0.60.0; commit+push+CI.
+
 ### Task 60: M3.4i mat3/mat4 matrix types + matrix uniforms (0.59.0)
 
 - [x] Generalize matrix storage/ops to N=2..4 on CPU and HLSL (constructors, products, unary minus, column index); helpers fb_mat3_*/fb_mat4_*/fb_col3/fb_col4.

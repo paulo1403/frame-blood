@@ -6501,6 +6501,11 @@ struct GlslStmt {
     GlslStmtP step;     /* For: step statement */
     std::vector<GlslStmtP> a, b;
 };
+struct GlslFunc {
+    std::string ret_type, name;
+    std::vector<std::pair<std::string, std::string>> params; /* (type, name) */
+    std::vector<GlslStmtP> body;
+};
 struct GlslUniformDecl {
     std::string type, name;
     int comps = 1;
@@ -6512,6 +6517,7 @@ struct GlslProgram {
     std::map<std::string, int> sampler_index;
     std::vector<GlslUniformDecl> uniforms;
     std::vector<std::pair<std::string, std::string>> varyings; /* (type, name) */
+    std::vector<GlslFunc> funcs; /* M3.4j: user-defined helper functions (non-main) */
     std::vector<GlslStmtP> body;
 };
 struct ShaderUniform {
@@ -7123,18 +7129,68 @@ static bool glsl_parse(const std::string &src, GlslProgram &prog, std::string &e
             if (!p.expect(";")) break;
             continue;
         }
-        if (p.is_id("void")) {
+        if ((p.cur().kind == GlslTok::Id && glsl_is_type(p.cur().s)) || p.is_id("void")) {
+            /* M3.4j: top-level function definitions: void main() or typed helper functions. */
+            const std::string rtype = p.cur().s;
             p.pos++;
-            if (!p.is_id("main")) {
-                err = "expected main()";
+            if (p.cur().kind != GlslTok::Id) {
+                err = "expected function name";
                 return false;
             }
+            const std::string fname = p.cur().s;
             p.pos++;
-            if (!p.expect("(") || !p.expect(")")) break;
-            prog.body = p.parse_block();
+            if (!p.expect("(")) break;
+            std::vector<std::pair<std::string, std::string>> params;
+            if (!p.is_sym(")")) {
+                for (;;) {
+                    if (p.is_id("const")) p.pos++;
+                    if (p.cur().kind != GlslTok::Id || !glsl_is_type(p.cur().s)) {
+                        err = "expected parameter type";
+                        return false;
+                    }
+                    const std::string ptype = p.cur().s;
+                    p.pos++;
+                    if (p.cur().kind != GlslTok::Id) {
+                        err = "expected parameter name";
+                        return false;
+                    }
+                    const std::string pname = p.cur().s;
+                    p.pos++;
+                    params.push_back({ptype, pname});
+                    if (p.is_sym(",")) {
+                        p.pos++;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            if (!p.expect(")")) break;
+            std::vector<GlslStmtP> fbody = p.parse_block();
             if (!p.err.empty()) {
                 err = p.err;
                 return false;
+            }
+            if (fname == "main") {
+                if (!params.empty()) {
+                    err = "main takes no parameters";
+                    return false;
+                }
+                if (!prog.body.empty()) {
+                    err = "duplicate main()";
+                    return false;
+                }
+                prog.body = std::move(fbody);
+            } else {
+                if (rtype == "void") {
+                    err = "void helper functions are not supported";
+                    return false;
+                }
+                GlslFunc f;
+                f.ret_type = rtype;
+                f.name = fname;
+                f.params = std::move(params);
+                f.body = std::move(fbody);
+                prog.funcs.push_back(std::move(f));
             }
             continue;
         }
@@ -7215,6 +7271,10 @@ static std::string glsl_type_of(const GlslExpr &e, const GlslProgram *prog,
             e.s == "atan" || e.s == "min" || e.s == "max" || e.s == "pow" || e.s == "step" || e.s == "smoothstep") {
             if (!e.args.empty()) return glsl_type_of(*e.args[0], prog, tv);
             return "float";
+        }
+        if (prog) {
+            for (const GlslFunc &f : prog->funcs)
+                if (f.name == e.s) return f.ret_type;
         }
         return "float";
     }
@@ -7349,6 +7409,14 @@ static void glsl_emit_expr(const GlslExpr &e, std::string &out, const GlslProgra
         else if (name == "fract") name = "frac";
         else if (name == "mod") name = "fb_mod";
         else if (name == "atan" && e.args.size() >= 2) name = "atan2";
+        if (prog) {
+            for (const GlslFunc &f : prog->funcs) {
+                if (f.name == e.s) {
+                    name = "fb_fn_" + e.s; /* M3.4j: user-defined function call */
+                    break;
+                }
+            }
+        }
         out += name;
         out += '(';
         for (size_t i = 0; i < e.args.size(); i++) {
@@ -7532,6 +7600,19 @@ static bool glsl_compile_shaderfx(const std::string &src, ShaderFx &fx, std::str
     h += "float4x4 fb_mat4_4(float4 c0, float4 c1, float4 c2, float4 c3) { float4x4 m; m[0] = float4(c0.x, c1.x, c2.x, c3.x); m[1] = float4(c0.y, c1.y, c2.y, c3.y); m[2] = float4(c0.z, c1.z, c2.z, c3.z); m[3] = float4(c0.w, c1.w, c2.w, c3.w); return m; }\n";
     h += "float4x4 fb_mat4_1(float s) { float4x4 m; m[0] = float4(s, 0.0, 0.0, 0.0); m[1] = float4(0.0, s, 0.0, 0.0); m[2] = float4(0.0, 0.0, s, 0.0); m[3] = float4(0.0, 0.0, 0.0, s); return m; }\n";
     h += "float4 fb_col4(float4x4 m, int i) { return i == 0 ? float4(m[0].x, m[1].x, m[2].x, m[3].x) : i == 1 ? float4(m[0].y, m[1].y, m[2].y, m[3].y) : i == 2 ? float4(m[0].z, m[1].z, m[2].z, m[3].z) : float4(m[0].w, m[1].w, m[2].w, m[3].w); }\n";
+    /* M3.4j: user-defined helper functions at global scope (before the entry point). */
+    for (const GlslFunc &f : prog.funcs) {
+        std::map<std::string, std::string> ftv;
+        h += glsl_hlsl_type(f.ret_type) + " fb_fn_" + f.name + "(";
+        for (size_t pi = 0; pi < f.params.size(); pi++) {
+            if (pi) h += ", ";
+            h += glsl_hlsl_type(f.params[pi].first) + " " + f.params[pi].second;
+            ftv[f.params[pi].second] = f.params[pi].first;
+        }
+        h += ") {\n";
+        for (const auto &st : f.body) glsl_emit_stmt(*st, h, "    ", &prog, ftv);
+        h += "}\n";
+    }
     h += "struct PSIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 col : COLOR0; };\n";
     h += "float4 main(PSIn i) : SV_Target {\n";
     for (const auto &v : prog.varyings) h += "    float2 " + v.second + " = i.uv;\n";
@@ -7689,6 +7770,9 @@ struct GlslEvalEnv {
     bool brk = false;
     bool cont = false;
     bool discarded = false;
+    /* M3.4j user-defined helper functions. */
+    const GlslProgram *prog = nullptr;
+    int depth = 0;
 };
 static GlslVal glsl_sample_sampler(const GlslSampler &s, float u, float v) {
     GlslVal r;
@@ -8130,6 +8214,40 @@ static bool glsl_eval_expr(const GlslExpr &e, GlslEvalEnv &env, GlslVal &out) {
                 return true;
             }
         }
+        if (env.prog) {
+            for (const GlslFunc &f : env.prog->funcs) {
+                if (f.name != e.s) continue;
+                if (f.params.size() != e.args.size()) return false;
+                if (env.depth >= 32) return false;
+                std::vector<GlslVal> av;
+                for (const auto &arg : e.args) {
+                    GlslVal v;
+                    if (!glsl_eval_expr(*arg, env, v)) return false;
+                    av.push_back(v);
+                }
+                GlslEvalEnv sub = env;
+                sub.depth = env.depth + 1;
+                sub.brk = sub.cont = sub.discarded = false;
+                for (size_t i = 0; i < f.params.size(); i++) {
+                    const std::string &ptype = f.params[i].first;
+                    GlslVal pv = av[i];
+                    const int md = glsl_mat_dim(ptype);
+                    if (md > 0) {
+                        if (pv.rows != md) return false;
+                    } else {
+                        const int n = glsl_type_comps(ptype);
+                        if (n > 0 && pv.rows == 1 && pv.n != n) pv = glsl_construct(n, {pv});
+                    }
+                    sub.vars[f.params[i].second] = pv;
+                }
+                bool fret = false;
+                GlslVal fval;
+                if (!glsl_eval_stmts(f.body, sub, fret, fval)) return false;
+                if (sub.discarded) env.discarded = true;
+                out = fret ? fval : GlslVal();
+                return true;
+            }
+        }
         return false;
     }
     }
@@ -8146,6 +8264,7 @@ static void fb_shaderfx_apply_cpu(const float *src, float *dst, int w, int h, co
     }
     const std::vector<ShaderUniform> &uvals = uniform_values ? *uniform_values : fx.uniforms;
     GlslEvalEnv env;
+    env.prog = fx.prog.get();
     for (const ShaderArrayUniform &au : fx.array_uniforms) {
         std::vector<GlslVal> arr((size_t)au.count);
         for (int e = 0; e < au.count; e++) {
@@ -15758,6 +15877,43 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -291;
             }
         }
+        /* M3.4j user-defined functions in custom shaders. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-shaderfunc";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "ignored") != nullptr || strstr(diag, "unsupported") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -294;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                    return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                           std::abs(at(x, y, 0) - B) <= tol;
+                };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -294;
+                }
+                /* luma/tint/rot2/accum helper functions -> (0.1,0.1,0.05) * 2.5992504 = (66,66,33). */
+                if (!near3(34, 20, 66, 66, 33, 4)) {
+                    fb_win_scene_close(fx);
+                    return -295;
+                }
+                if (!near3(20, 18, 25, 51, 76, 4)) {
+                    fb_win_scene_close(fx);
+                    return -296;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -294;
+            }
+        }
         return 0;
     }
     return 0;
@@ -18143,6 +18299,62 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(xs);
                 fb_win_scene_close(xs);
+            }
+        }
+        /* M3.4j: user-defined shader functions GPU vs CPU at 256x144. */
+        if (result == 0) {
+            const char *ffdir = "tests/fixtures/we-shaderfunc";
+            FbScene *ffs = nullptr;
+            if (fb_win_scene_open((const uint8_t *)ffdir, strlen(ffdir), &ffs, nullptr, 0) != 0 || !ffs) {
+                result = -103;
+            } else {
+                if (fb_win_scene_gpu_prepare(ffs, dev, ctx, nullptr, 0) != 0) {
+                    result = -103;
+                } else {
+                    fb_win_scene_set_time(ffs, 0.0);
+                    if (fb_win_scene_gpu_draw(ffs, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -104;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mF = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mF);
+                        if (FAILED(hr) || !mF.pData) {
+                            result = -104;
+                        } else {
+                            if (fb_win_scene_compose(ffs, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -105;
+                            } else {
+                                size_t badF = 0;
+                                int mdF = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mF.pData), mF.RowPitch,
+                                                    cpu.data(), W, H, &badF, &mdF)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-shaderfunc: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badF, W * H, mdF);
+                                    result = -105;
+                                } else {
+                                    /* layer world (32,18) 8x8 -> pixel (128,72); sample (136,80): (66,66,33). */
+                                    const uint8_t *gr =
+                                        reinterpret_cast<const uint8_t *>(mF.pData) + (size_t)80 * mF.RowPitch;
+                                    const uint8_t *crr = cpu.data() + (size_t)80 * (size_t)W * 4;
+                                    auto close_to = [](int v, int e) { return v >= e - 8 && v <= e + 8; };
+                                    if (!close_to(gr[136 * 4 + 0], 66) || !close_to(gr[136 * 4 + 1], 66) ||
+                                        !close_to(gr[136 * 4 + 2], 33) || !close_to(crr[136 * 4 + 2], 66) ||
+                                        !close_to(crr[136 * 4 + 1], 66) || !close_to(crr[136 * 4 + 0], 33)) {
+                                        fprintf(stderr, "gpu_selftest shaderfunc pixel: gpu=(%d,%d,%d) cpu=(%d,%d,%d)\n",
+                                                gr[136 * 4 + 0], gr[136 * 4 + 1], gr[136 * 4 + 2], crr[136 * 4 + 2],
+                                                crr[136 * 4 + 1], crr[136 * 4 + 0]);
+                                        result = -106;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(ffs);
+                fb_win_scene_close(ffs);
             }
         }
     } while (0);

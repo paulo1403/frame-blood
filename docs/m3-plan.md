@@ -311,6 +311,9 @@ deferred (`docs/linux-status.md`).
   diagonal, N columns, N*N column-major scalars), mat*mat/mat*vec/vec*mat, m[i] columns;
   uniform mat2/3/4 loaded from column-major JSON arrays into N cbuffer row slots; fixture
   we-shaderxform (-291..-293) and GPU compare (-99..-102).
+- **M3.4j user-defined shader functions (DONE, 0.60.0)**: typed helpers with parameters,
+  nested calls, loops/matrices/uniforms inside; HLSL fb_fn_* at global scope; CPU call
+  frames; fixture we-shaderfunc (-294..-296) and GPU compare (-103..-106).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);
