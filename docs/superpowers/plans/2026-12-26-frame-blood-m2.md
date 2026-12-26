@@ -158,6 +158,12 @@
 - [x] Effect timelines: moved Timeline/AnimKey before LayerEffect; LayerEffect holds anim_color/alpha/brightness/speed/repeat/blur; `fb_passes_const_raw` + `parse_fx_anim` in fb_parse_layer_effects; `fb_layer_look` evaluates timelines per frame (ev1/ev2/ev3 style), clamp ranges; open_scene dynamic includes playing effect timelines. we-fx fx-bright brightness bound timeline 0.5->1.0 (10 fps, 10 frames, loop linear); selftest checks pixel 64 at t=0 and 96 at t=0.5 (-67).
 - [x] Docs (README/m3-plan/spec/plan/win_scene.h), version 0.16.0, selftests rc=0/0, check/lint/test(55)/build, commit + push + CI watch.
 
+### Task 18: M3.2c particle instance overrides (0.17.0)
+
+- [x] `fb_p_parse`: apply object `instanceoverride` (count/rate/lifetime/size/alpha/speed factors 0..100, colorn 0..1 / color 0..255 tint, id/scripted/animated skipped, unknown/invalid/empty-lifetime diagnostics).
+- [x] Fixture we-scene dust object gets full override set (count 1.25, rate 0.5, lifetime 1.1, size 1.4, alpha 1.0, speed 0.8, colorn "1 0.85 0.95"); selftests rc=0 + gpu selftest rc=0.
+- [x] Docs (README/m3-plan/spec/plan/win_scene.h), version 0.17.0, check/lint/test(55)/build, commit + push + CI watch.
+
 ### Task 4: Verify + docs + push
 
 - [x] Local: two-screen screenshot — secondary DISPLAY2 shows `01-horizon`, primary DISPLAY1 shows `02-peak`, icons visible; rotation confirmed with 2s interval.

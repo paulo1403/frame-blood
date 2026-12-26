@@ -26,6 +26,7 @@
  *     coverage-alpha texture and drawn as a regular image layer.
  *   - M3.2b animated effect values: effect constants may be bound `{value, animation}`
  *     timelines (tint color, opacity, brightness, scroll speed/repeat, blur scale).
+ *   - M3.2c particle instance overrides: object `instanceoverride` factors/tints the system.
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes

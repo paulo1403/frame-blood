@@ -2037,6 +2037,77 @@ static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const s
                 return refuse("animated particle sprites need equal frame sizes");
         }
     }
+    /* Layer-level instanceoverride scales the system's base values (factors 0..100; colorn is
+     * 0..1 rgb, older color is 0..255 rgb; scripted/animated entries are left for later). */
+    if (const Json *ov = obj ? obj->get("instanceoverride") : nullptr; ov && ov->type == Json::Obj) {
+        const bool has_colorn = ov->get("colorn") != nullptr;
+        for (const auto &kv : ov->o) {
+            const std::string &k = kv.first;
+            const Json &v = kv.second;
+            if (k == "id") continue;
+            if (v.type == Json::Obj && (v.get("script") || v.get("animation"))) continue;
+            if (k == "color" && has_colorn) continue;
+            auto factor = [&](double &f) {
+                if (!fb_json_num(&v, f) || !std::isfinite(f) || f < 0.0 || f > 100.0) {
+                    diag.add("%s: particle layer skipped (override '%s' out of range)", label.c_str(), k.c_str());
+                    return false;
+                }
+                return true;
+            };
+            if (k == "count") {
+                double f = 0;
+                if (!factor(f)) return false;
+                ps->max = (int)std::clamp((double)ps->max * f, 0.0, 2000.0);
+            } else if (k == "rate") {
+                double f = 0;
+                if (!factor(f)) return false;
+                for (ParticleEmitter &em : ps->emitters) em.rate *= f;
+            } else if (k == "lifetime" || k == "size" || k == "alpha") {
+                double f = 0;
+                if (!factor(f)) return false;
+                ParticleRange &r = k == "lifetime" ? ps->spawn.life : (k == "size" ? ps->spawn.size : ps->spawn.alpha);
+                r.lo *= f;
+                r.hi *= f;
+            } else if (k == "speed") {
+                double f = 0;
+                if (!factor(f)) return false;
+                for (int a = 0; a < 3; a++) {
+                    ps->spawn.velocity.lo[a] *= f;
+                    ps->spawn.velocity.hi[a] *= f;
+                }
+                for (ParticleEmitter &em : ps->emitters) {
+                    em.speed_min *= f;
+                    em.speed_max *= f;
+                }
+            } else if (k == "colorn" || k == "color") {
+                const double div = k == "color" ? 255.0 : 1.0;
+                double t[3] = {1, 1, 1};
+                double s = 0;
+                if (fb_json_num(&v, s) && std::isfinite(s)) {
+                    for (int c = 0; c < 3; c++) t[c] = s;
+                } else {
+                    double got3[3] = {1, 1, 1};
+                    int n = fb_json_vec(&v, got3, 3);
+                    if (n > 0)
+                        for (int c = 0; c < 3; c++) t[c] = c < n ? got3[c] : got3[0];
+                }
+                for (int c = 0; c < 3; c++) {
+                    double tint = std::clamp(t[c] / div, 0.0, 10.0);
+                    ps->spawn.color.lo[c] = std::clamp(ps->spawn.color.lo[c] * tint, 0.0, 1.0);
+                    ps->spawn.color.hi[c] = std::clamp(ps->spawn.color.hi[c] * tint, 0.0, 1.0);
+                }
+            } else {
+                diag.add("%s: particle layer skipped (unsupported override '%s')", label.c_str(), k.c_str());
+                return false;
+            }
+        }
+        if (ps->spawn.life.lo < 0.001 || ps->spawn.life.hi < 0.001) {
+            diag.add("%s: particle layer skipped (override leaves no lifetime)", label.c_str());
+            return false;
+        }
+        ps->spawn.life.lo = std::clamp(ps->spawn.life.lo, 0.001, 600.0);
+        ps->spawn.life.hi = std::clamp(ps->spawn.life.hi, 0.001, 600.0);
+    }
     out = ps;
     return true;
 }

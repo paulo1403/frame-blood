@@ -125,6 +125,11 @@ deferred (`docs/linux-status.md`).
   c0..c2, opacity/alpha c0, brightness c0, scroll speed/repeat c0..c1, blur scale c0..c1;
   `fb_layer_look` evaluates them at the scene clock; playing effect timelines mark the scene
   dynamic. Fixture `we-fx` brightness timeline 0.5->1.0 (pixel 64->96 at t=0.5).
+- **M3.2c particle instance overrides (DONE, 0.17.0)**: `instanceoverride` on a particle object
+  applies factors 0..100: count (maxcount), rate (each emitter), lifetime/size/alpha (spawn
+  ranges), speed (velocity + emitter speeds), colorn/color (rgb tint: colorn 0..1 preferred,
+  color 0..255); id and script/animated entries skipped; unknown/out-of-range keys or empty
+  lifetime refuse the layer with a diagnostic. Fixture we-scene dust uses the full override set.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
   user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
   SceneScript (embedded QuickJS; property scripts, mouse/time/audio input); puppet `.mdl`
