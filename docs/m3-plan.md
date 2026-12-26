@@ -196,6 +196,11 @@ deferred (`docs/linux-status.md`).
   skinning (4 weights, hierarchy), LayerKind::Puppet, CPU triangle raster + GPU per-triangle
   quad emission, fixtures we-puppet (-121..-124) and we-scene twist.mdl (GPU compare). MDLA
   animation/attachments/channelmap submeshes not applied yet.
+- **M3.2o puppet MDLA animations + MDAT attachments (DONE, 0.29.0)**: MDAT/MDLA parsing,
+  animationlayers (loop/mirror/single, override/additive blending, rate/blend timelines),
+  per-frame pose eval shared by CPU raster + GPU draw, attached child layers follow bone
+  world transforms at rest and while animated. Fixtures we-puppet (-125..-128) and we-scene
+  animated puppet + puppet-tip (GPU compare). No SceneScript animation control yet.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
   user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
   SceneScript (embedded QuickJS; property scripts, mouse/time/audio input); puppet `.mdl`

@@ -85,11 +85,95 @@ function MdlSkeleton {
     return $bytes
 }
 
+function MdlAttachments {
+    $ms = New-Object System.IO.MemoryStream
+    $bw = New-Object System.IO.BinaryWriter($ms)
+    Put $ms (Magic9 "MDAT0001")
+    $endPos = $ms.Position
+    $bw.Write([uint32]0)          # section_end placeholder (local length)
+    $bw.Write([uint16]1)          # attachment_count
+    $bw.Write([uint16]1)          # bone_index -> "hand"
+    Put $ms ([Text.Encoding]::UTF8.GetBytes("handtip")); $bw.Write([byte]0)
+    $att = @(1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 6.0,0.0,0.0,1.0)
+    foreach ($f in $att) { $bw.Write([single]$f) }
+    $bw.Flush()
+    $bytes = $ms.ToArray()
+    [BitConverter]::GetBytes([uint32]$bytes.Length).CopyTo($bytes, $endPos)
+    return $bytes
+}
+
+function MdlAnimation {
+    $ms = New-Object System.IO.MemoryStream
+    $bw = New-Object System.IO.BinaryWriter($ms)
+    Put $ms (Magic9 "MDLA0005")
+    $endPos = $ms.Position
+    $bw.Write([uint32]0)          # section_end placeholder (local length)
+    $bw.Write([uint32]2)          # animation_count
+    $one = @(1.0,1.0,1.0)
+    $zero = @(0.0,0.0,0.0)
+    # clip 1: "wave", loop, fps 2, 4 frames (5 keys): hand x = 3,6,9,6,3 (y=2)
+    $bw.Write([uint32]1); $bw.Write([uint32]0)
+    Put $ms ([Text.Encoding]::UTF8.GetBytes("wave")); $bw.Write([byte]0)
+    Put $ms ([Text.Encoding]::UTF8.GetBytes("loop")); $bw.Write([byte]0)
+    $bw.Write([single]2.0); $bw.Write([uint32]4); $bw.Write([uint32]0); $bw.Write([uint32]2)
+    # track 0: root constant
+    $bw.Write([uint32]0); $bw.Write([uint32]((4 + 1) * 36))
+    for ($i = 0; $i -le 4; $i++) {
+        foreach ($f in $zero) { $bw.Write([single]$f) }
+        foreach ($f in $zero) { $bw.Write([single]$f) }
+        foreach ($f in $one) { $bw.Write([single]$f) }
+    }
+    # track 1: hand
+    $bw.Write([uint32]0); $bw.Write([uint32]((4 + 1) * 36))
+    $waveX = @(3.0, 6.0, 9.0, 6.0, 3.0)
+    foreach ($hx in $waveX) {
+        $bw.Write([single]$hx); $bw.Write([single]2.0); $bw.Write([single]0.0)
+        foreach ($f in $zero) { $bw.Write([single]$f) }
+        foreach ($f in $one) { $bw.Write([single]$f) }
+    }
+    $bw.Write([uint32]0)          # extra_track_count
+    for ($i = 0; $i -lt 30; $i++) { $bw.Write([byte]0) }
+    # clip 2: "kick", mirror, fps 4, 2 frames (3 keys): hand x = 3,1,3 (additive delta -2 at frame 1)
+    $bw.Write([uint32]2); $bw.Write([uint32]0)
+    Put $ms ([Text.Encoding]::UTF8.GetBytes("kick")); $bw.Write([byte]0)
+    Put $ms ([Text.Encoding]::UTF8.GetBytes("mirror")); $bw.Write([byte]0)
+    $bw.Write([single]4.0); $bw.Write([uint32]2); $bw.Write([uint32]0); $bw.Write([uint32]2)
+    $bw.Write([uint32]0); $bw.Write([uint32]((2 + 1) * 36))
+    for ($i = 0; $i -le 2; $i++) {
+        foreach ($f in $zero) { $bw.Write([single]$f) }
+        foreach ($f in $zero) { $bw.Write([single]$f) }
+        foreach ($f in $one) { $bw.Write([single]$f) }
+    }
+    $bw.Write([uint32]0); $bw.Write([uint32]((2 + 1) * 36))
+    foreach ($hx in @(3.0, 1.0, 3.0)) {
+        $bw.Write([single]$hx); $bw.Write([single]2.0); $bw.Write([single]0.0)
+        foreach ($f in $zero) { $bw.Write([single]$f) }
+        foreach ($f in $one) { $bw.Write([single]$f) }
+    }
+    $bw.Write([uint32]0)
+    for ($i = 0; $i -lt 30; $i++) { $bw.Write([byte]0) }
+    $bw.Flush()
+    $bytes = $ms.ToArray()
+    [BitConverter]::GetBytes([uint32]$bytes.Length).CopyTo($bytes, $endPos)
+    return $bytes
+}
+
 $meshBytes = MdlMesh
 $skelBytes = MdlSkeleton
-# MDLS section_end_offset is an absolute file offset: MDLV length + MDLS length.
-[BitConverter]::GetBytes([uint32]($meshBytes.Length + $skelBytes.Length)).CopyTo($skelBytes, 9)
-$pupMdl = $meshBytes + $skelBytes + [byte[]]@(0)
+$attBytes = MdlAttachments
+$animBytes = MdlAnimation
+# Each section stores its own length at offset 9; convert to absolute file offsets.
+$base = 0
+foreach ($secRef in @($meshBytes, $skelBytes, $attBytes, $animBytes)) {
+    if ($secRef -ne $meshBytes) {
+        $len = [BitConverter]::ToUInt32($secRef, 9)
+        [BitConverter]::GetBytes([uint32]($base + $len)).CopyTo($secRef, 9)
+    }
+    $base += $secRef.Length
+}
+[byte[]]$pupMdl = @()
+foreach ($sec in @($meshBytes, $skelBytes, $attBytes, $animBytes)) { $pupMdl += $sec }
+$pupMdl += [byte]0
 
 # pup.tex: 8x4 RGBA8888 linear: columns 0..3 red, 4..7 green.
 $tms = New-Object System.IO.MemoryStream
@@ -120,7 +204,12 @@ $sceneJson = @'
     "orthogonalprojection": { "width": 64, "height": 36 }
   },
   "objects": [
-    { "id": 1, "name": "pup", "image": "models/pup.json", "origin": "32 18 0", "visible": true }
+    { "id": 1, "name": "pup", "image": "models/pup.json", "origin": "32 18 0", "visible": true,
+      "animationlayers": [
+        { "animation": 1, "rate": 1.0, "blend": 1.0, "visible": true, "additive": false, "name": "wave" },
+        { "animation": 2, "rate": 1.0, "blend": 0.5, "visible": true, "additive": true, "name": "kick" }
+      ] },
+    { "id": 2, "name": "tip", "parent": 1, "attachment": "handtip", "solid": true, "origin": "0 0 0", "size": "2 2", "color": "1 1 0", "alpha": 1.0, "visible": true }
   ]
 }
 '@

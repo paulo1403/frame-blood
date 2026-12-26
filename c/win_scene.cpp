@@ -1112,19 +1112,112 @@ struct MdlCursor {
 };
 struct PuppetVertex {
     float x = 0.0f, y = 0.0f; /* current local position (after skinning, scene units, y up) */
+    float ox = 0.0f, oy = 0.0f; /* authored bind-pose local position (animation base) */
     float u = 0.0f, v = 0.0f; /* normalized texture coordinates */
     int bone[4] = {0, 0, 0, 0};
     float weight[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     bool skinned = false;
 };
+struct MdlKey {
+    float pos[3] = {0, 0, 0}, rot[3] = {0, 0, 0}, scale[3] = {1, 1, 1};
+};
+struct MdlClip {
+    uint32_t id = 0;
+    std::string name, mode; /* "loop" | "mirror" | "single" */
+    float fps = 30.0f;
+    uint32_t frame_count = 0;
+    std::vector<std::vector<MdlKey>> bone_tracks; /* [bone] -> frame_count + 1 keyframes */
+    std::vector<std::vector<float>> extra_tracks;
+};
+struct MdlAttachment {
+    std::string name;
+    int bone = 0;
+    Mat4 local;
+};
+struct MdlBone {
+    std::string name;
+    int parent = -1;
+    Mat4 bind_local, pose_local, bind_world, inv_bind, rest_world;
+    double base_pos[3] = {0, 0, 0}, base_rot[3] = {0, 0, 0}, base_scale[3] = {1, 1, 1};
+};
 struct PuppetMesh {
     std::string material;          /* primary submesh material path from MDLV (may be empty) */
     std::vector<PuppetVertex> verts;
     std::vector<uint32_t> indices; /* triangle list */
+    std::vector<MdlBone> bones;
+    std::vector<MdlClip> clips;
+    std::vector<MdlAttachment> attachments;
     int bone_count = 0;
     bool has_skin = false;
     bool has_animation_section = false;
 };
+struct PuppetPose {
+    std::vector<float> vx, vy;       /* animated local vertex positions (one per mesh vertex) */
+    std::vector<Mat4> bone_world;    /* animated bone world (layer-local) matrices */
+};
+
+/* R = Rz(rz) * Ry(ry) * Rx(rx), matrix = T(pos) * R * S(scale) (column-major 4x4). */
+static Mat4 fb_m4_trs(const double pos[3], const double rot[3], const double scale[3]) {
+    const double cx = std::cos(rot[0]), sx = std::sin(rot[0]);
+    const double cy = std::cos(rot[1]), sy = std::sin(rot[1]);
+    const double cz = std::cos(rot[2]), sz = std::sin(rot[2]);
+    const double r00 = cz * cy, r01 = cz * sy * sx - sz * cx, r02 = cz * sy * cx + sz * sx;
+    const double r10 = sz * cy, r11 = sz * sy * sx + cz * cx, r12 = sz * sy * cx - cz * sx;
+    const double r20 = -sy, r21 = cy * sx, r22 = cy * cx;
+    Mat4 m;
+    m.m[0] = r00 * scale[0];
+    m.m[1] = r10 * scale[0];
+    m.m[2] = r20 * scale[0];
+    m.m[3] = 0.0;
+    m.m[4] = r01 * scale[1];
+    m.m[5] = r11 * scale[1];
+    m.m[6] = r21 * scale[1];
+    m.m[7] = 0.0;
+    m.m[8] = r02 * scale[2];
+    m.m[9] = r12 * scale[2];
+    m.m[10] = r22 * scale[2];
+    m.m[11] = 0.0;
+    m.m[12] = pos[0];
+    m.m[13] = pos[1];
+    m.m[14] = pos[2];
+    m.m[15] = 1.0;
+    return m;
+}
+
+/* Decomposes an affine TRS matrix into pos / Euler XYZ (radians) / scale. */
+static bool fb_m4_decompose(const Mat4 &m, double pos[3], double rot[3], double scale[3]) {
+    pos[0] = m.m[12];
+    pos[1] = m.m[13];
+    pos[2] = m.m[14];
+    double c0[3] = {m.m[0], m.m[1], m.m[2]};
+    double c1[3] = {m.m[4], m.m[5], m.m[6]};
+    double c2[3] = {m.m[8], m.m[9], m.m[10]};
+    double s0 = std::sqrt(c0[0] * c0[0] + c0[1] * c0[1] + c0[2] * c0[2]);
+    double s1 = std::sqrt(c1[0] * c1[0] + c1[1] * c1[1] + c1[2] * c1[2]);
+    double s2 = std::sqrt(c2[0] * c2[0] + c2[1] * c2[1] + c2[2] * c2[2]);
+    if (!(s0 > 1e-12) || !(s1 > 1e-12) || !(s2 > 1e-12)) return false;
+    /* negative determinant: mirror on X. */
+    const double det = (c0[0] * (c1[1] * c2[2] - c1[2] * c2[1]) - c0[1] * (c1[0] * c2[2] - c1[2] * c2[0]) +
+                        c0[2] * (c1[0] * c2[1] - c1[1] * c2[0]));
+    if (det < 0.0) s0 = -s0;
+    scale[0] = s0;
+    scale[1] = s1;
+    scale[2] = s2;
+    const double R[3][3] = {{c0[0] / s0, c1[0] / s1, c2[0] / s2},
+                            {c0[1] / s0, c1[1] / s1, c2[1] / s2},
+                            {c0[2] / s0, c1[2] / s1, c2[2] / s2}};
+    const double sy = std::clamp(-R[2][0], -1.0, 1.0);
+    if (std::fabs(sy) < 0.999999) {
+        rot[1] = std::asin(sy);
+        rot[0] = std::atan2(R[2][1], R[2][2]);
+        rot[2] = std::atan2(R[1][0], R[0][0]);
+    } else {
+        rot[1] = std::asin(sy);
+        rot[0] = std::atan2(-R[1][2], R[1][1]);
+        rot[2] = 0.0;
+    }
+    return std::isfinite(pos[0]) && std::isfinite(rot[0]) && std::isfinite(rot[1]) && std::isfinite(rot[2]);
+}
 
 static bool fb_mdl_parse(const uint8_t *data, size_t size, const std::string &label, PuppetMesh &out, Diag &diag) {
     out = PuppetMesh();
@@ -1245,6 +1338,8 @@ static bool fb_mdl_parse(const uint8_t *data, size_t size, const std::string &la
             if (vflags & 0x20u) vo += 16;
             if (!std::isfinite(pvx.x) || !std::isfinite(pvx.y) || !std::isfinite(pvx.u) || !std::isfinite(pvx.v))
                 return bad("non-finite vertex");
+            pvx.ox = pvx.x;
+            pvx.oy = pvx.y;
             out.verts.push_back(pvx);
         }
         out.indices.resize(icount);
@@ -1271,6 +1366,7 @@ static bool fb_mdl_parse(const uint8_t *data, size_t size, const std::string &la
             std::vector<int> parent(bone_count, -1);
             std::vector<Mat4> bind_local(bone_count), bind_world(bone_count), pose_local(bone_count),
                 pose_world(bone_count), skin(bone_count);
+            out.bones.resize(bone_count);
             for (uint32_t bi = 0; bi < bone_count; bi++) {
                 std::string bname, constraints;
                 uint32_t flags = 0, mbytes = 0;
@@ -1282,6 +1378,9 @@ static bool fb_mdl_parse(const uint8_t *data, size_t size, const std::string &la
                 if (!r.cstr(constraints)) return bad("truncated bone constraints");
                 if (par < -1 || par >= (int32_t)bone_count || par == (int32_t)bi) return bad("bad bone parent");
                 parent[bi] = par;
+                out.bones[bi].name = bname;
+                out.bones[bi].parent = par;
+                out.bones[bi].bind_local = bind_local[bi];
             }
             uint8_t f0 = 0, f1 = 0, has_default = 0;
             if (!r.u8(f0) || !r.u8(f1) || !r.u8(has_default)) return bad("truncated skeleton tail");
@@ -1313,8 +1412,16 @@ static bool fb_mdl_parse(const uint8_t *data, size_t size, const std::string &la
                 if (!resolve(resolve, (int)bi, bind_local, bind_world, done_b, 0) ||
                     !resolve(resolve, (int)bi, pose_local, pose_world, done_p, 0))
                     return bad("invalid bone hierarchy");
-                if (!fb_m4_inv(bind_world[bi], skin[bi])) return bad("singular bind matrix");
-                skin[bi] = fb_m4_mul(pose_world[bi], skin[bi]);
+                Mat4 invb;
+                if (!fb_m4_inv(bind_world[bi], invb)) return bad("singular bind matrix");
+                skin[bi] = fb_m4_mul(pose_world[bi], invb);
+                MdlBone &bone = out.bones[bi];
+                bone.pose_local = pose_local[bi];
+                bone.bind_world = bind_world[bi];
+                bone.inv_bind = invb;
+                if (!fb_m4_decompose(pose_local[bi], bone.base_pos, bone.base_rot, bone.base_scale))
+                    return bad("cannot decompose bone pose");
+                bone.rest_world = pose_world[bi];
             }
             out.has_skin = true;
             for (PuppetVertex &pvx : out.verts) {
@@ -1329,8 +1436,8 @@ static bool fb_mdl_parse(const uint8_t *data, size_t size, const std::string &la
                     const int bi = pvx.bone[k];
                     if (bi < 0 || (uint32_t)bi >= bone_count) return bad("blend index out of range");
                     const Mat4 &M = skin[(size_t)bi];
-                    sx += wk * (M.m[0] * pvx.x + M.m[4] * pvx.y + M.m[12]);
-                    sy += wk * (M.m[1] * pvx.x + M.m[5] * pvx.y + M.m[13]);
+                    sx += wk * (M.m[0] * pvx.ox + M.m[4] * pvx.oy + M.m[12]);
+                    sy += wk * (M.m[1] * pvx.ox + M.m[5] * pvx.oy + M.m[13]);
                     sw += wk;
                 }
                 pvx.x = (float)(sx / sw);
@@ -1341,15 +1448,101 @@ static bool fb_mdl_parse(const uint8_t *data, size_t size, const std::string &la
             r.o = after_mesh; /* unknown/other section: stop parsing sections */
         }
     }
-    if (r.need(9)) {
+
+    /* Subsequent tagged sections: MDAT0001 attachments, MDLA0005 animation clips. */
+    while (r.need(9)) {
         char nm[10];
         std::memcpy(nm, data + r.o, 9);
         nm[9] = '\0';
-        if (std::memcmp(nm, "MDLA", 4) == 0) out.has_animation_section = true;
+        if (std::memcmp(nm, "MDAT", 4) == 0) {
+            r.o += 9;
+            uint32_t sec_end = 0;
+            if (!r.u32(sec_end)) return bad("truncated MDAT header");
+            uint16_t acount = 0;
+            if (!r.u16(acount)) return bad("truncated MDAT header");
+            if (sec_end > size || sec_end < r.o || acount > 512) return bad("invalid MDAT header");
+            for (uint16_t ai = 0; ai < acount; ai++) {
+                uint16_t bone_idx = 0;
+                std::string aname;
+                if (!r.u16(bone_idx) || !r.cstr(aname)) return bad("truncated attachment");
+                MdlAttachment att;
+                att.name = aname;
+                att.bone = (int)bone_idx;
+                for (int k = 0; k < 16; k++)
+                    if (!r.fd(att.local.m[k])) return bad("truncated attachment matrix");
+                if (bone_idx >= out.bones.size() || !std::isfinite(att.local.m[12]) ||
+                    !std::isfinite(att.local.m[13]))
+                    return bad("attachment bone out of range");
+                out.attachments.push_back(att);
+            }
+            if (r.o > sec_end) return bad("MDAT overruns section");
+            r.o = sec_end;
+            continue;
+        }
+        if (std::memcmp(nm, "MDLA", 4) == 0) {
+            r.o += 9;
+            uint32_t sec_end = 0, clip_count = 0;
+            if (!r.u32(sec_end) || !r.u32(clip_count)) return bad("truncated MDLA header");
+            if (sec_end > size || sec_end < r.o || clip_count > 256) return bad("invalid MDLA header");
+            for (uint32_t ci = 0; ci < clip_count; ci++) {
+                MdlClip clip;
+                uint32_t unk0 = 0, unk1 = 0, track_count = 0, extra_count = 0;
+                if (!r.u32(clip.id) || !r.u32(unk0) || !r.cstr(clip.name) || !r.cstr(clip.mode) ||
+                    !r.f32(clip.fps))
+                    return bad("truncated animation clip");
+                if (!r.u32(clip.frame_count) || !r.u32(unk1) || !r.u32(track_count))
+                    return bad("truncated animation clip");
+                if (!std::isfinite(clip.fps) || clip.fps < 0.0f || clip.frame_count > 20000 || track_count > 256)
+                    return bad("invalid animation clip");
+                if (clip.mode != "loop" && clip.mode != "mirror" && clip.mode != "single")
+                    return bad("unknown animation mode");
+                clip.bone_tracks.resize(track_count);
+                for (uint32_t ti = 0; ti < track_count; ti++) {
+                    uint32_t u = 0, blen = 0;
+                    if (!r.u32(u) || !r.u32(blen)) return bad("truncated bone track");
+                    if ((blen % 36u) != 0 || blen > 36u * 20001u) return bad("bad bone track size");
+                    const size_t kf = blen / 36u;
+                    clip.bone_tracks[ti].resize(kf);
+                    for (size_t ki = 0; ki < kf; ki++) {
+                        MdlKey &key = clip.bone_tracks[ti][ki];
+                        for (int k = 0; k < 3; k++)
+                            if (!r.f32(key.pos[k])) return bad("truncated keyframe");
+                        for (int k = 0; k < 3; k++)
+                            if (!r.f32(key.rot[k])) return bad("truncated keyframe");
+                        for (int k = 0; k < 3; k++)
+                            if (!r.f32(key.scale[k])) return bad("truncated keyframe");
+                        for (int k = 0; k < 3; k++)
+                            if (!std::isfinite(key.pos[k]) || !std::isfinite(key.rot[k]) ||
+                                !std::isfinite(key.scale[k]))
+                                return bad("non-finite keyframe");
+                    }
+                }
+                if (!r.u32(extra_count) || extra_count > 256) return bad("truncated animation clip");
+                clip.extra_tracks.resize(extra_count);
+                for (uint32_t ei = 0; ei < extra_count; ei++) {
+                    uint32_t u = 0, blen = 0;
+                    if (!r.u32(u) || !r.u32(blen)) return bad("truncated extra track");
+                    if ((blen % 4u) != 0 || blen > 4u * 20001u) return bad("bad extra track size");
+                    const size_t nvals = blen / 4u;
+                    clip.extra_tracks[ei].resize(nvals);
+                    for (size_t vi = 0; vi < nvals; vi++)
+                        if (!r.f32(clip.extra_tracks[ei][vi])) return bad("truncated extra track");
+                }
+                for (int k = 0; k < 30; k++) {
+                    uint8_t tb = 0;
+                    if (!r.u8(tb)) return bad("truncated animation trailer");
+                }
+                out.clips.push_back(std::move(clip));
+            }
+            if (r.o > sec_end) return bad("MDLA overruns section");
+            r.o = sec_end;
+            out.has_animation_section = true;
+            continue;
+        }
+        break;
     }
     return true;
 }
-
 enum class LayerKind { Solid, Image, Particle, Puppet };
 
 /* ---- M3.1b timeline animation (clean-room keyframe playback from scene.json) ---- */
@@ -1589,6 +1782,176 @@ struct ParticleSystem {
 };
 
 
+/* ---- M3.2o puppet animation layers (scene.json animationlayers) + pose evaluation ---- */
+static bool fb_tl_eval(const Timeline &tl, const double *base, double *out, int n, double time_s);
+struct PuppetAnimLayer {
+    uint32_t animation = 0;
+    double rate = 1.0, blend = 1.0;
+    bool additive = false, visible = true;
+    bool rate_anim = false, blend_anim = false;
+    Timeline tl_rate, tl_blend;
+    std::string name;
+};
+
+/* Evaluates the layer's visible animation clips on top of the mesh's base (default) pose:
+ * raw_frame = t * rate * fps; loop/mirror/single wrap; linear bone keyframe interpolation;
+ * override layers lerp the current pose toward the keyframe, additive layers add
+ * (keyframe - base) * blend. Returns per-bone world matrices and skinned local vertices. */
+static std::shared_ptr<PuppetPose> fb_puppet_eval_pose(const PuppetMesh &mesh,
+                                                       const std::vector<PuppetAnimLayer> &layers, double t) {
+    const size_t nb = mesh.bones.size();
+    auto pose = std::make_shared<PuppetPose>();
+    pose->bone_world.resize(nb);
+    const size_t nv = mesh.verts.size();
+    pose->vx.resize(nv);
+    pose->vy.resize(nv);
+    if (nb == 0) {
+        for (size_t i = 0; i < nv; i++) {
+            pose->vx[i] = mesh.verts[i].x;
+            pose->vy[i] = mesh.verts[i].y;
+        }
+        return pose;
+    }
+    std::vector<std::array<double, 3>> pos(nb), rot(nb), scl(nb);
+    for (size_t bi = 0; bi < nb; bi++) {
+        for (int k = 0; k < 3; k++) {
+            pos[bi][k] = mesh.bones[bi].base_pos[k];
+            rot[bi][k] = mesh.bones[bi].base_rot[k];
+            scl[bi][k] = mesh.bones[bi].base_scale[k];
+        }
+    }
+    for (const PuppetAnimLayer &al : layers) {
+        if (!al.visible) continue;
+        const MdlClip *clip = nullptr;
+        for (const MdlClip &c : mesh.clips)
+            if (c.id == al.animation) {
+                clip = &c;
+                break;
+            }
+        if (!clip) continue;
+        double rate = al.rate, blend = al.blend;
+        if (al.rate_anim) {
+            double b[1] = {al.rate};
+            double v[1] = {0};
+            if (fb_tl_eval(al.tl_rate, b, v, 1, t)) rate = v[0];
+        }
+        if (al.blend_anim) {
+            double b[1] = {al.blend};
+            double v[1] = {0};
+            if (fb_tl_eval(al.tl_blend, b, v, 1, t)) blend = v[0];
+        }
+        if (!std::isfinite(rate)) rate = 1.0;
+        const double w = std::clamp(blend, 0.0, 1.0);
+        if (w <= 0.0) continue;
+        const double fc = (double)clip->frame_count;
+        double f = 0.0;
+        const double raw = t * rate * (double)clip->fps;
+        if (!(fc > 0.0)) {
+            f = 0.0;
+        } else if (clip->mode == "loop") {
+            f = std::fmod(raw, fc);
+            if (f < 0.0) f += fc;
+        } else if (clip->mode == "mirror") {
+            double m = std::fmod(raw, 2.0 * fc);
+            if (m < 0.0) m += 2.0 * fc;
+            f = m <= fc ? m : 2.0 * fc - m;
+        } else {
+            f = std::clamp(raw, 0.0, fc);
+        }
+        const int f0 = (int)std::floor(f);
+        const double frac = f - (double)f0;
+        for (size_t bi = 0; bi < nb; bi++) {
+            MdlKey k;
+            if (bi < clip->bone_tracks.size() && !clip->bone_tracks[bi].empty()) {
+                const std::vector<MdlKey> &tr = clip->bone_tracks[bi];
+                const size_t a = std::min((size_t)std::max(f0, 0), tr.size() - 1);
+                const size_t b = std::min(a + 1, tr.size() - 1);
+                for (int kk = 0; kk < 3; kk++) {
+                    k.pos[kk] = (float)((1.0 - frac) * tr[a].pos[kk] + frac * tr[b].pos[kk]);
+                    k.rot[kk] = (float)((1.0 - frac) * tr[a].rot[kk] + frac * tr[b].rot[kk]);
+                    k.scale[kk] = (float)((1.0 - frac) * tr[a].scale[kk] + frac * tr[b].scale[kk]);
+                }
+            } else {
+                for (int kk = 0; kk < 3; kk++) {
+                    k.pos[kk] = (float)mesh.bones[bi].base_pos[kk];
+                    k.rot[kk] = (float)mesh.bones[bi].base_rot[kk];
+                    k.scale[kk] = (float)mesh.bones[bi].base_scale[kk];
+                }
+            }
+            if (al.additive) {
+                for (int kk = 0; kk < 3; kk++) {
+                    pos[bi][kk] += ((double)k.pos[kk] - mesh.bones[bi].base_pos[kk]) * w;
+                    rot[bi][kk] += ((double)k.rot[kk] - mesh.bones[bi].base_rot[kk]) * w;
+                    scl[bi][kk] += ((double)k.scale[kk] - mesh.bones[bi].base_scale[kk]) * w;
+                }
+            } else {
+                for (int kk = 0; kk < 3; kk++) {
+                    pos[bi][kk] += ((double)k.pos[kk] - pos[bi][kk]) * w;
+                    rot[bi][kk] += ((double)k.rot[kk] - rot[bi][kk]) * w;
+                    scl[bi][kk] += ((double)k.scale[kk] - scl[bi][kk]) * w;
+                }
+            }
+        }
+    }
+    std::vector<Mat4> loc(nb);
+    for (size_t bi = 0; bi < nb; bi++) loc[bi] = fb_m4_trs(pos[bi].data(), rot[bi].data(), scl[bi].data());
+    std::vector<char> done(nb, 0);
+    auto resolve = [&](auto &&self, int i, int depth) -> bool {
+        if (i < 0 || (size_t)i >= nb || depth > 128) return false;
+        if (done[(size_t)i]) return true;
+        const int p = mesh.bones[(size_t)i].parent;
+        if (p < 0) {
+            pose->bone_world[(size_t)i] = loc[(size_t)i];
+        } else {
+            if (!self(self, p, depth + 1)) return false;
+            pose->bone_world[(size_t)i] = fb_m4_mul(pose->bone_world[(size_t)p], loc[(size_t)i]);
+        }
+        done[(size_t)i] = 1;
+        return true;
+    };
+    for (size_t bi = 0; bi < nb; bi++) {
+        if (!resolve(resolve, (int)bi, 0)) pose->bone_world[bi] = loc[bi];
+    }
+    std::vector<Mat4> skin(nb);
+    for (size_t bi = 0; bi < nb; bi++) skin[bi] = fb_m4_mul(pose->bone_world[bi], mesh.bones[bi].inv_bind);
+    for (size_t vi = 0; vi < nv; vi++) {
+        const PuppetVertex &v = mesh.verts[vi];
+        double sx = 0.0, sy = 0.0, sw = 0.0;
+        if (v.skinned) {
+            for (int k = 0; k < 4; k++) {
+                const double wk = (double)v.weight[k];
+                if (wk == 0.0) continue;
+                const int bi = v.bone[k];
+                if (bi < 0 || (size_t)bi >= nb) continue;
+                const Mat4 &M = skin[(size_t)bi];
+                sx += wk * (M.m[0] * v.ox + M.m[4] * v.oy + M.m[12]);
+                sy += wk * (M.m[1] * v.ox + M.m[5] * v.oy + M.m[13]);
+                sw += wk;
+            }
+        }
+        if (sw > 1e-9) {
+            pose->vx[vi] = (float)(sx / sw);
+            pose->vy[vi] = (float)(sy / sw);
+        } else {
+            pose->vx[vi] = v.x;
+            pose->vy[vi] = v.y;
+        }
+    }
+    return pose;
+}
+
+/* 4x4 affine (2D puppet bone/attachment transform) -> 2D layer matrix. */
+static Mat2 fb_puppet_mat2(const Mat4 &m) {
+    Mat2 r;
+    r.a = m.m[0];
+    r.b = m.m[4];
+    r.c = m.m[1];
+    r.d = m.m[5];
+    r.tx = m.m[12];
+    r.ty = m.m[13];
+    return r;
+}
+
 struct Layer {
     LayerKind kind = LayerKind::Solid;
     std::string label;
@@ -1614,6 +1977,11 @@ struct Layer {
     std::vector<LayerEffect> effects;      /* whitelisted visible effects, in list order */
     std::shared_ptr<ParticleSystem> particle; /* M3.1c particle layer (kind == Particle) */
     std::shared_ptr<PuppetMesh> puppet;       /* M3.2n .mdl puppet warp mesh (kind == Puppet) */
+    std::vector<PuppetAnimLayer> puppet_layers; /* M3.2o animationlayers (puppet only) */
+    std::shared_ptr<const PuppetPose> pose;     /* M3.2o per-frame pose when animated */
+    std::string attach_name;                    /* M3.2o scene "attachment" (child of a puppet) */
+    int attach_bone = -1;                       /* resolved attachment bone in the parent puppet */
+    Mat4 attach_local;                          /* resolved attachment local matrix */
     std::shared_ptr<Texture> tex;
     Mat2 local;
     Mat2 world;
@@ -4938,6 +5306,8 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             if (obj.get("particle")) fb_json_str(obj.get("particle"), particle);
             if (obj.get("light")) fb_json_str(obj.get("light"), light);
             if (obj.get("alignment")) fb_json_str(obj.get("alignment"), alignment);
+            std::string attach_name;
+            if (obj.get("attachment")) fb_json_str(obj.get("attachment"), attach_name);
             bool fullscreen = false;
             if (obj.get("fullscreen")) fb_json_bool(obj.get("fullscreen"), fullscreen);
             bool copybg = false;
@@ -4948,6 +5318,7 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             bool has_sound = soundv && soundv->type == Json::Arr && !soundv->a.empty();
             Layer L;
             L.label = label;
+            L.attach_name = attach_name;
             L.visible_default = visible;
             L.lx = origin[0];
             L.ly = origin[1];
@@ -5042,9 +5413,6 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                             continue;
                         }
                         if (mmaterial.empty()) mmaterial = puppet_mesh->material;
-                        if (puppet_mesh->has_animation_section)
-                            diag.add("%s: puppet MDLA animations are not applied yet; using the rest pose",
-                                     label.c_str());
                     }
                     if (mmaterial.empty()) {
                         diag.add("%s: model '%s' has no material; layer skipped", label.c_str(), mpath.c_str());
@@ -5257,6 +5625,66 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                         break;
                     }
                 }
+                const Json *als = obj.get("animationlayers");
+                if (als && als->type == Json::Arr) {
+                    for (size_t ai = 0; ai < als->a.size() && ai < 32; ai++) {
+                        const Json &aj = als->a[ai];
+                        if (aj.type != Json::Obj) {
+                            diag.add("%s: animationlayers[%zu] is not an object; ignored", label.c_str(), ai);
+                            continue;
+                        }
+                        PuppetAnimLayer pl;
+                        double n = 0.0;
+                        if (!aj.get("animation") || !fb_json_num(aj.get("animation"), n) || n < 0.0 ||
+                            n > 4294967295.0) {
+                            diag.add("%s: animationlayers[%zu] has no valid animation id; ignored", label.c_str(), ai);
+                            continue;
+                        }
+                        pl.animation = (uint32_t)std::llround(n);
+                        if (aj.get("name")) fb_json_str(aj.get("name"), pl.name);
+                        if (aj.get("visible")) {
+                            bool b = true;
+                            if (fb_json_bool(aj.get("visible"), b)) {
+                                pl.visible = b;
+                            } else {
+                                diag.add("%s: animationlayers[%zu] visible binding unsupported; treated as visible",
+                                         label.c_str(), ai);
+                            }
+                        }
+                        if (aj.get("additive")) {
+                            bool b = false;
+                            if (fb_json_bool(aj.get("additive"), b)) pl.additive = b;
+                        }
+                        auto parse_anim_field = [&](const char *key, double &outv, bool &has_anim, Timeline &tl) {
+                            const Json *f = aj.get(key);
+                            if (!f) return;
+                            (void)fb_json_num(f, outv);
+                            if (const Json *an = fb_prop_animation(f)) {
+                                if (fb_parse_timeline(an, label, key, tl, diag)) has_anim = true;
+                            }
+                        };
+                        parse_anim_field("rate", pl.rate, pl.rate_anim, pl.tl_rate);
+                        parse_anim_field("blend", pl.blend, pl.blend_anim, pl.tl_blend);
+                        if (!std::isfinite(pl.rate)) pl.rate = 1.0;
+                        if (!std::isfinite(pl.blend)) pl.blend = 1.0;
+                        if (L.puppet) {
+                            bool found = false;
+                            for (const MdlClip &c : L.puppet->clips)
+                                if (c.id == pl.animation) {
+                                    found = true;
+                                    break;
+                                }
+                            if (!found) {
+                                diag.add("%s: animationlayers[%zu] references missing clip %u; ignored",
+                                         label.c_str(), ai, pl.animation);
+                                continue;
+                            }
+                        }
+                        L.puppet_layers.push_back(std::move(pl));
+                    }
+                    if (als->a.size() > 32)
+                        diag.add("%s: more than 32 animationlayers; extras ignored", label.c_str());
+                }
             }
             layers.push_back(std::move(L));
         }
@@ -5337,6 +5765,47 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
         }
     }
 
+    /* M3.2o: resolve scene "attachment" names against the parent puppet's MDAT bones, then
+     * rebuild world transforms parent-before-child including the rest-pose attachment. */
+    for (Layer &L : layers) {
+        if (L.attach_name.empty()) continue;
+        if (L.parent_idx < 0 || (size_t)L.parent_idx >= layers.size() ||
+            layers[(size_t)L.parent_idx].kind != LayerKind::Puppet || !layers[(size_t)L.parent_idx].puppet) {
+            diag.add("%s: attachment '%s' needs a parent puppet layer; ignored", L.label.c_str(),
+                     L.attach_name.c_str());
+            L.attach_name.clear();
+            continue;
+        }
+        const PuppetMesh &pm = *layers[(size_t)L.parent_idx].puppet;
+        const MdlAttachment *found = nullptr;
+        for (const MdlAttachment &a : pm.attachments)
+            if (a.name == L.attach_name) {
+                found = &a;
+                break;
+            }
+        if (!found || found->bone < 0 || (size_t)found->bone >= pm.bones.size()) {
+            diag.add("%s: attachment '%s' not found in parent puppet; ignored", L.label.c_str(),
+                     L.attach_name.c_str());
+            L.attach_name.clear();
+            continue;
+        }
+        L.attach_bone = found->bone;
+        L.attach_local = found->local;
+    }
+    for (int idx : order) {
+        if (idx < 0 || (size_t)idx >= layers.size()) continue;
+        Layer &L = layers[(size_t)idx];
+        if (L.parent_idx < 0 || (size_t)L.parent_idx >= layers.size()) continue;
+        const Layer &par = layers[(size_t)L.parent_idx];
+        if (L.attach_bone >= 0 && par.kind == LayerKind::Puppet && par.puppet &&
+            (size_t)L.attach_bone < par.puppet->bones.size()) {
+            const Mat4 att = fb_m4_mul(par.puppet->bones[(size_t)L.attach_bone].rest_world, L.attach_local);
+            L.world = fb_mat_mul(fb_mat_mul(par.world, fb_puppet_mat2(att)), L.local);
+        } else {
+            L.world = fb_mat_mul(par.world, L.local);
+        }
+    }
+
     /* Pre-validate composed world transforms once so recomposition stays cheap. */
     for (Layer &L : layers) {
         if (!fb_mat_finite(L.world)) {
@@ -5366,6 +5835,10 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
         bool has_playing = playing(L.anim_origin) || playing(L.anim_scale) || playing(L.anim_angles) ||
                            playing(L.anim_color) || playing(L.anim_alpha) || playing(L.anim_brightness);
         if (L.sprite || has_tl) sc.animated = true;
+        if (L.kind == LayerKind::Puppet && L.puppet && !L.puppet_layers.empty() && L.puppet->has_animation_section) {
+            sc.animated = true;
+            sc.dynamic = true;
+        }
         bool has_script = L.sc_origin.has() || L.sc_scale.has() || L.sc_angles.has() || L.sc_color.has() ||
                           L.sc_alpha.has() || L.sc_brightness.has() || L.sc_visible.has();
         if (has_script) {
@@ -5446,6 +5919,8 @@ static void fb_build_eval(FbScene &sc) {
             if (fb_tl_eval(base.anim_brightness, b, v, 1, t)) out.brightness = v[0];
         }
         fb_eval_scripts(sc, base, out, t);
+        if (out.kind == LayerKind::Puppet && out.puppet)
+            out.pose = fb_puppet_eval_pose(*out.puppet, base.puppet_layers, t);
         if (!std::isfinite(out.lx) || !std::isfinite(out.ly) || !std::isfinite(out.sx) ||
             !std::isfinite(out.sy) || !std::isfinite(out.angle) || !std::isfinite(out.alpha) ||
             !std::isfinite(out.cr) || !std::isfinite(out.cg) || !std::isfinite(out.cb) ||
@@ -5470,7 +5945,16 @@ static void fb_build_eval(FbScene &sc) {
                 out.skip = true;
                 continue;
             }
-            out.world = fb_mat_mul(par.world, out.local);
+            if (out.attach_bone >= 0 && par.kind == LayerKind::Puppet && par.puppet &&
+                (size_t)out.attach_bone < par.puppet->bones.size()) {
+                const Mat4 post = (par.pose && (size_t)out.attach_bone < par.pose->bone_world.size())
+                                      ? par.pose->bone_world[(size_t)out.attach_bone]
+                                      : par.puppet->bones[(size_t)out.attach_bone].rest_world;
+                const Mat2 att = fb_puppet_mat2(fb_m4_mul(post, out.attach_local));
+                out.world = fb_mat_mul(fb_mat_mul(par.world, att), out.local);
+            } else {
+                out.world = fb_mat_mul(par.world, out.local);
+            }
         } else {
             out.world = out.local;
         }
@@ -6115,18 +6599,21 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
         if (la <= 0.0) return;
         const std::vector<PuppetVertex> &vs = L.puppet->verts;
         const std::vector<uint32_t> &is = L.puppet->indices;
+        const bool has_pose = L.pose && L.pose->vx.size() == vs.size() && L.pose->vy.size() == vs.size();
         for (size_t ti = 0; ti + 2 < is.size(); ti += 3) {
             const PuppetVertex &a = vs[is[ti]], &b = vs[is[ti + 1]], &c = vs[is[ti + 2]];
-            auto proj = [&](const PuppetVertex &v, double &px, double &py) {
-                const double sx = W.a * v.x + W.b * v.y + W.tx;
-                const double sy = W.c * v.x + W.d * v.y + W.ty;
+            auto proj = [&](uint32_t vi, const PuppetVertex &v, double &px, double &py) {
+                const double vx = has_pose ? (double)L.pose->vx[vi] : (double)v.x;
+                const double vy = has_pose ? (double)L.pose->vy[vi] : (double)v.y;
+                const double sx = W.a * vx + W.b * vy + W.tx;
+                const double sy = W.c * vx + W.d * vy + W.ty;
                 px = (sx - scene_left) * cover;
                 py = (scene_top - sy) * cover;
             };
             double ax = 0, ay = 0, bx = 0, by = 0, cx2 = 0, cy2 = 0;
-            proj(a, ax, ay);
-            proj(b, bx, by);
-            proj(c, cx2, cy2);
+            proj(is[ti], a, ax, ay);
+            proj(is[ti + 1], b, bx, by);
+            proj(is[ti + 2], c, cx2, cy2);
             const double det = (bx - ax) * (cy2 - ay) - (cx2 - ax) * (by - ay);
             if (!std::isfinite(det) || std::fabs(det) < 1e-9) continue;
             const double inv = 1.0 / det;
@@ -6877,6 +7364,7 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                     if (px >= 28 && px < 44 && py < 12) continue;            /* sparks spritetrail particles */
                     if (px < 15 && py >= 14 && py < 34) continue;             /* swirl turbulence/attract */
                     if (px >= 44 && px < 62 && py >= 10 && py < 22) continue; /* comet ropetrail */
+                    if (px >= 44 && px < 64 && py >= 20 && py < 30) continue; /* animated puppet + tip */
                     for (int ch = 0; ch < 4; ch++) {
                         if (std::abs((int)a[i + ch] - (int)c[i + ch]) > 1) {
                             fb_win_scene_close(fx);
@@ -7727,6 +8215,53 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                     fb_win_scene_close(fx);
                     return -124;
                 }
+                /* M3.2o: rest-pose attachment tip (yellow 2x2) at world (41,20) -> pixel (40,16). */
+                auto yellow_at = [&](int x, int y) {
+                    return at(x, y, 2) > 200 && at(x, y, 1) > 200 && at(x, y, 0) < 80;
+                };
+                if (!yellow_at(40, 16)) {
+                    fb_win_scene_close(fx);
+                    return -125;
+                }
+                /* t=0.5: clip 1 "wave" loop frame 2 -> hand x=6; clip 2 "kick" mirror frame 2 ->
+                 * additive delta 0. Right half moves to world x 38..44: pixel (41,16) green;
+                 * the attached tip follows the hand to pixel (43,16); (40,16) is now green. */
+                fb_win_scene_set_time(fx, 0.5);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -125;
+                }
+                if (!(at(41, 16, 1) > 220 && at(41, 16, 2) < 40 && at(41, 16, 0) < 40)) {
+                    fb_win_scene_close(fx);
+                    return -126;
+                }
+                if (!yellow_at(43, 16) || !(at(40, 16, 1) > 220 && at(40, 16, 2) < 40)) {
+                    fb_win_scene_close(fx);
+                    return -127;
+                }
+                /* bone world x across clips: t=0.25 -> 4.5 - 1 = 3.5; t=0.5 -> 6.0;
+                 * t=0.75 -> 7.5 - 1 = 6.5; t=1.0 -> 9.0; attached child world = 32 + x + 6. */
+                const double check_t[4] = {0.25, 0.5, 0.75, 1.0};
+                const double check_x[4] = {3.5, 6.0, 6.5, 9.0};
+                for (int ci = 0; ci < 4; ci++) {
+                    fb_win_scene_set_time(fx, check_t[ci]);
+                    if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0 || !fx->animated ||
+                        fx->eval_layers.size() < 2 || !fx->eval_layers[0].pose ||
+                        fx->eval_layers[0].pose->bone_world.size() < 2) {
+                        fb_win_scene_close(fx);
+                        return -128;
+                    }
+                    const Mat4 &hand = fx->eval_layers[0].pose->bone_world[1];
+                    if (std::fabs(hand.m[12] - check_x[ci]) > 1e-3 || std::fabs(hand.m[13] - 2.0) > 1e-3) {
+                        fb_win_scene_close(fx);
+                        return -128;
+                    }
+                    if (std::fabs(fx->eval_layers[1].world.tx - (32.0 + check_x[ci] + 6.0)) > 1e-3 ||
+                        std::fabs(fx->eval_layers[1].world.ty - 20.0) > 1e-3) {
+                        fb_win_scene_close(fx);
+                        return -128;
+                    }
+                }
                 fb_win_scene_close(fx);
             } else {
                 return -121;
@@ -8428,6 +8963,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 const float pca = (float)pla;
                 const std::vector<PuppetVertex> &pvs = L.puppet->verts;
                 const std::vector<uint32_t> &pis = L.puppet->indices;
+                const bool phas_pose = L.pose && L.pose->vx.size() == pvs.size() && L.pose->vy.size() == pvs.size();
                 const int order[6] = {0, 1, 2, 0, 2, 3};
                 for (size_t ti = 0; ti + 2 < pis.size() && !overflow; ti += 3) {
                     if (cursor + 6 > g->vb_verts) {
@@ -8436,9 +8972,12 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                     }
                     FbGpuVertex corner[4];
                     for (int k = 0; k < 4; k++) {
-                        const PuppetVertex &v = pvs[pis[ti + (size_t)(k < 3 ? k : 2)]];
-                        const double sx = PW.a * v.x + PW.b * v.y + PW.tx;
-                        const double sy = PW.c * v.x + PW.d * v.y + PW.ty;
+                        const uint32_t vi = pis[ti + (size_t)(k < 3 ? k : 2)];
+                        const PuppetVertex &v = pvs[vi];
+                        const double vx = phas_pose ? (double)L.pose->vx[vi] : (double)v.x;
+                        const double vy = phas_pose ? (double)L.pose->vy[vi] : (double)v.y;
+                        const double sx = PW.a * vx + PW.b * vy + PW.tx;
+                        const double sy = PW.c * vx + PW.d * vy + PW.ty;
                         const double px = (sx - scene_left) * cover;
                         const double py = (scene_top - sy) * cover;
                         corner[k].x = (float)((px / (double)out_w) * 2.0 - 1.0);

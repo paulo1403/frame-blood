@@ -210,6 +210,13 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 30: M3.2o puppet MDLA animations + MDAT attachments (0.29.0)
+
+- [x] MDAT0001/MDLA0005 parsing in fb_mdl_parse; PuppetAnimLayer + scene animationlayers parsing (clip id, rate, blend, visible, additive, optional timelines).
+- [x] fb_puppet_eval_pose (loop/mirror/single, override/additive) wired into fb_build_eval, CPU raster_puppet and GPU puppet draw; attachment child transforms at rest and per frame.
+- [x] Fixtures: make_puppet_fixture (MDAT handtip + MDLA wave/kick; scene animationlayers + tip child) selftests -125..-128; make_scene_fixture twist.mdl + puppet-tip for GPU compare; loop-check exclusion.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smoke; docs+version 0.29.0; commit+push+CI.
+
 ### Task 29: M3.2n puppet .mdl warp meshes (0.28.0)
 
 - [x] Clean-room MDLV/MDLS parser + rest-pose skinning (hierarchy, default pose, inv bind, 4 weights) in win_scene.cpp; corrupt files refused with diag.

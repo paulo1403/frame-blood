@@ -252,7 +252,12 @@ $sceneJson = @'
       "instanceoverride": { "size": { "value": 1.0, "script": "export function update(value) { return 0.8 + 0.3 * Math.sin(engine.runtime * 4.0); }" } } },
     { "id": 20, "name": "script-prop", "solid": true, "origin": { "value": "60 4 0", "script": "export function update(value) { const k = thisScene.width / 640; return [thisLayer.origin[0] + k, thisLayer.origin[1], 0]; }" }, "size": "2 2", "color": "1 1 1", "alpha": 1.0, "visible": true,
       "effects": [ { "file": "effects/tint/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_color": { "value": "1 1 1", "script": "export function update(value) { const p = userProperties.accent; const a = 0.6 + 0.4 * audio.level; return [p[0] / 255 * a, p[1] / 255 * a, p[2] / 255 * a]; }" } } } ] } ] },
-    { "id": 21, "name": "puppet", "image": "models/twist.json", "origin": "50 10 0", "visible": true }
+    { "id": 21, "name": "puppet", "image": "models/twist.json", "origin": "50 10 0", "visible": true,
+      "animationlayers": [
+        { "animation": 1, "rate": 1.0, "blend": 1.0, "visible": true, "additive": false, "name": "wave" },
+        { "animation": 2, "rate": 1.0, "blend": 0.5, "visible": true, "additive": true, "name": "kick" }
+      ] },
+    { "id": 22, "name": "puppet-tip", "parent": 21, "attachment": "handtip", "solid": true, "origin": "0 0 0", "size": "2 2", "color": "1 1 0", "alpha": 1.0, "visible": true }
   ]
 }
 '@
@@ -424,8 +429,49 @@ $projectJson = @'
 }
 '@
 
-# M3.2n puppet: MDLV0019 mesh + MDLS0002 two-bone skeleton (root + hand default pose +3,+2)
-# with material materials/twist.json and an 8x4 red/green texture.
+# M3.2n/o puppet: MDLV0019 mesh + MDLS0002 two-bone skeleton (root + hand default pose +3,+2),
+# MDAT0001 "handtip" attachment on the hand bone, MDLA0005 clips "wave" (loop override) and
+# "kick" (mirror additive) with material materials/twist.json and an 8x4 red/green texture.
+function TwistAttAnim {
+    $ms = New-Object System.IO.MemoryStream
+    $bw = New-Object System.IO.BinaryWriter($ms)
+    Put $ms (Magic9 "MDAT0001")
+    $endPos = $ms.Position
+    $bw.Write([uint32]0); $bw.Write([uint16]1); $bw.Write([uint16]1)
+    Put $ms ([Text.Encoding]::UTF8.GetBytes("handtip")); $bw.Write([byte]0)
+    foreach ($f in @(1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 6.0,0.0,0.0,1.0)) { $bw.Write([single]$f) }
+    $bw.Flush()
+    $att = $ms.ToArray()
+    [BitConverter]::GetBytes([uint32]$att.Length).CopyTo($att, $endPos)
+    $ms = New-Object System.IO.MemoryStream
+    $bw = New-Object System.IO.BinaryWriter($ms)
+    Put $ms (Magic9 "MDLA0005")
+    $endPos = $ms.Position
+    $bw.Write([uint32]0); $bw.Write([uint32]2)
+    $one = @(1.0,1.0,1.0); $zero = @(0.0,0.0,0.0)
+    $bw.Write([uint32]1); $bw.Write([uint32]0)
+    Put $ms ([Text.Encoding]::UTF8.GetBytes("wave")); $bw.Write([byte]0)
+    Put $ms ([Text.Encoding]::UTF8.GetBytes("loop")); $bw.Write([byte]0)
+    $bw.Write([single]2.0); $bw.Write([uint32]4); $bw.Write([uint32]0); $bw.Write([uint32]2)
+    $bw.Write([uint32]0); $bw.Write([uint32]((4+1)*36))
+    for ($i = 0; $i -le 4; $i++) { foreach ($f in $zero) { $bw.Write([single]$f) }; foreach ($f in $zero) { $bw.Write([single]$f) }; foreach ($f in $one) { $bw.Write([single]$f) } }
+    $bw.Write([uint32]0); $bw.Write([uint32]((4+1)*36))
+    foreach ($hx in @(3.0,6.0,9.0,6.0,3.0)) { $bw.Write([single]$hx); $bw.Write([single]2.0); $bw.Write([single]0.0); foreach ($f in $zero) { $bw.Write([single]$f) }; foreach ($f in $one) { $bw.Write([single]$f) } }
+    $bw.Write([uint32]0); for ($i = 0; $i -lt 30; $i++) { $bw.Write([byte]0) }
+    $bw.Write([uint32]2); $bw.Write([uint32]0)
+    Put $ms ([Text.Encoding]::UTF8.GetBytes("kick")); $bw.Write([byte]0)
+    Put $ms ([Text.Encoding]::UTF8.GetBytes("mirror")); $bw.Write([byte]0)
+    $bw.Write([single]4.0); $bw.Write([uint32]2); $bw.Write([uint32]0); $bw.Write([uint32]2)
+    $bw.Write([uint32]0); $bw.Write([uint32]((2+1)*36))
+    for ($i = 0; $i -le 2; $i++) { foreach ($f in $zero) { $bw.Write([single]$f) }; foreach ($f in $zero) { $bw.Write([single]$f) }; foreach ($f in $one) { $bw.Write([single]$f) } }
+    $bw.Write([uint32]0); $bw.Write([uint32]((2+1)*36))
+    foreach ($hx in @(3.0,1.0,3.0)) { $bw.Write([single]$hx); $bw.Write([single]2.0); $bw.Write([single]0.0); foreach ($f in $zero) { $bw.Write([single]$f) }; foreach ($f in $one) { $bw.Write([single]$f) } }
+    $bw.Write([uint32]0); for ($i = 0; $i -lt 30; $i++) { $bw.Write([byte]0) }
+    $bw.Flush()
+    $anim = $ms.ToArray()
+    [BitConverter]::GetBytes([uint32]$anim.Length).CopyTo($anim, $endPos)
+    return @{ Att = $att; Anim = $anim }
+}
 function TwistMdl([string]$mat) {
     $ms = New-Object System.IO.MemoryStream
     $bw = New-Object System.IO.BinaryWriter($ms)
@@ -471,7 +517,16 @@ function TwistMdl([string]$mat) {
     $bw.Flush()
     $skelBytes = $ms.ToArray()
     [BitConverter]::GetBytes([uint32]($meshBytes.Length + $skelBytes.Length)).CopyTo($skelBytes, 9)
-    return ($meshBytes + $skelBytes + [byte[]]@(0))
+    $aa = TwistAttAnim
+    $attBytes = $aa.Att
+    $animBytes = $aa.Anim
+    $base = $meshBytes.Length + $skelBytes.Length
+    [BitConverter]::GetBytes([uint32]($base + $attBytes.Length)).CopyTo($attBytes, 9)
+    $base += $attBytes.Length
+    [BitConverter]::GetBytes([uint32]($base + $animBytes.Length)).CopyTo($animBytes, 9)
+    [byte[]]$all = $meshBytes + $skelBytes + $attBytes + $animBytes
+    $all += [byte]0
+    return $all
 }
 $twistMdl = TwistMdl "materials/twist.json"
 $twistModel = '{ "puppet": "models/twist.mdl", "width": 12, "height": 6 }'

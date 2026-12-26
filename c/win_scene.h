@@ -50,6 +50,8 @@
  *     treble/level exposed to SceneScript as audio.* / engine.audio.*.
  *   - M3.2n puppet .mdl warp meshes: MDLV/MDLS parser, default-pose bone skinning and
  *     CPU/GPU textured triangle rendering for model JSON "puppet" layers (no MDLA yet).
+ *   - M3.2o puppet animations: MDLA clips + scene animationlayers (loop/mirror/single,
+ *     override/additive), MDAT attachments on child layers, per-frame CPU/GPU poses.
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes
