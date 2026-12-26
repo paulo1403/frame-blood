@@ -17,13 +17,19 @@ int fb_video_width(FbVideo *v);
 int fb_video_height(FbVideo *v);
 double fb_video_fps(FbVideo *v);
 /*
- * Decodes the next frame into `dst_bgra` (top-down BGRA, opaque alpha, width*height*4 bytes).
+ * Prefetches the next video sample and reports its presentation timestamp in milliseconds
+ * relative to the start of the current loop (first frame after open/restart = 0).
+ * Returns 0 on frame, 1 on end of stream, negative on error.
+ */
+int fb_video_next_pts_ms(FbVideo *v, double *pts_ms);
+/*
+ * Decodes the prefetched frame into `dst_bgra` (top-down BGRA, opaque alpha, width*height*4 bytes).
  * Returns 0 on frame, 1 on end of stream, negative on error.
  */
 int fb_video_read_frame(FbVideo *v, unsigned char *dst_bgra);
-/* Seeks back to the start of the stream for looping. */
+/* Seeks video and audio back to 0 together and resets the loop epoch for looping. */
 void fb_video_restart(FbVideo *v);
-/* Non-blocking WASAPI feed step (loops audio on EOF). No-op when muted/no audio. */
+/* Non-blocking WASAPI feed step. Stops feeding when audio hits EOF until the next restart. */
 void fb_video_audio_feed(FbVideo *v);
 /* Pauses/stops or resumes the audio client with the video pause policy. */
 void fb_video_audio_pause(FbVideo *v, int paused);
