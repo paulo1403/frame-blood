@@ -331,7 +331,7 @@ $sparksJson = @'
     { "name": "sizechange", "starttime": 0, "endtime": 1, "startvalue": 1.0, "endvalue": 0.4 },
     { "name": "oscillatealpha", "frequencymin": 1.0, "frequencymax": 1.5, "scalemin": 0.7, "scalemax": 1.0, "phasemin": 0, "phasemax": 6.2831853, "blendinstart": 0, "blendinend": 0.1, "blendoutstart": 0.9, "blendoutend": 1.0 }
   ],
-  "renderer": [ { "name": "sprite" } ]
+  "renderer": [ { "name": "spritetrail", "length": 0.15, "minlength": 0.6, "maxlength": 1.6 } ]
 }
 '@
 $sparksMat = '{ "passes": [ { "blending": "additive", "shader": "genericparticle", "textures": ["materials/sparks.tex"], "combos": {}, "constantshadervalues": { "ui_editor_properties_overbright": 1.0 } } ] }'

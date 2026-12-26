@@ -1164,6 +1164,9 @@ struct ParticleSystem {
     bool animation_random = false;
     double sequence_mult = 1.0;
     double overbright = 1.0;
+    /* M3.2g renderer: 0 = sprite facing the screen, 1 = spritetrail (velocity-stretched) */
+    int renderer_kind = 0;
+    double trail_length = 0.05, trail_min = 0.0, trail_max = 10.0;
     std::vector<ParticleEmitter> emitters;
     ParticleSpawn spawn;
     std::vector<ParticleOp> ops;
@@ -1975,12 +1978,24 @@ static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const s
         }
     }
     if (const Json *rd = root.get("renderer"); rd && rd->type == Json::Arr && !rd->a.empty()) {
-        for (const Json &r : rd->a) {
-            std::string nm, ori;
-            if (r.type == Json::Obj && r.get("name")) fb_json_str(r.get("name"), nm);
-            if (nm != "sprite") return refuse("particle renderer '" + (nm.empty() ? std::string("?") : nm) + "' unsupported");
+        if (rd->a.size() != 1) return refuse("only one particle renderer is supported");
+        const Json &r = rd->a[0];
+        std::string nm, ori;
+        if (r.type == Json::Obj && r.get("name")) fb_json_str(r.get("name"), nm);
+        if (nm == "sprite") {
             if (r.type == Json::Obj && r.get("orientation")) fb_json_str(r.get("orientation"), ori);
             if (!ori.empty() && ori != "screen") return refuse("particle sprite orientation unsupported");
+            ps->renderer_kind = 0;
+        } else if (nm == "spritetrail") {
+            ps->renderer_kind = 1;
+            auto field = [&](const char *k, double fill) {
+                return std::clamp(fb_pj_num(&r, k, fill), 0.0, 10000.0);
+            };
+            ps->trail_length = field("length", 0.05);
+            ps->trail_min = field("minlength", 0.0);
+            ps->trail_max = std::max(ps->trail_min, field("maxlength", 10.0));
+        } else {
+            return refuse("particle renderer '" + (nm.empty() ? std::string("?") : nm) + "' unsupported");
         }
     }
     const Json *ems = root.get("emitter");
@@ -2517,7 +2532,7 @@ static void fb_p_advance_to(ParticleSystem &ps, double target) {
 }
 
 struct ParticleLook {
-    double size = 1.0, alpha = 1.0, r = 1.0, g = 1.0, b = 1.0, rot = 0.0;
+    double size = 1.0, len = 1.0, alpha = 1.0, r = 1.0, g = 1.0, b = 1.0, rot = 0.0;
     double dx = 0.0, dy = 0.0; /* M3.2e oscillateposition displacement (layer units) */
     int frame = 0;
 };
@@ -2535,6 +2550,7 @@ static double fb_pfade(double t, const double blend[4]) {
 static void fb_p_look(const ParticleSystem &ps, const ParticleAlive &pt, ParticleLook &out) {
     const double u = pt.life > 0.0 ? std::clamp(pt.age / pt.life, 0.0, 1.0) : 0.0;
     out.size = pt.size;
+    out.len = pt.size;
     out.alpha = pt.alpha;
     out.r = pt.r;
     out.g = pt.g;
@@ -2613,6 +2629,18 @@ static void fb_p_look(const ParticleSystem &ps, const ParticleAlive &pt, Particl
     out.r = std::clamp(out.r * ps.overbright, 0.0, 1.0);
     out.g = std::clamp(out.g * ps.overbright, 0.0, 1.0);
     out.b = std::clamp(out.b * ps.overbright, 0.0, 1.0);
+    /* M3.2g spritetrail: stretch along the velocity by length*speed, clamped to
+     * [minlength, maxlength] * particle size; the quad's local +v axis follows motion. */
+    out.len = out.size;
+    if (ps.renderer_kind == 1 && out.size > 0.0) {
+        const double speed = std::hypot(pt.vx, pt.vy);
+        if (speed > 1e-9) {
+            out.rot = std::atan2(-pt.vx, pt.vy);
+            const double lo = ps.trail_min * out.size;
+            const double hi = std::max(lo, ps.trail_max * out.size);
+            out.len = std::clamp(speed * ps.trail_length, lo, hi);
+        }
+    }
     out.frame = 0;
     if (ps.tex && !ps.tex->frames.empty()) {
         int n = (int)ps.tex->frames.size();
@@ -3855,13 +3883,13 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
             const double alpha = pl.alpha * la;
             if (alpha <= 0.0 || pl.size <= 0.0) continue;
             const double r = pl.r * lr, g = pl.g * lg, b = pl.b * lb;
-            const double half = pl.size * 0.5;
+            const double half_w = pl.size * 0.5, half_h = pl.len * 0.5;
             const double ppx = pt.px + pl.dx, ppy = pt.py + pl.dy;
             const double ca = std::cos(pl.rot), sa = std::sin(pl.rot);
             double minx = 1e300, maxx = -1e300, miny = 1e300, maxy = -1e300;
             for (int k = 0; k < 4; k++) {
-                double ddx = ((k == 0 || k == 3) ? -half : half);
-                double ddy = (k < 2) ? half : -half;
+                double ddx = ((k == 0 || k == 3) ? -half_w : half_w);
+                double ddy = (k < 2) ? half_h : -half_h;
                 double lx = ppx + ca * ddx - sa * ddy;
                 double ly = ppy + sa * ddx + ca * ddy;
                 double sx = W.a * lx + W.b * ly + W.tx;
@@ -3903,7 +3931,7 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                     const double rx = ca * dxl + sa * dyl;
                     const double ry = -sa * dxl + ca * dyl;
                     const double u = rx / pl.size + 0.5;
-                    const double v = 0.5 - ry / pl.size;
+                    const double v = pl.len > 1e-12 ? 0.5 - ry / pl.len : -1.0;
                     if (u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0) continue;
                     const double su = fu0 + fax * u + fbx * v;
                     const double sv = fv0 + fay * u + fby * v;
@@ -4456,7 +4484,7 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                     size_t px = (i / 4) % (size_t)W, py = (i / 4) / (size_t)W;
                     if (px >= 22 && px < 30 && py >= 26 && py < 34) continue; /* fx-gpu scroll */
                     if (px >= 22 && px < 42 && py >= 8 && py < 28) continue;  /* dust particle system */
-                    if (px >= 30 && px < 40 && py < 10) continue;             /* sparks particle system */
+                    if (px >= 28 && px < 44 && py < 12) continue;            /* sparks spritetrail particles */
                     if (px < 15 && py >= 14 && py < 34) continue;             /* swirl turbulence/attract */
                     for (int ch = 0; ch < 4; ch++) {
                         if (std::abs((int)a[i + ch] - (int)c[i + ch]) > 1) {
@@ -4490,8 +4518,8 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                     }
                     /* sparks (additive cyan, sphererandom around 36,33): present at t=0.6 */
                     int sparks_px = 0;
-                    for (int py = 0; py < 9; py++) {
-                        for (int px = 31; px < 40; px++) {
+                    for (int py = 0; py < 8; py++) {
+                        for (int px = 29; px < 44; px++) {
                             size_t idx = ((size_t)py * W + px) * 4;
                             if ((int)b[idx + 0] > 97 && (int)b[idx + 1] > 71) sparks_px++;
                         }
@@ -4671,6 +4699,28 @@ extern "C" int32_t fb_win_scene_selftest(void) {
             pt.age = 0.95;
             fb_p_look(ps, pt, lk);
             if (std::fabs(lk.size - 1.0) > 1e-9) return -80;
+            /* M3.2g spritetrail: stretch along velocity clamped to [min,max]*size */
+            ParticleSystem tr;
+            tr.renderer_kind = 1;
+            tr.trail_length = 0.2;
+            tr.trail_min = 0.5;
+            tr.trail_max = 2.0;
+            pt.age = 0.5;
+            pt.size = 1.0;
+            pt.vx = 10.0;
+            pt.vy = 0.0;
+            fb_p_look(tr, pt, lk);
+            if (std::fabs(lk.size - 1.0) > 1e-9 || std::fabs(lk.len - 2.0) > 1e-9 ||
+                std::fabs(lk.rot + 1.5707963267948966) > 1e-9)
+                return -88;
+            pt.vx = 0.0;
+            pt.vy = 4.0;
+            pt.size = 2.0;
+            fb_p_look(tr, pt, lk);
+            if (std::fabs(lk.len - 1.0) > 1e-9 || std::fabs(lk.rot) > 1e-9) return -89;
+            tr.renderer_kind = 0;
+            fb_p_look(tr, pt, lk);
+            if (std::fabs(lk.len - 2.0) > 1e-9) return -89;
         }
         /* M3.2f noise + turbulence/attract simulation mechanics. */
         {
@@ -5380,15 +5430,15 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                     }
                     auto sit = g->srvs.find(std::make_pair(ptex, img_idx));
                     if (sit == g->srvs.end()) continue;
-                    const double half = pl.size * 0.5;
+                    const double half_w = pl.size * 0.5, half_h = pl.len * 0.5;
                     const double ppx = pt.px + pl.dx, ppy = pt.py + pl.dy;
                     const double pca = std::cos(pl.rot), psa = std::sin(pl.rot);
                     const float cr = (float)(pl.r * lr * alpha), cg = (float)(pl.g * lg * alpha);
                     const float cb = (float)(pl.b * lb * alpha), ca = (float)alpha;
                     FbGpuVertex corner[4];
                     for (int k = 0; k < 4; k++) {
-                        const double lx = ppx + pca * (dxs[k] * half) - psa * (dys[k] * half);
-                        const double ly = ppy + psa * (dxs[k] * half) + pca * (dys[k] * half);
+                        const double lx = ppx + pca * (dxs[k] * half_w) - psa * (dys[k] * half_h);
+                        const double ly = ppy + psa * (dxs[k] * half_w) + pca * (dys[k] * half_h);
                         const double sx = PW.a * lx + PW.b * ly + PW.tx;
                         const double sy = PW.c * lx + PW.d * ly + PW.ty;
                         const double px = (sx - scene_left) * cover;

@@ -153,6 +153,10 @@ deferred (`docs/linux-status.md`).
   inside threshold, blend). fb_p_step applies operators in order with sim_clock; systems
   without movement keep fallback integration. Fixture we-scene `swirl` (region checks -82/-83);
   unit checks noise (-84), attract (-85), turbulence (-86), turbulent spawn (-87).
+- **M3.2g spritetrail renderer (DONE, 0.21.0)**: single `spritetrail` renderer
+  (length/minlength/maxlength), ParticleLook.len, rot along velocity (atan2(-vx,vy)),
+  stretch clamp(speed*length, min*size, max*size); CPU/GPU anisotropic particle quads
+  (half_w/half_h, v over len). Fixture sparks now trail; unit checks -88/-89; GPU compare OK.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
   user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
   SceneScript (embedded QuickJS; property scripts, mouse/time/audio input); puppet `.mdl`

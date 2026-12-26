@@ -34,6 +34,8 @@
  *     per-particle splitmix64 picks, fade envelopes and render-time position displacement.
  *   - M3.2f particle noise: gradient noise for turbulentvelocityrandom spawns and the
  *     turbulence operator, plus controlpointattract toward parsed control points.
+ *   - M3.2g spritetrail renderer: velocity-stretched particle quads (length/minlength/
+ *     maxlength, rot along velocity, anisotropic half_w/half_h in CPU and GPU paths).
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes

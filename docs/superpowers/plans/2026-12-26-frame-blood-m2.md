@@ -184,6 +184,12 @@
 - [x] Fixtures/checks: we-scene `swirl` particle layer (controlpoint 0 at 6 12; turbulentvelocityrandom; turbulence 0.12; controlpointattract scale 4 threshold 20), loop exclusion & presence/motion checks (-82/-83); unit math checks -84..-87.
 - [x] Verification: probe selftests scene rc=0 / gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.20.0; commit+push+CI.
 
+### Task 22: M3.2g spritetrail renderer (0.21.0)
+
+- [x] ParticleSystem renderer_kind/trail_length/trail_min/trail_max; parser accepts one sprite or spritetrail renderer, refuses others/multiple; ParticleLook.len; fb_p_look trail rotation/stretch; CPU raster_particles & GPU particle verts anisotropic size/len.
+- [x] Fixture: sparks.json renderer spritetrail length 0.15 minlength 0.6 maxlength 1.6; pkg regenerated 10252 bytes; selftest region/exclusion updated; unit trail checks (-88/-89).
+- [x] Verification: probe scene rc=0 / gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.21.0; commit+push+CI.
+
 ### Task 4: Verify + docs + push
 
 - [x] Local: two-screen screenshot — secondary DISPLAY2 shows `01-horizon`, primary DISPLAY1 shows `02-peak`, icons visible; rotation confirmed with 2s interval.
