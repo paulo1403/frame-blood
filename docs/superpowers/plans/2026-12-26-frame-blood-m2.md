@@ -87,6 +87,14 @@
 - [x] Verified with a fullscreen WinForms foreground window on the primary monitor while measuring motion on the secondary: playing 1172/5885 → paused 0/5885 → resumed 570/5885.
 - [x] Docs: Linux marked deferred with backlog (`docs/linux-status.md`); version 0.7.0; push + CI.
 
+### Task 9: Parallel subagents (DeepSeek opencode-go) — config, tray, audio
+
+- [x] Three isolated worktrees/branches (`m2/config`, `m2/tray`, `m2/audio`) from `53cf7d2`, each implemented by a subagent (`opencode-go/deepseek-v4.1-flash`) with own check/lint/tests/build + smoke: commits `847d5e3`, `2e4a907`, `6e6fe6c`.
+- [x] Orchestrator merged `m2/tray` clean, then `m2/audio` (conflicts in `cli.blood` help_text + `package.blood` libs resolved: both `shell32` and `mmdevapi`), then `m2/config` (conflicts in `cli.blood` enum/parse/help/tests + `main.blood` `run_resume`/`run_video`/dispatch resolved).
+- [x] Post-merge verification: 31 VM tests, check, lint, build; runtime smoke on two monitors: config save + resume, tray window present, `video --volume 50` runs clean, invalid `--volume 101` exits 2, missing config exit 1.
+- [x] Version bumped to 0.8.0; full merged branch pushed; CI green on both OSes; worktrees cleaned up.
+- Known limitation noted: audio and video loop independently (drift possible on long runs); mixed live playlists stay muted.
+
 ### Task 4: Verify + docs + push
 
 - [x] Local: two-screen screenshot — secondary DISPLAY2 shows `01-horizon`, primary DISPLAY1 shows `02-peak`, icons visible; rotation confirmed with 2s interval.
