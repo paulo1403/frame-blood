@@ -210,6 +210,14 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 63: M3.4l vertex-stage custom shaders: attribute/gl_Position/varying + vs_4_0 compile (0.62.0)
+
+- [x] Parser vertex mode with attribute declarations; vertex HLSL emitter (VSIn/VSOut, uniforms, consts, helpers) compiled vs_4_0 with its own cbuffer b0.
+- [x] Pass "vertexshader" loading, uniform value loading for VS, per-pass VS binding/restore in GPU draw.
+- [x] CPU reference affine quad/UV map evaluation and per-pixel inverse interpolation.
+- [x] Fixture tools/make_shadervert_fixture.ps1 + tests/fixtures/we-shadervert selftest -300..-302; GPU-vs-CPU selftest -111..-114.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smokes; docs+version 0.62.0; commit+push+CI.
+
 ### Task 62: M3.4k shader #define macros + file-scope const declarations (0.61.0)
 
 - [x] Object-like #define/#undef preprocessor pass with token substitution; other directives dropped.

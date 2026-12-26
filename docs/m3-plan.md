@@ -317,6 +317,9 @@ deferred (`docs/linux-status.md`).
 - **M3.4k shader #define macros + file-scope const (DONE, 0.61.0)**: object-like
   #define/#undef preprocessing, const globals -> HLSL static const + CPU once-per-pass eval;
   fixture we-shaderglobal (-297..-299) and GPU compare (-107..-110).
+- **M3.4l vertex-stage shaders (DONE, 0.62.0)**: pass `vertexshader` (.vert/.glsl) ->
+  attribute/gl_Position/varying, vs_4_0 compile, VS cbuffer b0, CPU affine quad reference;
+  fixture we-shadervert (-300..-302) and GPU compare (-111..-114).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

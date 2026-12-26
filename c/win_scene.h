@@ -121,6 +121,7 @@
  *   - M3.4i mat3/mat4 matrices + matrix uniforms (row-per-slot cbuffer, column-major JSON values).
  *   - M3.4j user-defined helper functions: typed return/params, nested calls, loops/matrices in helpers.
  *   - M3.4k shader preprocessor (#define/#undef object-like macros) + file-scope const declarations.
+ *   - M3.4l vertex-stage custom shaders: attribute/gl_Position/varying, vs_4_0 compile + CPU quad reference.
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes

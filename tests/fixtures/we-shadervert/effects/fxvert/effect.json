@@ -1,0 +1,1 @@
+{ "name": "fxvert", "passes": [ { "vertexshader": "shaders/fxvert.vert", "shader": "shaders/fxvert.frag", "blending": "normal" } ] }

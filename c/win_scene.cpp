@@ -6521,6 +6521,7 @@ struct GlslProgram {
     std::map<std::string, int> sampler_index;
     std::vector<GlslUniformDecl> uniforms;
     std::vector<std::pair<std::string, std::string>> varyings; /* (type, name) */
+    std::vector<std::pair<std::string, std::string>> attributes; /* M3.4l: vertex shader inputs (vecN, name) */
     std::vector<GlslGlobal> globals; /* M3.4k: `const type name = expr;` at file scope */
     std::vector<GlslFunc> funcs; /* M3.4j: user-defined helper functions (non-main) */
     std::vector<GlslStmtP> body;
@@ -6545,12 +6546,14 @@ struct ShaderExtraTex {
 };
 struct ShaderFx {
     bool valid = false;
+    bool is_vertex = false; /* M3.4l: compiled vertex stage (hlsl entry VSOut main(VSIn)) */
     std::string hlsl;
     std::string sampler_name; /* primary sampler (first declared) = layer / previous pass */
     std::vector<ShaderUniform> uniforms;
     std::vector<ShaderArrayUniform> array_uniforms; /* M3.4g uniform arrays (constant) */
     std::shared_ptr<GlslProgram> prog;
     std::vector<ShaderExtraTex> extra_tex; /* M3.4c extra sampler textures */
+    std::shared_ptr<ShaderFx> vertex;      /* M3.4l optional vertex stage attached to a pass */
 };
 
 static int glsl_type_comps(const std::string &t) {
@@ -6665,6 +6668,7 @@ struct GlslParser {
     const std::vector<GlslTok> *toks = nullptr;
     size_t pos = 0;
     std::string err;
+    bool vertex_mode = false; /* M3.4l: accept attribute declarations */
     const GlslTok &cur() const { return (*toks)[std::min(pos, toks->size() - 1)]; }
     const GlslTok &pk(size_t k) const { return (*toks)[std::min(pos + k, toks->size() - 1)]; }
     bool is_sym(const char *s) const { return cur().kind == GlslTok::Sym && cur().s == s; }
@@ -7133,17 +7137,41 @@ static std::string glsl_preprocess(const std::string &src) {
     return out;
 }
 
-static bool glsl_parse(const std::string &src, GlslProgram &prog, std::string &err) {
+static bool glsl_parse(const std::string &src, GlslProgram &prog, std::string &err, bool vertex_mode = false) {
     std::vector<GlslTok> toks;
     const std::string pp = glsl_preprocess(src);
     if (!glsl_tokenize(pp, toks, err)) return false;
     GlslParser p;
     p.toks = &toks;
+    p.vertex_mode = vertex_mode;
     while (p.err.empty() && p.cur().kind != GlslTok::End) {
         if (p.eat(";")) continue;
         if (p.is_id("precision")) {
             while (!p.is_sym(";") && p.cur().kind != GlslTok::End) p.pos++;
             p.eat(";");
+            continue;
+        }
+        if (p.is_id("attribute")) {
+            /* M3.4l: vertex shader input declaration. */
+            p.pos++;
+            const std::string atype = p.cur().kind == GlslTok::Id ? p.cur().s : std::string();
+            p.pos++;
+            if (!p.vertex_mode) {
+                err = "attribute is only valid in vertex shaders";
+                return false;
+            }
+            if (atype != "vec2" && atype != "vec3" && atype != "vec4") {
+                err = "unsupported attribute type '" + atype + "'";
+                return false;
+            }
+            if (p.cur().kind != GlslTok::Id) {
+                err = "expected attribute name";
+                return false;
+            }
+            const std::string aname = p.cur().s;
+            p.pos++;
+            if (!p.expect(";")) break;
+            prog.attributes.push_back({atype, aname});
             continue;
         }
         if (p.is_id("uniform")) {
@@ -7334,7 +7362,7 @@ static std::string glsl_type_of(const GlslExpr &e, const GlslProgram *prog,
     switch (e.kind) {
     case GlslExpr::Num: return "float";
     case GlslExpr::Ident: {
-        if (e.s == "gl_FragCoord" || e.s == "gl_FragColor") return "vec4";
+        if (e.s == "gl_FragCoord" || e.s == "gl_FragColor" || e.s == "gl_Position") return "vec4";
         auto it = tv.find(e.s);
         if (it != tv.end()) return it->second;
         if (prog)
@@ -7658,9 +7686,64 @@ static void glsl_emit_stmt(const GlslStmt &st, std::string &out, const std::stri
     }
 }
 
+/* M3.4l: HLSL helper functions shared by fragment and vertex shader compiles. */
+static std::string glsl_hlsl_helpers() {
+    std::string h;
+    h += "float fb_mod(float x, float y) { return x - y * floor(x / y); }\n";
+    h += "float2 fb_mod(float2 x, float2 y) { return x - y * floor(x / y); }\n";
+    h += "float3 fb_mod(float3 x, float3 y) { return x - y * floor(x / y); }\n";
+    h += "float4 fb_mod(float4 x, float4 y) { return x - y * floor(x / y); }\n";
+    h += "float2x2 fb_mat2_4(float a, float b, float c, float d) { float2x2 m; m[0] = float2(a, c); m[1] = float2(b, d); return m; }\n";
+    h += "float2x2 fb_mat2_2(float2 c0, float2 c1) { float2x2 m; m[0] = float2(c0.x, c1.x); m[1] = float2(c0.y, c1.y); return m; }\n";
+    h += "float2x2 fb_mat2_1(float s) { float2x2 m; m[0] = float2(s, 0.0); m[1] = float2(0.0, s); return m; }\n";
+    h += "float2 fb_col(float2x2 m, int i) { return i == 0 ? float2(m[0].x, m[1].x) : float2(m[0].y, m[1].y); }\n";
+    h += "float3x3 fb_mat3_9(float a, float b, float c, float d, float e, float f, float g, float h, float i) { float3x3 m; m[0] = float3(a, d, g); m[1] = float3(b, e, h); m[2] = float3(c, f, i); return m; }\n";
+    h += "float3x3 fb_mat3_3(float3 c0, float3 c1, float3 c2) { float3x3 m; m[0] = float3(c0.x, c1.x, c2.x); m[1] = float3(c0.y, c1.y, c2.y); m[2] = float3(c0.z, c1.z, c2.z); return m; }\n";
+    h += "float3x3 fb_mat3_1(float s) { float3x3 m; m[0] = float3(s, 0.0, 0.0); m[1] = float3(0.0, s, 0.0); m[2] = float3(0.0, 0.0, s); return m; }\n";
+    h += "float3 fb_col3(float3x3 m, int i) { return i == 0 ? float3(m[0].x, m[1].x, m[2].x) : i == 1 ? float3(m[0].y, m[1].y, m[2].y) : float3(m[0].z, m[1].z, m[2].z); }\n";
+    h += "float4x4 fb_mat4_16(float a0, float a1, float a2, float a3, float a4, float a5, float a6, float a7, float a8, float a9, float a10, float a11, float a12, float a13, float a14, float a15) { float4x4 m; m[0] = float4(a0, a4, a8, a12); m[1] = float4(a1, a5, a9, a13); m[2] = float4(a2, a6, a10, a14); m[3] = float4(a3, a7, a11, a15); return m; }\n";
+    h += "float4x4 fb_mat4_4(float4 c0, float4 c1, float4 c2, float4 c3) { float4x4 m; m[0] = float4(c0.x, c1.x, c2.x, c3.x); m[1] = float4(c0.y, c1.y, c2.y, c3.y); m[2] = float4(c0.z, c1.z, c2.z, c3.z); m[3] = float4(c0.w, c1.w, c2.w, c3.w); return m; }\n";
+    h += "float4x4 fb_mat4_1(float s) { float4x4 m; m[0] = float4(s, 0.0, 0.0, 0.0); m[1] = float4(0.0, s, 0.0, 0.0); m[2] = float4(0.0, 0.0, s, 0.0); m[3] = float4(0.0, 0.0, 0.0, s); return m; }\n";
+    h += "float4 fb_col4(float4x4 m, int i) { return i == 0 ? float4(m[0].x, m[1].x, m[2].x, m[3].x) : i == 1 ? float4(m[0].y, m[1].y, m[2].y, m[3].y) : i == 2 ? float4(m[0].z, m[1].z, m[2].z, m[3].z) : float4(m[0].w, m[1].w, m[2].w, m[3].w); }\n";
+    return h;
+}
+
+/* Emits local HLSL declarations for the uniforms (scalars/vectors, row-per-slot matrices,
+ * constant array uniforms) from the cbuffer slots shu0.. in declaration order. */
+static void glsl_hlsl_uniform_locals(const ShaderFx &fx, std::string &h) {
+    int slot = 0;
+    for (size_t i = 0; i < fx.uniforms.size(); i++) {
+        const ShaderUniform &u = fx.uniforms[i];
+        if (u.rows > 1) {
+            /* M3.4i: matrix uniform; cbuffer row r occupies one float4 slot (row r of the matrix). */
+            h += "    " + glsl_hlsl_type("mat" + std::to_string(u.rows)) + " " + u.name + ";\n";
+            for (int r = 0; r < u.rows; r++) {
+                const std::string sw = u.rows == 2 ? ".xy" : u.rows == 3 ? ".xyz" : "";
+                h += "    " + u.name + "[" + std::to_string(r) + "] = shu" + std::to_string(slot++) + sw + ";\n";
+            }
+            continue;
+        }
+        const char *sw = u.comps == 1 ? ".x" : u.comps == 2 ? ".xy" : u.comps == 3 ? ".xyz" : "";
+        const std::string type = u.comps == 1 ? "float" : u.comps == 2 ? "float2" : u.comps == 3 ? "float3" : "float4";
+        h += "    " + type + " " + u.name + " = shu" + std::to_string(slot++) + sw + ";\n";
+    }
+    for (const ShaderArrayUniform &au : fx.array_uniforms) {
+        const char *sw = au.comps == 1 ? ".x" : au.comps == 2 ? ".xy" : au.comps == 3 ? ".xyz" : "";
+        const std::string type =
+            au.comps == 1 ? "float" : au.comps == 2 ? "float2" : au.comps == 3 ? "float3" : "float4";
+        h += "    " + type + " " + au.name + "[" + std::to_string(au.count) + "];\n";
+        for (int e = 0; e < au.count; e++)
+            h += "    " + au.name + "[" + std::to_string(e) + "] = shu" + std::to_string(slot++) + sw + ";\n";
+    }
+}
+
 static bool glsl_compile_shaderfx(const std::string &src, ShaderFx &fx, std::string &err) {
     GlslProgram prog;
     if (!glsl_parse(src, prog, err)) return false;
+    if (!prog.attributes.empty()) {
+        err = "attribute outside vertex shader";
+        return false;
+    }
     if (prog.samplers.empty()) {
         err = "missing uniform sampler2D";
         return false;
@@ -7703,22 +7786,7 @@ static bool glsl_compile_shaderfx(const std::string &src, ShaderFx &fx, std::str
             h += "Texture2D " + prog.samplers[i] + " : register(t" + std::to_string(i) + ");\n";
     }
     h += "SamplerState smp0 : register(s0);\n";
-    h += "float fb_mod(float x, float y) { return x - y * floor(x / y); }\n";
-    h += "float2 fb_mod(float2 x, float2 y) { return x - y * floor(x / y); }\n";
-    h += "float3 fb_mod(float3 x, float3 y) { return x - y * floor(x / y); }\n";
-    h += "float4 fb_mod(float4 x, float4 y) { return x - y * floor(x / y); }\n";
-    h += "float2x2 fb_mat2_4(float a, float b, float c, float d) { float2x2 m; m[0] = float2(a, c); m[1] = float2(b, d); return m; }\n";
-    h += "float2x2 fb_mat2_2(float2 c0, float2 c1) { float2x2 m; m[0] = float2(c0.x, c1.x); m[1] = float2(c0.y, c1.y); return m; }\n";
-    h += "float2x2 fb_mat2_1(float s) { float2x2 m; m[0] = float2(s, 0.0); m[1] = float2(0.0, s); return m; }\n";
-    h += "float2 fb_col(float2x2 m, int i) { return i == 0 ? float2(m[0].x, m[1].x) : float2(m[0].y, m[1].y); }\n";
-    h += "float3x3 fb_mat3_9(float a, float b, float c, float d, float e, float f, float g, float h, float i) { float3x3 m; m[0] = float3(a, d, g); m[1] = float3(b, e, h); m[2] = float3(c, f, i); return m; }\n";
-    h += "float3x3 fb_mat3_3(float3 c0, float3 c1, float3 c2) { float3x3 m; m[0] = float3(c0.x, c1.x, c2.x); m[1] = float3(c0.y, c1.y, c2.y); m[2] = float3(c0.z, c1.z, c2.z); return m; }\n";
-    h += "float3x3 fb_mat3_1(float s) { float3x3 m; m[0] = float3(s, 0.0, 0.0); m[1] = float3(0.0, s, 0.0); m[2] = float3(0.0, 0.0, s); return m; }\n";
-    h += "float3 fb_col3(float3x3 m, int i) { return i == 0 ? float3(m[0].x, m[1].x, m[2].x) : i == 1 ? float3(m[0].y, m[1].y, m[2].y) : float3(m[0].z, m[1].z, m[2].z); }\n";
-    h += "float4x4 fb_mat4_16(float a0, float a1, float a2, float a3, float a4, float a5, float a6, float a7, float a8, float a9, float a10, float a11, float a12, float a13, float a14, float a15) { float4x4 m; m[0] = float4(a0, a4, a8, a12); m[1] = float4(a1, a5, a9, a13); m[2] = float4(a2, a6, a10, a14); m[3] = float4(a3, a7, a11, a15); return m; }\n";
-    h += "float4x4 fb_mat4_4(float4 c0, float4 c1, float4 c2, float4 c3) { float4x4 m; m[0] = float4(c0.x, c1.x, c2.x, c3.x); m[1] = float4(c0.y, c1.y, c2.y, c3.y); m[2] = float4(c0.z, c1.z, c2.z, c3.z); m[3] = float4(c0.w, c1.w, c2.w, c3.w); return m; }\n";
-    h += "float4x4 fb_mat4_1(float s) { float4x4 m; m[0] = float4(s, 0.0, 0.0, 0.0); m[1] = float4(0.0, s, 0.0, 0.0); m[2] = float4(0.0, 0.0, s, 0.0); m[3] = float4(0.0, 0.0, 0.0, s); return m; }\n";
-    h += "float4 fb_col4(float4x4 m, int i) { return i == 0 ? float4(m[0].x, m[1].x, m[2].x, m[3].x) : i == 1 ? float4(m[0].y, m[1].y, m[2].y, m[3].y) : i == 2 ? float4(m[0].z, m[1].z, m[2].z, m[3].z) : float4(m[0].w, m[1].w, m[2].w, m[3].w); }\n";
+    h += glsl_hlsl_helpers();
     /* M3.4k: file-scope const declarations (static const in HLSL, evaluated in program order). */
     {
         std::map<std::string, std::string> gtv;
@@ -7746,35 +7814,116 @@ static bool glsl_compile_shaderfx(const std::string &src, ShaderFx &fx, std::str
     h += "struct PSIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 col : COLOR0; };\n";
     h += "float4 main(PSIn i) : SV_Target {\n";
     for (const auto &v : prog.varyings) h += "    float2 " + v.second + " = i.uv;\n";
-    int slot = 0;
-    for (size_t i = 0; i < out.uniforms.size(); i++) {
-        const ShaderUniform &u = out.uniforms[i];
-        if (u.rows > 1) {
-            /* M3.4i: matrix uniform; cbuffer row r occupies one float4 slot (row r of the matrix). */
-            h += "    " + glsl_hlsl_type("mat" + std::to_string(u.rows)) + " " + u.name + ";\n";
-            for (int r = 0; r < u.rows; r++) {
-                const std::string sw = u.rows == 2 ? ".xy" : u.rows == 3 ? ".xyz" : "";
-                h += "    " + u.name + "[" + std::to_string(r) + "] = shu" + std::to_string(slot++) + sw + ";\n";
-            }
-            continue;
-        }
-        const char *sw = u.comps == 1 ? ".x" : u.comps == 2 ? ".xy" : u.comps == 3 ? ".xyz" : "";
-        const std::string type = u.comps == 1 ? "float" : u.comps == 2 ? "float2" : u.comps == 3 ? "float3" : "float4";
-        h += "    " + type + " " + u.name + " = shu" + std::to_string(slot++) + sw + ";\n";
-    }
-    for (const ShaderArrayUniform &au : out.array_uniforms) {
-        const char *sw = au.comps == 1 ? ".x" : au.comps == 2 ? ".xy" : au.comps == 3 ? ".xyz" : "";
-        const std::string type =
-            au.comps == 1 ? "float" : au.comps == 2 ? "float2" : au.comps == 3 ? "float3" : "float4";
-        h += "    " + type + " " + au.name + "[" + std::to_string(au.count) + "];\n";
-        for (int e = 0; e < au.count; e++)
-            h += "    " + au.name + "[" + std::to_string(e) + "] = shu" + std::to_string(slot++) + sw + ";\n";
-    }
+    glsl_hlsl_uniform_locals(out, h);
     h += "    float4 gl_FragCoord = float4(i.pos.xy, 0.0, 1.0);\n";
     h += "    float4 fb_out = float4(0.0, 0.0, 0.0, 0.0);\n";
     std::map<std::string, std::string> type_vars;
     for (const auto &st : prog.body) glsl_emit_stmt(*st, h, "    ", &prog, type_vars);
     h += "    return fb_out;\n}\n";
+    out.hlsl = h;
+    out.prog = std::make_shared<GlslProgram>(std::move(prog));
+    out.valid = true;
+    fx = std::move(out);
+    return true;
+}
+
+/* M3.4l: compile a vertex-stage shader (fullscreen quad pass): attributes map from the quad
+ * vertex (a_Position = NDC xy, a_TexCoord = uv, a_Color = col); gl_Position is written and the
+ * first varying vec2 is returned as TEXCOORD0 (consumed by the fragment stage's varyings). */
+static bool glsl_compile_vertexfx(const std::string &src, ShaderFx &fx, std::string &err) {
+    GlslProgram prog;
+    if (!glsl_parse(src, prog, err, true)) return false;
+    if (prog.body.empty()) {
+        err = "missing void main()";
+        return false;
+    }
+    if (!prog.samplers.empty()) {
+        err = "sampler2D uniforms are not supported in vertex shaders";
+        return false;
+    }
+    ShaderFx out;
+    out.is_vertex = true;
+    for (const auto &u : prog.uniforms) {
+        if (u.array_size > 1) {
+            ShaderArrayUniform au;
+            au.name = u.name;
+            au.comps = u.comps;
+            au.count = u.array_size;
+            au.data.assign((size_t)au.count * 4, 0.0f);
+            out.array_uniforms.push_back(std::move(au));
+        } else {
+            ShaderUniform su;
+            su.name = u.name;
+            su.comps = u.comps;
+            su.rows = u.rows;
+            out.uniforms.push_back(su);
+        }
+    }
+    int slots = 0;
+    for (const ShaderUniform &su : out.uniforms) slots += su.rows;
+    for (const ShaderArrayUniform &au : out.array_uniforms) slots += au.count;
+    if (slots > 16) {
+        err = "too many uniform slots (max 16)";
+        return false;
+    }
+    std::string h;
+    h += "cbuffer ShaderParams : register(b0) {\n";
+    for (int i = 0; i < slots; i++) h += "    float4 shu" + std::to_string(i) + ";\n";
+    h += "};\n";
+    h += glsl_hlsl_helpers();
+    {
+        std::map<std::string, std::string> gtv;
+        for (const GlslGlobal &g : prog.globals) {
+            h += "static const " + glsl_hlsl_type(g.type) + " " + g.name + " = ";
+            if (g.expr) glsl_emit_expr(*g.expr, h, &prog, gtv);
+            else h += "0";
+            h += ";\n";
+            gtv[g.name] = g.type;
+        }
+    }
+    for (const GlslFunc &f : prog.funcs) {
+        std::map<std::string, std::string> ftv;
+        h += glsl_hlsl_type(f.ret_type) + " fb_fn_" + f.name + "(";
+        for (size_t pi = 0; pi < f.params.size(); pi++) {
+            if (pi) h += ", ";
+            h += glsl_hlsl_type(f.params[pi].first) + " " + f.params[pi].second;
+            ftv[f.params[pi].second] = f.params[pi].first;
+        }
+        h += ") {\n";
+        for (const auto &st : f.body) glsl_emit_stmt(*st, h, "    ", &prog, ftv);
+        h += "}\n";
+    }
+    h += "struct VSIn { float2 pos : POSITION; float2 uv : TEXCOORD0; float4 col : COLOR0; };\n";
+    h += "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 col : COLOR0; };\n";
+    h += "VSOut main(VSIn i) {\n";
+    glsl_hlsl_uniform_locals(out, h);
+    for (const auto &v : prog.varyings) h += "    float2 " + v.second + " = float2(0.0, 0.0);\n";
+    std::map<std::string, std::string> type_vars;
+    for (const auto &at : prog.attributes) {
+        const std::string &tn = at.first;
+        const std::string &nm = at.second;
+        if (nm == "a_Position") {
+            if (tn == "vec2") h += "    float2 a_Position = i.pos;\n";
+            else if (tn == "vec3") h += "    float3 a_Position = float3(i.pos, 0.0);\n";
+            else h += "    float4 a_Position = float4(i.pos, 0.0, 1.0);\n";
+        } else if (nm == "a_TexCoord" && tn == "vec2") {
+            h += "    float2 a_TexCoord = i.uv;\n";
+        } else if (nm == "a_Color" && tn == "vec4") {
+            h += "    float4 a_Color = i.col;\n";
+        } else {
+            err = "unsupported vertex attribute " + tn + " " + nm;
+            return false;
+        }
+        type_vars[nm] = tn;
+    }
+    h += "    float4 gl_Position = float4(i.pos, 0.0, 1.0);\n";
+    for (const auto &st : prog.body) glsl_emit_stmt(*st, h, "    ", &prog, type_vars);
+    h += "    VSOut o;\n";
+    h += "    o.pos = gl_Position;\n";
+    if (!prog.varyings.empty()) h += "    o.uv = " + prog.varyings[0].second + ";\n";
+    else h += "    o.uv = i.uv;\n";
+    h += "    o.col = float4(1.0, 1.0, 1.0, 1.0);\n";
+    h += "    return o;\n}\n";
     out.hlsl = h;
     out.prog = std::make_shared<GlslProgram>(std::move(prog));
     out.valid = true;
@@ -8386,6 +8535,130 @@ static bool glsl_eval_expr(const GlslExpr &e, GlslEvalEnv &env, GlslVal &out) {
 
 /* Applies the CPU reference evaluator pixel-by-pixel (UV = pixel centre, clamp-to-edge bilinear
  * source sampling, RGBA output clamped to [0,1] like the UNORM GPU target). */
+/* M3.4l: CPU evaluation of a vertex stage on the fullscreen quad. The quad is parameterised
+ * by (u,v) in [0,1]^2: input a_Position = (2u-1, 1-2v), a_TexCoord = (u,v). The VS output must
+ * be affine in (u,v) (typical 2D pass: identity/flip/scale/offset of the quad and UVs); the
+ * affine map gives the interpolated varying (TEXCOORD0) for every output pixel. */
+struct FbVsQuad {
+    bool valid = false;
+    bool affine = false;
+    float p00x = 0, p00y = 0, dux = 1, duy = 0, dvx = 0, dvy = -1; /* NDC position */
+    float t00x = 0, t00y = 0, tux = 1, tuy = 0, tvx = 0, tvy = 1; /* first varying */
+};
+static bool fb_vs_eval_corner(const ShaderFx &vfx, double u, double v, float &px, float &py, float &tx,
+                              float &ty) {
+    if (!vfx.valid || !vfx.prog) return false;
+    GlslEvalEnv venv;
+    venv.prog = vfx.prog.get();
+    for (const ShaderUniform &un : vfx.uniforms) {
+        GlslVal val;
+        if (un.rows > 1) {
+            val.rows = un.rows;
+            val.n = un.comps;
+            const int words = std::min(16, un.rows * un.comps);
+            for (int k = 0; k < words; k++) val.v[k] = un.val[k];
+        } else {
+            val.n = std::max(1, std::min(4, un.comps));
+            for (int c = 0; c < 4; c++) val.v[c] = un.val[c];
+        }
+        venv.vars[un.name] = val;
+    }
+    {
+        GlslEvalEnv genv = venv;
+        for (const GlslGlobal &g : vfx.prog->globals) {
+            const int gm = glsl_mat_dim(g.type);
+            const int gn = gm > 0 ? gm : glsl_type_comps(g.type);
+            GlslVal gv;
+            if (gm > 0) {
+                gv.rows = gm;
+                gv.n = gm;
+            } else {
+                gv.n = gn > 0 ? gn : 1;
+            }
+            if (g.expr && !glsl_eval_expr(*g.expr, genv, gv)) continue;
+            if (gm == 0 && gn > 0 && gv.rows == 1 && gv.n != gn) gv = glsl_construct(gn, {gv});
+            genv.vars[g.name] = gv;
+            venv.vars[g.name] = gv;
+        }
+    }
+    for (const auto &at : vfx.prog->attributes) {
+        const std::string &tn = at.first;
+        const std::string &nm = at.second;
+        if (nm == "a_Position") {
+            GlslVal pv;
+            pv.n = tn == "vec2" ? 2 : tn == "vec3" ? 3 : 4;
+            pv.v[0] = (float)(2.0 * u - 1.0);
+            pv.v[1] = (float)(1.0 - 2.0 * v);
+            pv.v[2] = 0.0f;
+            pv.v[3] = 1.0f;
+            venv.vars[nm] = pv;
+        } else if (nm == "a_TexCoord" && tn == "vec2") {
+            GlslVal tv;
+            tv.n = 2;
+            tv.v[0] = (float)u;
+            tv.v[1] = (float)v;
+            venv.vars[nm] = tv;
+        } else if (nm == "a_Color" && tn == "vec4") {
+            GlslVal cv;
+            cv.n = 4;
+            cv.v[0] = cv.v[1] = cv.v[2] = cv.v[3] = 1.0f;
+            venv.vars[nm] = cv;
+        } else {
+            return false;
+        }
+    }
+    GlslVal gp;
+    gp.n = 4;
+    gp.v[0] = (float)(2.0 * u - 1.0);
+    gp.v[1] = (float)(1.0 - 2.0 * v);
+    gp.v[2] = 0.0f;
+    gp.v[3] = 1.0f;
+    venv.vars["gl_Position"] = gp;
+    bool returned = false;
+    GlslVal ret;
+    if (!glsl_eval_stmts(vfx.prog->body, venv, returned, ret)) return false;
+    const GlslVal &pos = venv.vars["gl_Position"];
+    px = pos.v[0];
+    py = pos.v[1];
+    if (!vfx.prog->varyings.empty()) {
+        auto vit = venv.vars.find(vfx.prog->varyings[0].second);
+        if (vit == venv.vars.end() || vit->second.n < 2) return false;
+        tx = vit->second.v[0];
+        ty = vit->second.v[1];
+    } else {
+        tx = (float)u;
+        ty = (float)v;
+    }
+    return true;
+}
+static FbVsQuad fb_vs_quad(const ShaderFx &vfx) {
+    FbVsQuad q;
+    if (!vfx.is_vertex || !vfx.valid || !vfx.prog) return q;
+    float px[4], py[4], tx[4], ty[4];
+    const double us[4] = {0.0, 1.0, 0.0, 1.0};
+    const double vs[4] = {0.0, 0.0, 1.0, 1.0};
+    for (int k = 0; k < 4; k++)
+        if (!fb_vs_eval_corner(vfx, us[k], vs[k], px[k], py[k], tx[k], ty[k])) return q;
+    q.valid = true;
+    q.p00x = px[0];
+    q.p00y = py[0];
+    q.dux = px[1] - px[0];
+    q.duy = py[1] - py[0];
+    q.dvx = px[2] - px[0];
+    q.dvy = py[2] - py[0];
+    q.t00x = tx[0];
+    q.t00y = ty[0];
+    q.tux = tx[1] - tx[0];
+    q.tuy = ty[1] - ty[0];
+    q.tvx = tx[2] - tx[0];
+    q.tvy = ty[2] - ty[0];
+    q.affine = std::fabs((px[3] - px[0]) - (q.dux + q.dvx)) < 1e-4 &&
+               std::fabs((py[3] - py[0]) - (q.duy + q.dvy)) < 1e-4 &&
+               std::fabs((tx[3] - tx[0]) - (q.tux + q.tvx)) < 1e-4 &&
+               std::fabs((ty[3] - ty[0]) - (q.tuy + q.tvy)) < 1e-4;
+    return q;
+}
+
 static void fb_shaderfx_apply_cpu(const float *src, float *dst, int w, int h, const ShaderFx &fx,
                                   const std::vector<ShaderUniform> *uniform_values = nullptr) {
     if (!fx.valid || !fx.prog || w <= 0 || h <= 0) {
@@ -8440,6 +8713,17 @@ static void fb_shaderfx_apply_cpu(const float *src, float *dst, int w, int h, co
             global_vals[g.name] = gv;
         }
     }
+    /* M3.4l: optional vertex stage; require an affine quad map so pixels can be inverted. */
+    FbVsQuad vsq;
+    bool has_vs = false;
+    if (fx.vertex && fx.vertex->valid) {
+        vsq = fb_vs_quad(*fx.vertex);
+        if (!vsq.valid || !vsq.affine) {
+            memcpy(dst, src, (size_t)w * (size_t)h * 4 * sizeof(float));
+            return;
+        }
+        has_vs = true;
+    }
     for (int y = 0; y < h; y++) {
         for (int x = 0; x < w; x++) {
             env.vars.clear();
@@ -8460,7 +8744,27 @@ static void fb_shaderfx_apply_cpu(const float *src, float *dst, int w, int h, co
                 env.vars[u.name] = v;
             }
             for (const auto &gv : global_vals) env.vars[gv.first] = gv.second;
-            const float pu = ((float)x + 0.5f) / (float)w, pv = ((float)y + 0.5f) / (float)h;
+            float pu = ((float)x + 0.5f) / (float)w, pv = ((float)y + 0.5f) / (float)h;
+            if (has_vs) {
+                const float nx = pu * 2.0f - 1.0f, ny = 1.0f - pv * 2.0f;
+                const float dx = nx - vsq.p00x, dy = ny - vsq.p00y;
+                const float det = vsq.dux * vsq.dvy - vsq.dvx * vsq.duy;
+                if (std::fabs(det) < 1e-12f) {
+                    float *d = dst + ((size_t)y * (size_t)w + (size_t)x) * 4;
+                    d[0] = d[1] = d[2] = d[3] = 0.0f;
+                    continue;
+                }
+                const float qu = (dx * vsq.dvy - dy * vsq.dvx) / det;
+                const float qv = (vsq.dux * dy - vsq.duy * dx) / det;
+                if (qu < 0.0f || qu > 1.0f || qv < 0.0f || qv > 1.0f) {
+                    /* outside the transformed quad: GPU leaves the cleared target transparent */
+                    float *d = dst + ((size_t)y * (size_t)w + (size_t)x) * 4;
+                    d[0] = d[1] = d[2] = d[3] = 0.0f;
+                    continue;
+                }
+                pu = vsq.t00x + qu * vsq.tux + qv * vsq.tvx;
+                pv = vsq.t00y + qu * vsq.tuy + qv * vsq.tvy;
+            }
             for (const auto &vr : fx.prog->varyings) {
                 GlslVal uv;
                 uv.n = 2;
@@ -8540,6 +8844,99 @@ static int fb_detect_effect_kind(const std::string &file, const Vfs &vfs) {
         }
     }
     return -1;
+}
+
+/* M3.4l: load shader uniform values (scalars/vectors/matrix uniforms + array uniforms) from
+ * the pass constantshadervalues in the scene instance (inst_passes) or effect file
+ * (def_passes). allow_bindings enables timeline/SceneScript bindings on scalar/vector uniforms. */
+static void fb_load_shader_uniforms(ShaderFx &fx, const Json *inst_passes, const Json *def_passes,
+                                    const std::string &label, Diag &diag, bool allow_bindings) {
+    for (ShaderUniform &u : fx.uniforms) {
+        const std::string alt = "ui_editor_properties_" + u.name;
+        const char *keys[2] = {u.name.c_str(), alt.c_str()};
+        if (u.rows > 1) {
+            /* M3.4i: matrix uniform values from constantshadervalues: flat column-major
+             * array of N*N numbers (GLSL constructor order) or N column arrays. */
+            const Json *raw = nullptr;
+            for (int pass_sel = 0; pass_sel < 2 && !raw; pass_sel++) {
+                const Json *ps = pass_sel == 0 ? inst_passes : def_passes;
+                for (int ki = 0; ki < 2 && !raw; ki++) raw = fb_passes_const_raw(ps, keys[ki]);
+            }
+            const Json *d = raw ? fb_dyn_value(raw) : nullptr;
+            const int N = u.rows;
+            if (d && d->type == Json::Arr && (int)d->a.size() == N * N) {
+                for (int k = 0; k < N * N; k++) {
+                    double s = 0.0;
+                    if (fb_json_num(&d->a[(size_t)k], s)) u.val[(k % N) * N + (k / N)] = (float)s;
+                }
+            } else if (d && d->type == Json::Arr && (int)d->a.size() == N) {
+                for (int c = 0; c < N; c++) {
+                    const Json *col = &d->a[(size_t)c];
+                    if (col->type != Json::Arr || (int)col->a.size() != N) continue;
+                    for (int r = 0; r < N; r++) {
+                        double s = 0.0;
+                        if (fb_json_num(&col->a[(size_t)r], s)) u.val[r * N + c] = (float)s;
+                    }
+                }
+            }
+            continue;
+        }
+        bool got = false;
+        for (int pass_sel = 0; pass_sel < 2 && !got; pass_sel++) {
+            const Json *ps = pass_sel == 0 ? inst_passes : def_passes;
+            for (int ki = 0; ki < 2 && !got; ki++) {
+                double v[4] = {0.0, 0.0, 0.0, 0.0};
+                if (fb_passes_const_vec(ps, keys[ki], v, u.comps)) {
+                    for (int k = 0; k < u.comps && k < 4; k++) u.val[k] = (float)v[k];
+                    got = true;
+                } else {
+                    double s = 0.0;
+                    if (u.comps == 1 && fb_passes_const_num(ps, keys[ki], s)) {
+                        u.val[0] = (float)s;
+                        got = true;
+                    }
+                }
+            }
+        }
+        if (!allow_bindings) continue;
+        /* M3.4b: optional timeline / SceneScript binding on the uniform constant. */
+        const Json *raw = nullptr;
+        for (int pass_sel = 0; pass_sel < 2 && !raw; pass_sel++) {
+            const Json *ps = pass_sel == 0 ? inst_passes : def_passes;
+            for (int ki = 0; ki < 2 && !raw; ki++) raw = fb_passes_const_raw(ps, keys[ki]);
+        }
+        if (const Json *anim = fb_prop_animation(raw)) {
+            Timeline tl;
+            if (fb_parse_timeline(anim, label, u.name.c_str(), tl, diag)) u.anim = std::move(tl);
+        }
+        if (fb_prop_script_src(raw))
+            (void)fb_compile_script(raw, label, u.name.c_str(), u.script, diag);
+    }
+    /* M3.4g: constant array uniforms from constantshadervalues (JSON array). */
+    for (ShaderArrayUniform &au : fx.array_uniforms) {
+        const std::string alt = "ui_editor_properties_" + au.name;
+        const char *keys[2] = {au.name.c_str(), alt.c_str()};
+        const Json *raw = nullptr;
+        for (int pass_sel = 0; pass_sel < 2 && !raw; pass_sel++) {
+            const Json *ps = pass_sel == 0 ? inst_passes : def_passes;
+            for (int ki = 0; ki < 2 && !raw; ki++) raw = fb_passes_const_raw(ps, keys[ki]);
+        }
+        const Json *d = raw ? fb_dyn_value(raw) : nullptr;
+        if (!d || d->type != Json::Arr) continue;
+        for (int e = 0; e < au.count && e < (int)d->a.size(); e++) {
+            double t[4] = {0.0, 0.0, 0.0, 0.0};
+            int got = fb_json_vec(&d->a[e], t, au.comps);
+            if (got <= 0) {
+                double s = 0.0;
+                if (fb_json_num(&d->a[e], s)) {
+                    got = 1;
+                    t[0] = s;
+                }
+            }
+            for (int k = 0; k < au.comps && k < 4 && k < got; k++)
+                au.data[(size_t)e * 4 + (size_t)k] = (float)t[k];
+        }
+    }
 }
 
 static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &texcache, const std::string &label,
@@ -8816,92 +9213,42 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &tex
                         fail_msg = "shader '" + got_path + "' ignored (" + serr + ")";
                         break;
                     }
-                    for (ShaderUniform &u : fx->uniforms) {
-                        const std::string alt = "ui_editor_properties_" + u.name;
-                        const char *keys[2] = {u.name.c_str(), alt.c_str()};
-                        if (u.rows > 1) {
-                            /* M3.4i: matrix uniform values from constantshadervalues: flat column-major
-                             * array of N*N numbers (GLSL constructor order) or N column arrays. */
-                            const Json *raw = nullptr;
-                            for (int pass_sel = 0; pass_sel < 2 && !raw; pass_sel++) {
-                                const Json *ps = pass_sel == 0 ? inst_passes : def_passes;
-                                for (int ki = 0; ki < 2 && !raw; ki++) raw = fb_passes_const_raw(ps, keys[ki]);
-                            }
-                            const Json *d = raw ? fb_dyn_value(raw) : nullptr;
-                            const int N = u.rows;
-                            if (d && d->type == Json::Arr && (int)d->a.size() == N * N) {
-                                for (int k = 0; k < N * N; k++) {
-                                    double s = 0.0;
-                                    if (fb_json_num(&d->a[(size_t)k], s))
-                                        u.val[(k % N) * N + (k / N)] = (float)s;
-                                }
-                            } else if (d && d->type == Json::Arr && (int)d->a.size() == N) {
-                                for (int c = 0; c < N; c++) {
-                                    const Json *col = &d->a[(size_t)c];
-                                    if (col->type != Json::Arr || (int)col->a.size() != N) continue;
-                                    for (int r = 0; r < N; r++) {
-                                        double s = 0.0;
-                                        if (fb_json_num(&col->a[(size_t)r], s)) u.val[r * N + c] = (float)s;
-                                    }
-                                }
-                            }
-                            continue;
-                        }
-                        bool got = false;
-                        for (int pass_sel = 0; pass_sel < 2 && !got; pass_sel++) {
-                            const Json *ps = pass_sel == 0 ? inst_passes : def_passes;
-                            for (int ki = 0; ki < 2 && !got; ki++) {
-                                double v[4] = {0.0, 0.0, 0.0, 0.0};
-                                if (fb_passes_const_vec(ps, keys[ki], v, u.comps)) {
-                                    for (int k = 0; k < u.comps && k < 4; k++) u.val[k] = (float)v[k];
-                                    got = true;
-                                } else {
-                                    double s = 0.0;
-                                    if (u.comps == 1 && fb_passes_const_num(ps, keys[ki], s)) {
-                                        u.val[0] = (float)s;
-                                        got = true;
-                                    }
-                                }
+                    /* M3.4l: optional vertex stage for this pass ("vertexshader": path .vert/.glsl). */
+                    std::string vs_rel;
+                    if (p.get("vertexshader") && fb_json_str(p.get("vertexshader"), vs_rel) && !vs_rel.empty()) {
+                        std::vector<std::string> vcands;
+                        auto addvc = [&](const std::string &s) {
+                            if (!s.empty() && std::find(vcands.begin(), vcands.end(), s) == vcands.end())
+                                vcands.push_back(s);
+                        };
+                        addvc(vs_rel);
+                        if (!effdir.empty()) addvc(effdir + "/" + vs_rel);
+                        addvc("shaders/" + vs_rel);
+                        std::string vsrc, vgot;
+                        for (const auto &c : vcands) {
+                            std::vector<uint8_t> bytes;
+                            std::string rerr;
+                            if (fb_vfs_read(vfs, c, bytes, rerr)) {
+                                vsrc.assign(bytes.begin(), bytes.end());
+                                vgot = c;
+                                break;
                             }
                         }
-                        /* M3.4b: optional timeline / SceneScript binding on the uniform constant. */
-                        const Json *raw = nullptr;
-                        for (int pass_sel = 0; pass_sel < 2 && !raw; pass_sel++) {
-                            const Json *ps = pass_sel == 0 ? inst_passes : def_passes;
-                            for (int ki = 0; ki < 2 && !raw; ki++) raw = fb_passes_const_raw(ps, keys[ki]);
+                        if (vsrc.empty()) {
+                            fail_msg = "vertex shader '" + vs_rel + "' not found";
+                            break;
                         }
-                        if (const Json *anim = fb_prop_animation(raw)) {
-                            Timeline tl;
-                            if (fb_parse_timeline(anim, label, u.name.c_str(), tl, diag)) u.anim = std::move(tl);
+                        auto vfx = std::make_shared<ShaderFx>();
+                        std::string verr;
+                        if (!glsl_compile_vertexfx(vsrc, *vfx, verr)) {
+                            fail_msg = "vertex shader '" + vgot + "' ignored (" + verr + ")";
+                            break;
                         }
-                        if (fb_prop_script_src(raw))
-                            (void)fb_compile_script(raw, label, u.name.c_str(), u.script, diag);
+                        fx->vertex = std::move(vfx);
                     }
-                    /* M3.4g: constant array uniforms from constantshadervalues (JSON array). */
-                    for (ShaderArrayUniform &au : fx->array_uniforms) {
-                        const std::string alt = "ui_editor_properties_" + au.name;
-                        const char *keys[2] = {au.name.c_str(), alt.c_str()};
-                        const Json *raw = nullptr;
-                        for (int pass_sel = 0; pass_sel < 2 && !raw; pass_sel++) {
-                            const Json *ps = pass_sel == 0 ? inst_passes : def_passes;
-                            for (int ki = 0; ki < 2 && !raw; ki++) raw = fb_passes_const_raw(ps, keys[ki]);
-                        }
-                        const Json *d = raw ? fb_dyn_value(raw) : nullptr;
-                        if (!d || d->type != Json::Arr) continue;
-                        for (int e = 0; e < au.count && e < (int)d->a.size(); e++) {
-                            double t[4] = {0.0, 0.0, 0.0, 0.0};
-                            int got = fb_json_vec(&d->a[e], t, au.comps);
-                            if (got <= 0) {
-                                double s = 0.0;
-                                if (fb_json_num(&d->a[e], s)) {
-                                    got = 1;
-                                    t[0] = s;
-                                }
-                            }
-                            for (int k = 0; k < au.comps && k < 4 && k < got; k++)
-                                au.data[(size_t)e * 4 + (size_t)k] = (float)t[k];
-                        }
-                    }
+                    fb_load_shader_uniforms(*fx, inst_passes, def_passes, label, diag, true);
+                    if (fx->vertex)
+                        fb_load_shader_uniforms(*fx->vertex, inst_passes, def_passes, label, diag, false);
                     if (fx->prog && fx->prog->samplers.size() > 1) {
                         const Json *ptex = p.get("textures");
                         for (size_t si = 1; si < fx->prog->samplers.size(); si++) {
@@ -11411,7 +11758,8 @@ static inline void fb_xf_premul(const ColorXf &xf, const ColorPost &post, double
  * multipliers, a 3x4 color transform, a UV scroll affine and blur radii. */
 struct ShaderPassLook {
     std::shared_ptr<ShaderFx> fx;
-    std::vector<ShaderUniform> uniforms; /* M3.4b evaluated per-pass uniform values */
+    std::vector<ShaderUniform> uniforms;    /* M3.4b evaluated per-pass uniform values */
+    std::vector<ShaderUniform> vs_uniforms; /* M3.4l vertex-stage uniform values (static constants) */
 };
 struct LayerLook {
     double tint_r = 1.0, tint_g = 1.0, tint_b = 1.0;
@@ -11816,6 +12164,7 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
                 ShaderPassLook pl;
                 pl.fx = fx;
                 pl.uniforms = fx->uniforms;
+                if (fx->vertex) pl.vs_uniforms = fx->vertex->uniforms;
                 for (ShaderUniform &u : pl.uniforms) {
                     if (u.rows > 1) continue; /* M3.4i: matrix uniforms are static constants */
                     if (u.anim.any()) {
@@ -16102,6 +16451,47 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -297;
             }
         }
+        /* M3.4l vertex-stage custom shader (gl_Position/varying transform). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-shadervert";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "ignored") != nullptr || strstr(diag, "unsupported") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -300;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                    return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                           std::abs(at(x, y, 0) - B) <= tol;
+                };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -300;
+                }
+                /* VS moves the quad to px x 32..63, py 14..31 and maps source uv -> the layer
+                 * (centered at world 32,18: source px 28..35, py 14..21) onto px 44..51, py 19..26:
+                 * (48,23) = (0.1,0.1,0.05)*2 = (51,51,26). */
+                if (!near3(48, 23, 51, 51, 26, 4)) {
+                    fb_win_scene_close(fx);
+                    return -301;
+                }
+                /* inside the quad but outside the sampled layer, and outside the transformed quad. */
+                if (!near3(40, 20, 25, 51, 76, 4) || !near3(16, 18, 25, 51, 76, 4) ||
+                    !near3(52, 10, 25, 51, 76, 4)) {
+                    fb_win_scene_close(fx);
+                    return -302;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -300;
+            }
+        }
         return 0;
     }
     return 0;
@@ -16128,7 +16518,9 @@ struct FbGpu {
     ID3D11Buffer *cb_blur = nullptr;        /* float2 dir; int radius; float pad */
     ID3D11Buffer *cb_color = nullptr;       /* M3.2t 3x4 color transform rows (64 bytes) */
     ID3D11Buffer *cb_shader = nullptr;      /* M3.4a custom shader uniforms (16 float4 slots = 256 bytes) */
+    ID3D11Buffer *cb_shader_vs = nullptr;   /* M3.4l custom vertex shader uniforms (16 float4 slots) */
     std::map<const ShaderFx *, ID3D11PixelShader *> custom_ps; /* M3.4a compiled custom shaders */
+    std::map<const ShaderFx *, ID3D11VertexShader *> custom_vs; /* M3.4l compiled custom vertex shaders */
     /* Lazily created full-size ping-pong targets for blur layers (recreated on size change). */
     ID3D11Texture2D *blur_a = nullptr, *blur_b = nullptr;
     ID3D11RenderTargetView *blur_rtv_a = nullptr, *blur_rtv_b = nullptr;
@@ -16261,9 +16653,13 @@ static void fb_gpu_destroy(FbGpu *g) {
     if (g->cb_blur) g->cb_blur->Release();
     if (g->cb_color) g->cb_color->Release();
     if (g->cb_shader) g->cb_shader->Release();
+    if (g->cb_shader_vs) g->cb_shader_vs->Release();
     for (auto &kv : g->custom_ps)
         if (kv.second) kv.second->Release();
     g->custom_ps.clear();
+    for (auto &kv : g->custom_vs)
+        if (kv.second) kv.second->Release();
+    g->custom_vs.clear();
     if (g->ps_blur) g->ps_blur->Release();
     if (g->ps_pixelate) g->ps_pixelate->Release();
     if (g->ps_chroma) g->ps_chroma->Release();
@@ -16665,6 +17061,11 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
             hr = dev->CreateBuffer(&cbd, nullptr, &g->cb_shader);
             if (FAILED(hr) || !g->cb_shader) {
                 d.add("CreateBuffer (shader constants) failed (0x%08lx)", (unsigned long)hr);
+                return fail(-3);
+            }
+            hr = dev->CreateBuffer(&cbd, nullptr, &g->cb_shader_vs);
+            if (FAILED(hr) || !g->cb_shader_vs) {
+                d.add("CreateBuffer (vertex shader constants) failed (0x%08lx)", (unsigned long)hr);
                 return fail(-3);
             }
         }
@@ -17453,6 +17854,57 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                             }
                         }
                         ctx->PSSetShaderResources(0, (UINT)std::max(1, nsamp), tsrvs);
+                        /* M3.4l: optional custom vertex stage (fullscreen quad transformed by the
+                         * pass's vertex shader, compiled vs_4_0; own cbuffer at b0 on the VS slot). */
+                        ID3D11VertexShader *cvs = nullptr;
+                        if (pfx.vertex && pfx.vertex->valid) {
+                            auto itvs = g->custom_vs.find(pfx.vertex.get());
+                            if (itvs == g->custom_vs.end()) {
+                                ID3DBlob *cvsb = nullptr, *cverrb = nullptr;
+                                HRESULT vhr = D3DCompile(pfx.vertex->hlsl.data(), pfx.vertex->hlsl.size(),
+                                                         "fb_scene_custom_vs", nullptr, nullptr, "main", "vs_4_0", 0,
+                                                         0, &cvsb, &cverrb);
+                                if (FAILED(vhr) || !cvsb) {
+                                    fprintf(stderr, "custom vertex shader D3DCompile failed: %.400s\n",
+                                            (cverrb && cverrb->GetBufferPointer())
+                                                ? (const char *)cverrb->GetBufferPointer()
+                                                : "(no message)");
+                                    if (cverrb) cverrb->Release();
+                                    return -6;
+                                }
+                                if (cverrb) cverrb->Release();
+                                vhr = g->device->CreateVertexShader(cvsb->GetBufferPointer(), cvsb->GetBufferSize(),
+                                                                    nullptr, &cvs);
+                                cvsb->Release();
+                                if (FAILED(vhr) || !cvs) return -6;
+                                g->custom_vs[pfx.vertex.get()] = cvs;
+                            } else {
+                                cvs = itvs->second;
+                            }
+                            ctx->VSSetShader(cvs, nullptr, 0);
+                            D3D11_MAPPED_SUBRESOURCE vcm = {};
+                            if (FAILED(ctx->Map(g->cb_shader_vs, 0, D3D11_MAP_WRITE_DISCARD, 0, &vcm)) ||
+                                !vcm.pData)
+                                return -5;
+                            memset(vcm.pData, 0, 256);
+                            float *vud = reinterpret_cast<float *>(vcm.pData);
+                            const std::vector<ShaderUniform> &vuv =
+                                pl.vs_uniforms.empty() ? pfx.vertex->uniforms : pl.vs_uniforms;
+                            size_t vslot = 0;
+                            for (size_t vi = 0; vi < vuv.size(); vi++) {
+                                const ShaderUniform &u = vuv[vi];
+                                for (int r = 0; r < u.rows && vslot < 16; r++, vslot++)
+                                    for (int c = 0; c < u.comps && c < 4; c++)
+                                        vud[vslot * 4 + (size_t)c] = u.val[(size_t)r * (size_t)u.comps + (size_t)c];
+                            }
+                            for (const ShaderArrayUniform &au : pfx.vertex->array_uniforms)
+                                for (int e = 0; e < au.count && vslot < 16; e++, vslot++)
+                                    for (int c = 0; c < 4; c++)
+                                        vud[vslot * 4 + (size_t)c] = au.data[(size_t)e * 4 + (size_t)c];
+                            ctx->Unmap(g->cb_shader_vs, 0);
+                            ID3D11Buffer *vcbs[1] = {g->cb_shader_vs};
+                            ctx->VSSetConstantBuffers(0, 1, vcbs);
+                        }
                         {
                             /* M3.4f: clear the destination before each pass so `discard` leaves
                              * transparent pixels (matching the CPU reference evaluator). */
@@ -17460,6 +17912,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                             ctx->ClearRenderTargetView(dstv, cz);
                         }
                         ctx->Draw(6, it.comp);
+                        if (cvs) ctx->VSSetShader(g->vs, nullptr, 0);
                         ID3D11ShaderResourceView *nulls[4] = {nullptr, nullptr, nullptr, nullptr};
                         ctx->PSSetShaderResources(0, 4, nulls);
                         src_a = !src_a;
@@ -18599,6 +19052,71 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(gls);
                 fb_win_scene_close(gls);
+            }
+        }
+        /* M3.4l: vertex-stage custom shader GPU vs CPU at 256x144. */
+        if (result == 0) {
+            const char *vtdir = "tests/fixtures/we-shadervert";
+            FbScene *vts = nullptr;
+            if (fb_win_scene_open((const uint8_t *)vtdir, strlen(vtdir), &vts, nullptr, 0) != 0 || !vts) {
+                result = -111;
+            } else {
+                if (fb_win_scene_gpu_prepare(vts, dev, ctx, nullptr, 0) != 0) {
+                    result = -111;
+                } else {
+                    fb_win_scene_set_time(vts, 0.0);
+                    if (fb_win_scene_gpu_draw(vts, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -112;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mV = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mV);
+                        if (FAILED(hr) || !mV.pData) {
+                            result = -112;
+                        } else {
+                            if (fb_win_scene_compose(vts, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -112;
+                            } else {
+                                size_t badV = 0;
+                                int mdV = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mV.pData), mV.RowPitch,
+                                                    cpu.data(), W, H, &badV, &mdV)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-shadervert: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badV, W * H, mdV);
+                                    result = -113;
+                                } else {
+                                    /* transformed layer lands at px 176..207, py 76..107; sample (193,93).
+                                     * (208,108) and (16,72) are background. */
+                                    const uint8_t *gr =
+                                        reinterpret_cast<const uint8_t *>(mV.pData) + (size_t)93 * mV.RowPitch;
+                                    const uint8_t *crr = cpu.data() + (size_t)93 * (size_t)W * 4;
+                                    const uint8_t *gr0 =
+                                        reinterpret_cast<const uint8_t *>(mV.pData) + (size_t)72 * mV.RowPitch;
+                                    const uint8_t *gr1 =
+                                        reinterpret_cast<const uint8_t *>(mV.pData) + (size_t)108 * mV.RowPitch;
+                                    auto close_to = [](int v, int e) { return v >= e - 8 && v <= e + 8; };
+                                    if (!close_to(gr[193 * 4 + 0], 51) || !close_to(gr[193 * 4 + 1], 51) ||
+                                        !close_to(gr[193 * 4 + 2], 26) || !close_to(crr[193 * 4 + 2], 51) ||
+                                        !close_to(crr[193 * 4 + 1], 51) || !close_to(crr[193 * 4 + 0], 26) ||
+                                        !close_to(gr0[16 * 4 + 0], 25) || !close_to(gr0[16 * 4 + 2], 76) ||
+                                        !close_to(gr1[208 * 4 + 0], 25) || !close_to(gr1[208 * 4 + 2], 76)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest shadervert pixel: gpu=(%d,%d,%d) cpu=(%d,%d,%d) bg=(%d,%d,%d)\n",
+                                                gr[193 * 4 + 0], gr[193 * 4 + 1], gr[193 * 4 + 2], crr[193 * 4 + 2],
+                                                crr[193 * 4 + 1], crr[193 * 4 + 0], gr0[16 * 4 + 0], gr0[16 * 4 + 1],
+                                                gr0[16 * 4 + 2]);
+                                        result = -114;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(vts);
+                fb_win_scene_close(vts);
             }
         }
     } while (0);

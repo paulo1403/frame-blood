@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "vert", "solid": true, "origin": "32 18 0", "size": "8 8", "color": "0.1 0.1 0.05", "alpha": 1.0, "visible": true,
+      "effects": [ { "file": "effects/fxvert/effect.json", "passes": [ { "constantshadervalues": {
+        "u_PosScale": [0.5, 0.5],
+        "u_PosBias": [0.5, -0.27777778],
+        "u_UVScale": [0.5, 0.5],
+        "u_UVBias": [0.25, 0.25],
+        "u_Amount": 2.0
+      } } ] } ] }
+  ]
+}
