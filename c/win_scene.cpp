@@ -1899,3 +1899,21 @@ extern "C" int32_t fb_win_scene_selftest(void) {
     }
     return 0;
 }
+
+/* ---- M3.1a GPU renderer stubs (replaced by the D3D11 implementation) ---- */
+extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, void *d3d_context,
+                                            char *diag, size_t diag_len) {
+    (void)scene; (void)d3d_device; (void)d3d_context;
+    if (diag && diag_len > 0) diag[0] = '\0';
+    return -1;
+}
+extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void *rtv,
+                                         int32_t out_w, int32_t out_h, double cursor_nx, double cursor_ny) {
+    (void)scene; (void)d3d_context; (void)rtv; (void)out_w; (void)out_h; (void)cursor_nx; (void)cursor_ny;
+    return -1;
+}
+extern "C" void fb_win_scene_gpu_release(FbScene *scene) { (void)scene; }
+extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t dir_len) {
+    (void)project_dir; (void)dir_len;
+    return -1;
+}

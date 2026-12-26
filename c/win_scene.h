@@ -92,6 +92,36 @@ int32_t fb_win_scene_render_bgra(const uint8_t *project_dir, size_t dir_len,
  * Returns 0 when all pass, negative otherwise. */
 int32_t fb_win_scene_selftest(void);
 
+/* ---- M3.1a GPU scene renderer (Direct3D 11) --------------------------------------
+ * Opaque pointers keep this header independent of d3d11.h:
+ *   d3d_device  = ID3D11Device*
+ *   d3d_context = ID3D11DeviceContext*
+ *   rtv         = ID3D11RenderTargetView* (already bound-size = out_w x out_h)
+ *
+ * fb_win_scene_gpu_prepare: creates shaders, input layout, blend states and one
+ *   shader-resource-view / texture per layer texture used by `scene` on the given
+ *   device/context. Idempotent for the same device; safe to call once after open.
+ *   Returns 0 on success, negative on failure (caller falls back to the CPU path);
+ *   optional `diag` gets a NUL-terminated note.
+ * fb_win_scene_gpu_draw: clears `rtv` to the scene clear color and draws every
+ *   supported layer as a quad in object order with the same transforms, alpha/tint/
+ *   brightness and cursor parallax as fb_win_scene_compose, using premultiplied
+ *   alpha blending (ONE, INV_SRC_ALPHA). It does not call Present. Returns 0 on
+ *   success, negative if not prepared or on device error.
+ * fb_win_scene_gpu_release: frees GPU objects created for `scene` (safe on NULL or
+ *   unprepared scenes; fb_win_scene_close must call it).
+ * fb_win_scene_gpu_selftest: opens the project at project_dir, prepares GPU state on
+ *   a headless D3D11 device, renders a small offscreen target at cursor (0,0), reads
+ *   it back and compares against fb_win_scene_compose (returns 0 when within
+ *   tolerance, negative otherwise). Used by tests; not needed on the hot path.
+ */
+int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, void *d3d_context,
+                                 char *diag, size_t diag_len);
+int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void *rtv,
+                              int32_t out_w, int32_t out_h, double cursor_nx, double cursor_ny);
+void fb_win_scene_gpu_release(FbScene *scene);
+int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t dir_len);
+
 #ifdef __cplusplus
 }
 #endif
