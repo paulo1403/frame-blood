@@ -164,6 +164,13 @@
 - [x] Fixture we-scene dust object gets full override set (count 1.25, rate 0.5, lifetime 1.1, size 1.4, alpha 1.0, speed 0.8, colorn "1 0.85 0.95"); selftests rc=0 + gpu selftest rc=0.
 - [x] Docs (README/m3-plan/spec/plan/win_scene.h), version 0.17.0, check/lint/test(55)/build, commit + push + CI watch.
 
+### Task 19: M3.2d GPU blur (0.18.0)
+
+- [x] D3D11 blur: `kFbGpuBlurPS` box-blur shader, `ps_blur`, `blend_none`, `cb_blur`, lazy RGBA8 ping-pong targets (`fb_gpu_blur_ensure/release`), extra composite quad per blur layer reserved in vb capacity (`blur_quads*6`), render loop blur branch (layer→A, H/V passes, composite over main RTV); removed -9 CPU-fallback refusal from prepare.
+- [x] Fixture: we-scene adds `fx-blur-gpu` (red 4x4, blur scale 0.5 0.5) at origin 52 30; regenerated pkg 8075 bytes.
+- [x] Verification: probe selftests scene rc=0, gpu rc=0 (covers blur GPU vs CPU at 4 times x 2 cursors); live D3D11 smoke screenshot shows blurred square, stderr only missing asset; no fallback warning.
+- [x] Docs (README/m3-plan/spec/plan/win_scene.h), version 0.18.0, check/lint/test(55)/build, commit + push + CI watch.
+
 ### Task 4: Verify + docs + push
 
 - [x] Local: two-screen screenshot — secondary DISPLAY2 shows `01-horizon`, primary DISPLAY1 shows `02-peak`, icons visible; rotation confirmed with 2s interval.

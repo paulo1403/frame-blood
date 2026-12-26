@@ -27,6 +27,9 @@
  *   - M3.2b animated effect values: effect constants may be bound `{value, animation}`
  *     timelines (tint color, opacity, brightness, scroll speed/repeat, blur scale).
  *   - M3.2c particle instance overrides: object `instanceoverride` factors/tints the system.
+ *   - M3.2d GPU blur: D3D11 ping-pong RGBA8 targets + separable box-blur pixel shader (max
+ *     radius 64, clamped edge sampling) matching the CPU running-sum blur; blur layers render
+ *     offscreen, blur H then V, then composite premultiplied over the main target.
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes
@@ -145,8 +148,6 @@ int32_t fb_win_scene_is_animated(const FbScene *scene);
  *   a headless D3D11 device, renders a small offscreen target at cursor (0,0), reads
  *   it back and compares against fb_win_scene_compose (returns 0 when within
  *   tolerance, negative otherwise). Used by tests; not needed on the hot path.
- *   Scenes with a blur effect are refused by prepare (-9) so the host falls back to the
- *   CPU compositor (only it implements blur in M3.1c).
  */
 int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, void *d3d_context,
                                  char *diag, size_t diag_len);

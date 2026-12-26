@@ -4318,9 +4318,17 @@ struct FbGpu {
     ID3D11DeviceContext *context = nullptr;
     ID3D11VertexShader *vs = nullptr;
     ID3D11PixelShader *ps = nullptr;
+    ID3D11PixelShader *ps_blur = nullptr; /* M3.2d separable box blur (one direction per pass) */
     ID3D11InputLayout *layout = nullptr;
     ID3D11BlendState *blend = nullptr;
     ID3D11BlendState *blend_add = nullptr; /* additive particle blending (ONE, ONE) */
+    ID3D11BlendState *blend_none = nullptr; /* blur passes write their result directly */
+    ID3D11Buffer *cb_blur = nullptr;        /* float2 dir; int radius; float pad */
+    /* Lazily created full-size ping-pong targets for blur layers (recreated on size change). */
+    ID3D11Texture2D *blur_a = nullptr, *blur_b = nullptr;
+    ID3D11RenderTargetView *blur_rtv_a = nullptr, *blur_rtv_b = nullptr;
+    ID3D11ShaderResourceView *blur_srv_a = nullptr, *blur_srv_b = nullptr;
+    int blur_w = 0, blur_h = 0;
     ID3D11RasterizerState *raster = nullptr;
     ID3D11SamplerState *sampler_linear = nullptr;
     ID3D11SamplerState *sampler_point = nullptr;
@@ -4352,8 +4360,43 @@ const char kFbGpuPS[] =
     "struct PSIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 col : COLOR0; };\n"
     "float4 main(PSIn i) : SV_Target { return tex0.Sample(smp0, i.uv) * i.col; }\n";
 
+/* M3.2d GPU blur: exact box blur along `dir` with `radius` texels each side (clamped UVs).
+ * Matches fb_box_blur_h/v's clamped running sum; the shader max radius is 64. */
+const char kFbGpuBlurPS[] =
+    "cbuffer BlurParams : register(b0) { float2 dir; int radius; float pad; };\n"
+    "Texture2D tex0 : register(t0);\n"
+    "SamplerState smp0 : register(s0);\n"
+    "struct PSIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 col : COLOR0; };\n"
+    "float4 main(PSIn i) : SV_Target {\n"
+    "    int r = radius;\n"
+    "    float4 sum = float4(0.0, 0.0, 0.0, 0.0);\n"
+    "    for (int k = -64; k <= 64; k++) {\n"
+    "        if (k >= -r && k <= r) sum += tex0.Sample(smp0, i.uv + dir * (float)k);\n"
+    "    }\n"
+    "    return sum / (float)(2 * r + 1);\n"
+    "}\n";
+
+static void fb_gpu_blur_release(FbGpu *g) {
+    if (!g) return;
+    if (g->blur_srv_a) g->blur_srv_a->Release();
+    if (g->blur_srv_b) g->blur_srv_b->Release();
+    if (g->blur_rtv_a) g->blur_rtv_a->Release();
+    if (g->blur_rtv_b) g->blur_rtv_b->Release();
+    if (g->blur_a) g->blur_a->Release();
+    if (g->blur_b) g->blur_b->Release();
+    g->blur_srv_a = g->blur_srv_b = nullptr;
+    g->blur_rtv_a = g->blur_rtv_b = nullptr;
+    g->blur_a = g->blur_b = nullptr;
+    g->blur_w = 0;
+    g->blur_h = 0;
+}
+
 static void fb_gpu_destroy(FbGpu *g) {
     if (!g) return;
+    fb_gpu_blur_release(g);
+    if (g->cb_blur) g->cb_blur->Release();
+    if (g->ps_blur) g->ps_blur->Release();
+    if (g->blend_none) g->blend_none->Release();
     if (g->vb) g->vb->Release();
     for (auto &kv : g->srvs)
         if (kv.second) kv.second->Release();
@@ -4421,6 +4464,55 @@ static bool fb_gpu_upload_texture(ID3D11Device *dev, const uint8_t *rgba, int w,
     return true;
 }
 
+/* Creates or resizes the blur ping-pong targets (RGBA8 render target + SRV, one mip). */
+static bool fb_gpu_blur_ensure(FbGpu *g, int w, int h) {
+    if (!g || !g->device || w <= 0 || h <= 0) return false;
+    if (g->blur_w == w && g->blur_h == h && g->blur_rtv_a && g->blur_rtv_b) return true;
+    fb_gpu_blur_release(g);
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = (UINT)w;
+    td.Height = (UINT)h;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    HRESULT hr = g->device->CreateTexture2D(&td, nullptr, &g->blur_a);
+    if (FAILED(hr) || !g->blur_a) {
+        fb_gpu_blur_release(g);
+        return false;
+    }
+    hr = g->device->CreateTexture2D(&td, nullptr, &g->blur_b);
+    if (FAILED(hr) || !g->blur_b) {
+        fb_gpu_blur_release(g);
+        return false;
+    }
+    hr = g->device->CreateRenderTargetView(g->blur_a, nullptr, &g->blur_rtv_a);
+    if (FAILED(hr) || !g->blur_rtv_a) {
+        fb_gpu_blur_release(g);
+        return false;
+    }
+    hr = g->device->CreateRenderTargetView(g->blur_b, nullptr, &g->blur_rtv_b);
+    if (FAILED(hr) || !g->blur_rtv_b) {
+        fb_gpu_blur_release(g);
+        return false;
+    }
+    hr = g->device->CreateShaderResourceView(g->blur_a, nullptr, &g->blur_srv_a);
+    if (FAILED(hr) || !g->blur_srv_a) {
+        fb_gpu_blur_release(g);
+        return false;
+    }
+    hr = g->device->CreateShaderResourceView(g->blur_b, nullptr, &g->blur_srv_b);
+    if (FAILED(hr) || !g->blur_srv_b) {
+        fb_gpu_blur_release(g);
+        return false;
+    }
+    g->blur_w = w;
+    g->blur_h = h;
+    return true;
+}
+
 static bool fb_gpu_compare(const uint8_t *gpu_rgba, UINT pitch, const uint8_t *cpu_bgra, int w, int h,
                            size_t *out_bad, int *out_max_diff) {
     const size_t total = (size_t)w * (size_t)h;
@@ -4466,17 +4558,6 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
     }
     ID3D11Device *dev = reinterpret_cast<ID3D11Device *>(d3d_device);
     ID3D11DeviceContext *ctx = reinterpret_cast<ID3D11DeviceContext *>(d3d_context);
-    /* Blur effects use the CPU compositor in M3.1c (no GPU ping-pong blur yet); refuse the
-     * GPU path so the host falls back with a diagnostic instead of silently dropping blur. */
-    for (const Layer &L : scene->layers) {
-        if (L.skip) continue;
-        for (const LayerEffect &ef : L.effects) {
-            if (ef.kind == EffectKind::Blur && (ef.blur_x > 1e-9 || ef.blur_y > 1e-9)) {
-                d.add("scene has blur effects; using the CPU compositor");
-                return finish(-9);
-            }
-        }
-    }
     if (scene->gpu && scene->gpu->prepared && scene->gpu->device == dev) return finish(0);
     if (scene->gpu) {
         fb_gpu_destroy(scene->gpu);
@@ -4544,6 +4625,26 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
         psb->Release();
         psb = nullptr;
 
+        /* M3.2d blur pixel shader (uses the same vertex layout/input layout). */
+        hr = D3DCompile(kFbGpuBlurPS, sizeof(kFbGpuBlurPS) - 1, "fb_scene_blur_ps", nullptr, nullptr, "main",
+                        "ps_4_0", 0, 0, &psb, &errb);
+        if (FAILED(hr) || !psb) {
+            const char *msg = errb ? reinterpret_cast<const char *>(errb->GetBufferPointer()) : "unknown error";
+            d.add("blur pixel shader compile failed (0x%08lx): %.300s", (unsigned long)hr, msg);
+            return fail(-2);
+        }
+        if (errb) {
+            errb->Release();
+            errb = nullptr;
+        }
+        hr = dev->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, &g->ps_blur);
+        psb->Release();
+        psb = nullptr;
+        if (FAILED(hr) || !g->ps_blur) {
+            d.add("CreatePixelShader (blur) failed (0x%08lx)", (unsigned long)hr);
+            return fail(-3);
+        }
+
         D3D11_BLEND_DESC bd = {};
         bd.AlphaToCoverageEnable = FALSE;
         bd.IndependentBlendEnable = FALSE;
@@ -4568,6 +4669,24 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
         if (FAILED(hr) || !g->blend_add) {
             d.add("CreateBlendState (additive) failed (0x%08lx)", (unsigned long)hr);
             return fail(-3);
+        }
+        bd.RenderTarget[0].BlendEnable = FALSE;
+        hr = dev->CreateBlendState(&bd, &g->blend_none);
+        if (FAILED(hr) || !g->blend_none) {
+            d.add("CreateBlendState (none) failed (0x%08lx)", (unsigned long)hr);
+            return fail(-3);
+        }
+        {
+            D3D11_BUFFER_DESC cbd = {};
+            cbd.ByteWidth = 16;
+            cbd.Usage = D3D11_USAGE_DYNAMIC;
+            cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+            cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            hr = dev->CreateBuffer(&cbd, nullptr, &g->cb_blur);
+            if (FAILED(hr) || !g->cb_blur) {
+                d.add("CreateBuffer (blur constants) failed (0x%08lx)", (unsigned long)hr);
+                return fail(-3);
+            }
         }
         D3D11_RASTERIZER_DESC rd = {};
         rd.FillMode = D3D11_FILL_SOLID;
@@ -4603,9 +4722,21 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
 
         UINT active = 0;
         UINT particle_verts = 0;
+        UINT blur_quads = 0;
         for (const Layer &L : scene->layers) {
             if (L.skip || L.w <= 0 || L.h <= 0) continue;
             active++;
+            if (L.kind != LayerKind::Particle) {
+                for (const LayerEffect &ef : L.effects) {
+                    if (ef.kind != EffectKind::Blur) continue;
+                    int brx = std::clamp((int)std::llround(ef.blur_x * kBlurPxPerScale), 0, kMaxBlurRadiusPx);
+                    int bry = std::clamp((int)std::llround(ef.blur_y * kBlurPxPerScale), 0, kMaxBlurRadiusPx);
+                    if (brx > 0 || bry > 0) {
+                        blur_quads++;
+                        break;
+                    }
+                }
+            }
             const Texture *t = nullptr;
             if (L.kind == LayerKind::Image) {
                 t = L.tex.get();
@@ -4625,7 +4756,7 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
                 g->srvs[key] = srv;
             }
         }
-        UINT cap = std::max<UINT>(1, active) * 6 + particle_verts;
+        UINT cap = std::max<UINT>(1, active) * 6 + particle_verts + blur_quads * 6;
         if (cap > 300000) cap = 300000; /* ponytail: 2000 particles * 6 verts per layer fits easily */
         D3D11_BUFFER_DESC vbd = {};
         vbd.ByteWidth = cap * (UINT)sizeof(FbGpuVertex);
@@ -4679,6 +4810,9 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         bool point;
         bool wrap;
         int blend; /* 0 premultiplied alpha, 1 additive (particles) */
+        bool blur; /* M3.2d: render via offscreen ping-pong blur before compositing */
+        int blur_x, blur_y; /* box radii in pixels (0..64) */
+        UINT comp; /* vertex offset of the fullscreen composite quad */
     };
     try {
         fb_build_eval(*scene);
@@ -4766,7 +4900,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                         corner[k].a = ca;
                     }
                     for (int k = 0; k < 6; k++) verts[cursor + k] = corner[order[k]];
-                    items.push_back({cursor, sit->second, ptex->nearest, false, ps.additive ? 1 : 0});
+                    items.push_back({cursor, sit->second, ptex->nearest, false, ps.additive ? 1 : 0, false, 0, 0, 0});
                     cursor += 6;
                 }
                 if (overflow) break;
@@ -4848,7 +4982,39 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
             }
             const int order[6] = {0, 1, 2, 0, 2, 3};
             for (int k = 0; k < 6; k++) verts[cursor + k] = corner[order[k]];
-            items.push_back({cursor, srv, point, look.has_scroll, 0});
+            int brx = 0, bry = 0;
+            if (look.has_blur) {
+                brx = std::clamp((int)std::llround(look.blur_x * kBlurPxPerScale), 0, kMaxBlurRadiusPx);
+                bry = std::clamp((int)std::llround(look.blur_y * kBlurPxPerScale), 0, kMaxBlurRadiusPx);
+            }
+            items.push_back({cursor, srv, point, look.has_scroll, 0, brx > 0 || bry > 0, brx, bry, 0});
+            cursor += 6;
+        }
+        /* M3.2d: one fullscreen composite quad per blur layer (white, UV 0..1 top-left). */
+        for (DrawItem &it : items) {
+            if (!it.blur) continue;
+            if (cursor + 6 > g->vb_verts) {
+                overflow = true;
+                break;
+            }
+            const float qx[4] = {-1.0f, 1.0f, 1.0f, -1.0f};
+            const float qy[4] = {1.0f, 1.0f, -1.0f, -1.0f};
+            const float qu[4] = {0.0f, 1.0f, 1.0f, 0.0f};
+            const float qv[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+            FbGpuVertex quad[4];
+            for (int k = 0; k < 4; k++) {
+                quad[k].x = qx[k];
+                quad[k].y = qy[k];
+                quad[k].u = qu[k];
+                quad[k].v = qv[k];
+                quad[k].r = 1.0f;
+                quad[k].g = 1.0f;
+                quad[k].b = 1.0f;
+                quad[k].a = 1.0f;
+            }
+            const int qorder[6] = {0, 1, 2, 0, 2, 3};
+            for (int k = 0; k < 6; k++) verts[cursor + k] = quad[qorder[k]];
+            it.comp = cursor;
             cursor += 6;
         }
         ctx->Unmap(g->vb, 0);
@@ -4876,6 +5042,66 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         ctx->PSSetShader(g->ps, nullptr, 0);
         ctx->GSSetShader(nullptr, 0, 0);
         for (const DrawItem &it : items) {
+            if (it.blur) {
+                /* Render the layer alone into blur target A (transparent clear), box blur H/V
+                 * with ping-pong targets, then composite the final premultiplied texture over
+                 * the main target with the normal ONE/INV_SRC_ALPHA blend. */
+                if (!fb_gpu_blur_ensure(g, out_w, out_h)) return -5;
+                ID3D11RenderTargetView *brt[1] = {g->blur_rtv_a};
+                ctx->OMSetRenderTargets(1, brt, nullptr);
+                const float zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                ctx->ClearRenderTargetView(g->blur_rtv_a, zero);
+                ctx->OMSetBlendState(g->blend, nullptr, 0xFFFFFFFFu);
+                ctx->PSSetShader(g->ps, nullptr, 0);
+                ID3D11SamplerState *smp0;
+                if (it.wrap) smp0 = it.point ? g->sampler_point_wrap : g->sampler_linear_wrap;
+                else smp0 = it.point ? g->sampler_point : g->sampler_linear;
+                ctx->PSSetSamplers(0, 1, &smp0);
+                ctx->PSSetShaderResources(0, 1, &it.srv);
+                ctx->Draw(6, it.start);
+                ID3D11ShaderResourceView *ns = nullptr;
+                ctx->PSSetShaderResources(0, 1, &ns);
+
+                ctx->OMSetBlendState(g->blend_none, nullptr, 0xFFFFFFFFu);
+                ctx->PSSetShader(g->ps_blur, nullptr, 0);
+                ctx->PSSetConstantBuffers(0, 1, &g->cb_blur);
+                ID3D11SamplerState *clamp_s = g->sampler_linear;
+                ctx->PSSetSamplers(0, 1, &clamp_s);
+                bool src_a = true;
+                auto blur_pass = [&](float dx, float dy, int radius) -> bool {
+                    if (radius <= 0) return true;
+                    ID3D11RenderTargetView *dst = src_a ? g->blur_rtv_b : g->blur_rtv_a;
+                    ID3D11ShaderResourceView *src = src_a ? g->blur_srv_a : g->blur_srv_b;
+                    D3D11_MAPPED_SUBRESOURCE cm = {};
+                    HRESULT mhr = ctx->Map(g->cb_blur, 0, D3D11_MAP_WRITE_DISCARD, 0, &cm);
+                    if (FAILED(mhr) || !cm.pData) return false;
+                    struct {
+                        float dx, dy;
+                        int radius, pad;
+                    } bp = {dx, dy, radius, 0};
+                    memcpy(cm.pData, &bp, 16);
+                    ctx->Unmap(g->cb_blur, 0);
+                    ctx->OMSetRenderTargets(1, &dst, nullptr);
+                    ctx->PSSetShaderResources(0, 1, &src);
+                    ctx->Draw(6, it.comp);
+                    ID3D11ShaderResourceView *ns2 = nullptr;
+                    ctx->PSSetShaderResources(0, 1, &ns2);
+                    src_a = !src_a;
+                    return true;
+                };
+                if (!blur_pass(1.0f / (float)out_w, 0.0f, it.blur_x) ||
+                    !blur_pass(0.0f, 1.0f / (float)out_h, it.blur_y))
+                    return -5;
+                ID3D11ShaderResourceView *final_srv = src_a ? g->blur_srv_a : g->blur_srv_b;
+                ctx->OMSetRenderTargets(1, rtvs, nullptr);
+                ctx->OMSetBlendState(g->blend, nullptr, 0xFFFFFFFFu);
+                ctx->PSSetShader(g->ps, nullptr, 0);
+                ctx->PSSetSamplers(0, 1, &clamp_s);
+                ctx->PSSetShaderResources(0, 1, &final_srv);
+                ctx->Draw(6, it.comp);
+                ctx->PSSetShaderResources(0, 1, &ns);
+                continue;
+            }
             ctx->OMSetBlendState(it.blend == 1 ? g->blend_add : g->blend, nullptr, 0xFFFFFFFFu);
             ID3D11SamplerState *smp;
             if (it.wrap) smp = it.point ? g->sampler_point_wrap : g->sampler_linear_wrap;

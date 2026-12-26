@@ -243,7 +243,9 @@ $sceneJson = @'
         { "file": "effects/opacity/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_opacity": 0.75 } } ] },
         { "file": "effects/scroll/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_speed": "0.01 0", "ui_editor_properties_repeat": "1 1" } } ] }
       ] },
-    { "id": 15, "name": "sparks", "particle": "particles/sparks.json", "visible": true }
+    { "id": 15, "name": "sparks", "particle": "particles/sparks.json", "visible": true },
+    { "id": 16, "name": "fx-blur-gpu", "solid": true, "origin": "52 30 0", "size": "4 4", "color": "1 0 0", "alpha": 1.0, "visible": true,
+      "effects": [ { "file": "effects/blur/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_scale": "0.5 0.5" } } ] } ] }
   ]
 }
 '@

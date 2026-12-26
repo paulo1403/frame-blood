@@ -130,6 +130,14 @@ deferred (`docs/linux-status.md`).
   ranges), speed (velocity + emitter speeds), colorn/color (rgb tint: colorn 0..1 preferred,
   color 0..255); id and script/animated entries skipped; unknown/out-of-range keys or empty
   lifetime refuse the layer with a diagnostic. Fixture we-scene dust uses the full override set.
+- **M3.2d GPU blur (DONE, 0.18.0)**: removed the CPU-only blur refusal from
+  `fb_win_scene_gpu_prepare`; D3D11 `ps_blur` box-blur shader (cbuffer dir/radius, loop
+  -64..64 filtered to ±radius, clamped linear sampling at texel centres), `blend_none`,
+  `cb_blur`, lazily resized full-size RGBA8 ping-pong `blur_a`/`blur_b` (RTV+SRV), extra
+  composite quad per blur layer; `gpu_draw` renders layer→A, H/V passes (src A→B→A), composite
+  premultiplied over main RTV. Matches CPU running-sum box blur. `we-scene` adds `fx-blur-gpu`
+  (red 4x4, scale 0.5) covered by GPU-vs-CPU selftest at 4 times x 2 cursors; live D3D11
+  screenshot without fallback warnings.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
   user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
   SceneScript (embedded QuickJS; property scripts, mouse/time/audio input); puppet `.mdl`
