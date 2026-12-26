@@ -9,9 +9,26 @@
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <mferror.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <objbase.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* WASAPI shared-mode PCM playback fed from a second Source Reader (16-bit 48k stereo). */
+struct FbAudio {
+    IMFSourceReader *reader;
+    IAudioClient *client;
+    IAudioRenderClient *render;
+    ISimpleAudioVolume *volume;
+    UINT32 buffer_frames;
+    unsigned char *pending; /* decoded PCM not yet queued into WASAPI */
+    size_t pending_len;
+    size_t pending_off;
+    int started;
+    int failed;
+};
 
 struct FbVideo {
     IMFSourceReader *reader;
@@ -19,6 +36,7 @@ struct FbVideo {
     int height;
     int stride; /* signed bytes per row (negative = top-down from MF) */
     double fps;
+    FbAudio *audio; /* NULL when volume == 0 or the file has no audio stream */
 };
 
 static int fb_mf_started = 0;
@@ -30,20 +48,231 @@ static int fb_video_ensure_mf(void) {
         fprintf(stderr, "frame-blood: MFStartup failed (0x%08lx)\n", (unsigned long)hr);
         return -1;
     }
+    /* Best effort: needed for MMDeviceEnumerator; MF may already have initialized COM. */
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
     fb_mf_started = 1;
     return 0;
 }
 
-int fb_video_open(FbVideo **out, const char *utf8_path) {
+static wchar_t *fb_utf8_to_wide(const char *utf8_path) {
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8_path, -1, NULL, 0);
+    if (wlen <= 0) return NULL;
+    wchar_t *wpath = (wchar_t *)malloc(sizeof(wchar_t) * (size_t)wlen);
+    if (!wpath) return NULL;
+    MultiByteToWideChar(CP_UTF8, 0, utf8_path, -1, wpath, wlen);
+    return wpath;
+}
+
+/* ---------------- optional audio (WASAPI shared mode) ---------------- */
+
+#define FB_AUDIO_RATE 48000
+#define FB_AUDIO_BLOCK 4 /* 2ch * 16-bit */
+
+static void fb_audio_close(FbAudio *a) {
+    if (!a) return;
+    if (a->client) {
+        if (a->started) a->client->Stop();
+        a->client->Release();
+    }
+    if (a->render) a->render->Release();
+    if (a->volume) a->volume->Release();
+    if (a->reader) a->reader->Release();
+    if (a->pending) free(a->pending);
+    free(a);
+}
+
+static int fb_audio_fill_pending(FbAudio *a) {
+    for (int tries = 0; tries < 8; tries++) {
+        DWORD stream = 0, flags = 0;
+        LONGLONG ts = 0;
+        IMFSample *sample = NULL;
+        HRESULT hr = a->reader->ReadSample((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0,
+                                           &stream, &flags, &ts, &sample);
+        if (FAILED(hr)) {
+            a->failed = 1;
+            return 0;
+        }
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+            if (sample) sample->Release();
+            PROPVARIANT var;
+            memset(&var, 0, sizeof(var));
+            var.vt = VT_I8;
+            var.hVal.QuadPart = 0;
+            a->reader->SetCurrentPosition(GUID_NULL, var); /* loop audio with the video */
+            continue;
+        }
+        if (!sample) continue;
+        IMFMediaBuffer *buf = NULL;
+        if (FAILED(sample->ConvertToContiguousBuffer(&buf)) || !buf) {
+            sample->Release();
+            return 0;
+        }
+        BYTE *ptr = NULL;
+        DWORD len = 0;
+        hr = buf->Lock(&ptr, NULL, &len);
+        if (SUCCEEDED(hr)) {
+            len -= len % FB_AUDIO_BLOCK;
+            if (len > 0) {
+                unsigned char *np = (unsigned char *)malloc(len);
+                if (np) {
+                    memcpy(np, ptr, len);
+                    if (a->pending) free(a->pending);
+                    a->pending = np;
+                    a->pending_len = len;
+                    a->pending_off = 0;
+                }
+            }
+            buf->Unlock();
+        }
+        buf->Release();
+        sample->Release();
+        if (a->pending && a->pending_off < a->pending_len) return 1;
+    }
+    return 0;
+}
+
+/* Queue decoded PCM into the WASAPI buffer without blocking. */
+static void fb_audio_feed(FbAudio *a) {
+    if (!a || a->failed || !a->started) return;
+    UINT32 padding = 0;
+    if (FAILED(a->client->GetCurrentPadding(&padding))) { a->failed = 1; return; }
+    if (padding >= a->buffer_frames) return;
+    if (!a->pending || a->pending_off >= a->pending_len) {
+        if (!fb_audio_fill_pending(a)) return;
+    }
+    UINT32 avail = a->buffer_frames - padding;
+    UINT32 frames = (UINT32)((a->pending_len - a->pending_off) / FB_AUDIO_BLOCK);
+    if (frames > avail) frames = avail;
+    if (frames == 0) return;
+    BYTE *data = NULL;
+    HRESULT hr = a->render->GetBuffer(frames, &data);
+    if (FAILED(hr)) return;
+    size_t bytes = (size_t)frames * FB_AUDIO_BLOCK;
+    memcpy(data, a->pending + a->pending_off, bytes);
+    a->pending_off += bytes;
+    hr = a->render->ReleaseBuffer(frames, 0);
+    if (FAILED(hr)) a->failed = 1;
+}
+
+static void fb_audio_pause(FbAudio *a, int paused) {
+    if (!a || a->failed) return;
+    if (paused && a->started) {
+        a->client->Stop();
+        a->client->Reset(); /* drop queued audio so pause is immediate */
+        a->started = 0;
+    } else if (!paused && !a->started) {
+        if (SUCCEEDED(a->client->Start())) a->started = 1;
+    }
+}
+
+/* Returns NULL silently if the file has no audio stream; logs a warning if WASAPI fails. */
+static FbAudio *fb_audio_open(const char *utf8_path, int volume) {
+    if (volume <= 0) return NULL;
+    if (volume > 100) volume = 100;
+    if (fb_video_ensure_mf() != 0) return NULL;
+    wchar_t *wpath = fb_utf8_to_wide(utf8_path);
+    if (!wpath) return NULL;
+
+    IMFSourceReader *reader = NULL;
+    HRESULT hr = MFCreateSourceReaderFromURL(wpath, NULL, &reader);
+    free(wpath);
+    if (FAILED(hr) || !reader) {
+        fprintf(stderr, "frame-blood: audio source open failed (0x%08lx)\n", (unsigned long)hr);
+        return NULL;
+    }
+    reader->SetStreamSelection((DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
+
+    /* No audio stream in this file -> stay silent without warnings. */
+    IMFMediaType *native = NULL;
+    if (FAILED(reader->GetNativeMediaType((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, &native)) || !native) {
+        reader->Release();
+        return NULL;
+    }
+    native->Release();
+    reader->SetStreamSelection((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, TRUE);
+
+    IMFMediaType *out_type = NULL;
+    hr = MFCreateMediaType(&out_type);
+    if (SUCCEEDED(hr) && out_type) {
+        out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        out_type->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+        out_type->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+        out_type->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, FB_AUDIO_RATE);
+        out_type->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2);
+        hr = reader->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, NULL, out_type);
+        out_type->Release();
+    }
+    if (FAILED(hr)) {
+        fprintf(stderr, "frame-blood: audio PCM output unsupported (0x%08lx)\n", (unsigned long)hr);
+        reader->Release();
+        return NULL;
+    }
+
+    HRESULT hr_wasapi = E_FAIL;
+    IMMDeviceEnumerator *en = NULL;
+    IMMDevice *dev = NULL;
+    IAudioClient *client = NULL;
+    hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), NULL, CLSCTX_ALL,
+                          __uuidof(IMMDeviceEnumerator), (void **)&en);
+    if (SUCCEEDED(hr) && en) {
+        hr = en->GetDefaultAudioEndpoint(eRender, eConsole, &dev);
+        en->Release();
+    }
+    if (SUCCEEDED(hr) && dev) {
+        hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, NULL, (void **)&client);
+        dev->Release();
+    }
+    if (SUCCEEDED(hr) && client) {
+        WAVEFORMATEX wf;
+        memset(&wf, 0, sizeof(wf));
+        wf.wFormatTag = WAVE_FORMAT_PCM;
+        wf.nChannels = 2;
+        wf.nSamplesPerSec = FB_AUDIO_RATE;
+        wf.wBitsPerSample = 16;
+        wf.nBlockAlign = FB_AUDIO_BLOCK;
+        wf.nAvgBytesPerSec = FB_AUDIO_RATE * FB_AUDIO_BLOCK;
+        hr_wasapi = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                                       AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                                           AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                                       2000000 /* 200 ms */, 0, &wf, NULL);
+    } else {
+        hr_wasapi = hr;
+    }
+
+    if (FAILED(hr_wasapi)) {
+        fprintf(stderr, "frame-blood: audio output unavailable (0x%08lx)\n", (unsigned long)hr_wasapi);
+        if (client) client->Release();
+        reader->Release();
+        return NULL;
+    }
+
+    FbAudio *a = (FbAudio *)calloc(1, sizeof(FbAudio));
+    if (!a) {
+        client->Release();
+        reader->Release();
+        return NULL;
+    }
+    a->reader = reader;
+    a->client = client;
+    if (FAILED(client->GetBufferSize(&a->buffer_frames)) ||
+        FAILED(client->GetService(__uuidof(IAudioRenderClient), (void **)&a->render)) ||
+        FAILED(client->GetService(__uuidof(ISimpleAudioVolume), (void **)&a->volume)) ||
+        FAILED(a->volume->SetMasterVolume((float)volume / 100.0f, NULL)) ||
+        FAILED(client->Start())) {
+        fb_audio_close(a);
+        return NULL;
+    }
+    a->started = 1;
+    return a;
+}
+
+int fb_video_open(FbVideo **out, const char *utf8_path, int volume) {
     if (!out || !utf8_path) return -1;
     *out = NULL;
     if (fb_video_ensure_mf() != 0) return -2;
 
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8_path, -1, NULL, 0);
-    if (wlen <= 0) return -3;
-    wchar_t *wpath = (wchar_t *)malloc(sizeof(wchar_t) * (size_t)wlen);
+    wchar_t *wpath = fb_utf8_to_wide(utf8_path);
     if (!wpath) return -3;
-    MultiByteToWideChar(CP_UTF8, 0, utf8_path, -1, wpath, wlen);
 
     IMFAttributes *attrs = NULL;
     if (SUCCEEDED(MFCreateAttributes(&attrs, 1)) && attrs) {
@@ -112,6 +341,7 @@ int fb_video_open(FbVideo **out, const char *utf8_path) {
     v->height = (int)h;
     v->stride = (int)stride;
     v->fps = fps;
+    v->audio = fb_audio_open(utf8_path, volume);
     *out = v;
     return 0;
 }
@@ -173,6 +403,14 @@ int fb_video_read_frame(FbVideo *v, unsigned char *dst_bgra) {
     return -5;
 }
 
+void fb_video_audio_feed(FbVideo *v) {
+    if (v && v->audio) fb_audio_feed(v->audio);
+}
+
+void fb_video_audio_pause(FbVideo *v, int paused) {
+    if (v && v->audio) fb_audio_pause(v->audio, paused);
+}
+
 void fb_video_restart(FbVideo *v) {
     if (!v || !v->reader) return;
     PROPVARIANT var;
@@ -184,6 +422,7 @@ void fb_video_restart(FbVideo *v) {
 
 void fb_video_close(FbVideo *v) {
     if (!v) return;
+    if (v->audio) fb_audio_close(v->audio);
     if (v->reader) v->reader->Release();
     free(v);
 }

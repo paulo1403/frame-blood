@@ -749,7 +749,8 @@ static void fb_present_video_frame(FbMonitor *m, const unsigned char *frame, int
 }
 
 extern "C" int32_t fb_win_desktop_video_open(uint64_t handle, uint32_t monitor_index,
-                                             const uint8_t *path, size_t path_len) {
+                                             const uint8_t *path, size_t path_len,
+                                             uint32_t volume) {
     FbDesktop *d = (FbDesktop *)(uintptr_t)handle;
     if (!d || !path || monitor_index >= (uint32_t)d->count) return -1;
     FbMonitor *m = d->mon[monitor_index];
@@ -758,7 +759,7 @@ extern "C" int32_t fb_win_desktop_video_open(uint64_t handle, uint32_t monitor_i
     memcpy(cpath, path, path_len);
     cpath[path_len] = '\0';
     FbVideo *v = NULL;
-    int rc = fb_video_open(&v, cpath);
+    int rc = fb_video_open(&v, cpath, volume > 100 ? 100 : (int)volume);
     free(cpath);
     if (rc != 0 || !v) return rc != 0 ? rc : -30;
     int w = fb_video_width(v);
@@ -798,6 +799,7 @@ extern "C" int32_t fb_win_desktop_tick(uint64_t handle, uint32_t timeout_ms) {
     for (int i = 0; i < d->count; i++) {
         FbMonitor *m = d->mon[i];
         if (!m->video) continue;
+        fb_video_audio_pause(m->video, paused ? 1 : 0);
         if (paused) {
             /* Keep the frame deadline near now so playback resumes on the next frame
                without fast-forwarding while paused. */
@@ -840,6 +842,7 @@ extern "C" int32_t fb_win_desktop_tick(uint64_t handle, uint32_t timeout_ms) {
             if (m->next_due_ms < t) m->next_due_ms = t + m->frame_period_ms;
             guard += 1;
         }
+        fb_video_audio_feed(m->video);
     }
     return 1;
 }
