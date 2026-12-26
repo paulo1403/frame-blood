@@ -1788,6 +1788,11 @@ struct ScriptCtx {
     std::vector<PuppetAnimRuntime> *anims = nullptr;          /* M3.2p thisLayer.getAnimationLayer(i) state */
     const std::vector<PuppetAnimLayer> *anim_defs = nullptr;  /* this layer's animationlayer definitions */
     const PuppetMesh *puppet = nullptr;                       /* this layer's puppet mesh (clips/bones) */
+    /* M3.3b input + screen resolution (copied from FbScene per evaluation). */
+    double input_sx = 0.0, input_sy = 0.0; /* cursorScreenPosition (output pixels) */
+    double input_wx = 0.0, input_wy = 0.0; /* cursorWorldPosition (scene units) */
+    bool input_left = false;               /* cursorLeftDown */
+    double view_w = 0.0, view_h = 0.0;     /* engine.screenResolution */
 };
 struct ScriptPropBinding {
     std::string name;
@@ -2598,6 +2603,11 @@ struct FbScene {
     /* M3.2m audio reactivity: bands analyzed from WASAPI loopback (or fed PCM), read by scripts. */
     std::atomic<float> audio_bands[4] = {}; /* 0 bass, 1 mid, 2 treble, 3 level */
     mutable std::array<double, 4> audio_view = {0.0, 0.0, 0.0, 0.0};
+    /* M3.3b SceneScript input (input.*) + view size (engine.screenResolution). */
+    double input_screen_x = 0.0, input_screen_y = 0.0; /* cursor in output pixels from wallpaper top-left */
+    bool input_left_down = false;
+    double input_world_x = 0.0, input_world_y = 0.0;   /* cursor in scene units (derived per compose/draw) */
+    double view_w = 0.0, view_h = 0.0;                  /* last output size in pixels */
     std::mutex audio_mutex;
     std::vector<float> audio_pending; /* mono samples awaiting a 1024-sample window */
     double audio_cur[4] = {0.0, 0.0, 0.0, 0.0}; /* smoothed band values under audio_mutex */
@@ -3316,7 +3326,34 @@ struct JsInterp {
             if (prop == "frametime") return ScriptValue::number(1.0 / 60.0);
             if (prop == "userProperties") return ScriptValue::builtin("userProperties");
             if (prop == "audio") return ScriptValue::builtin("audio");
+            if (prop == "screenResolution") return ScriptValue::builtin("engine.screenResolution");
             fail("unsupported engine." + prop);
+            return ScriptValue();
+        }
+        if (obj == "engine.screenResolution") {
+            if (prop == "x") return ScriptValue::number(ctx ? ctx->view_w : 0.0);
+            if (prop == "y") return ScriptValue::number(ctx ? ctx->view_h : 0.0);
+            fail("unsupported engine.screenResolution." + prop);
+            return ScriptValue();
+        }
+        if (obj == "input") {
+            if (prop == "cursorLeftDown") return ScriptValue::boolean(ctx && ctx->input_left);
+            if (prop == "cursorWorldPosition") return ScriptValue::builtin("input.cursorWorldPosition");
+            if (prop == "cursorScreenPosition") return ScriptValue::builtin("input.cursorScreenPosition");
+            fail("unsupported input." + prop);
+            return ScriptValue();
+        }
+        if (obj == "input.cursorWorldPosition") {
+            if (prop == "x") return ScriptValue::number(ctx ? ctx->input_wx : 0.0);
+            if (prop == "y") return ScriptValue::number(ctx ? ctx->input_wy : 0.0);
+            if (prop == "z") return ScriptValue::number(0.0);
+            fail("unsupported input.cursorWorldPosition." + prop);
+            return ScriptValue();
+        }
+        if (obj == "input.cursorScreenPosition") {
+            if (prop == "x") return ScriptValue::number(ctx ? ctx->input_sx : 0.0);
+            if (prop == "y") return ScriptValue::number(ctx ? ctx->input_sy : 0.0);
+            fail("unsupported input.cursorScreenPosition." + prop);
             return ScriptValue();
         }
         if (obj == "audio") {
@@ -3439,7 +3476,7 @@ struct JsInterp {
                 return name == "NaN" ? ScriptValue::number(std::nan("")) : ScriptValue();
             }
             if (name == "Math" || name == "engine" || name == "WEMath" || name == "thisLayer" ||
-                name == "thisScene" || name == "userProperties" || name == "audio") {
+                name == "thisScene" || name == "userProperties" || name == "audio" || name == "input") {
                 pos++;
                 return ScriptValue::builtin(name);
             }
@@ -3507,8 +3544,13 @@ struct JsInterp {
                     base = ScriptValue::number((double)base.s.size());
                     continue;
                 }
+                if (base.type == ScriptValue::Arr && (prop == "x" || prop == "y" || prop == "z" || prop == "w")) {
+                    const size_t ai = prop == "x" ? 0 : prop == "y" ? 1 : prop == "z" ? 2 : 3;
+                    base = ai < base.arr.size() ? base.arr[ai] : ScriptValue();
+                    continue;
+                }
                 if (base.type != ScriptValue::Builtin) {
-                    fail("property access on non-builtin");
+                    fail("property access on non-builtin ('." + prop + "')");
                     break;
                 }
                 if (is_sym("(")) {
@@ -3655,14 +3697,23 @@ struct JsInterp {
         tick();
         if (cur().kind == JsTok::Id && peek(1).kind == JsTok::Sym && peek(1).s == "." &&
             peek(2).kind == JsTok::Id && peek(3).kind == JsTok::Sym && peek(3).s == "=") {
-            ScriptValue base = get_var(cur().s);
+            std::string objname = cur().s;
+            ScriptValue base = get_var(objname);
             pos++; /* object variable */
             pos++; /* . */
             std::string prop = cur().s;
             pos++; /* property name */
             pos++; /* = */
             ScriptValue rhs = assignment();
-            set_builtin_prop(base, prop, rhs);
+            if (base.type == ScriptValue::Arr && (prop == "x" || prop == "y" || prop == "z" || prop == "w")) {
+                /* M3.3b: Vec-like array element assignment (value.x = ... on layer scripts). */
+                const size_t ai = prop == "x" ? 0 : prop == "y" ? 1 : prop == "z" ? 2 : 3;
+                if (base.arr.size() <= ai) base.arr.resize(ai + 1);
+                base.arr[ai] = rhs;
+                vars[objname] = base;
+            } else {
+                set_builtin_prop(base, prop, rhs);
+            }
             return rhs;
         }
         if (cur().kind == JsTok::Id && peek().kind == JsTok::Sym &&
@@ -4068,6 +4119,13 @@ static ScriptCtx fb_make_script_ctx(const FbScene &sc, const Layer &L, double t,
     c.layer = &lp;
     c.scene = &sp;
     c.audio = &fb_audio_view(sc);
+    c.input_sx = sc.input_screen_x;
+    c.input_sy = sc.input_screen_y;
+    c.input_wx = sc.input_world_x;
+    c.input_wy = sc.input_world_y;
+    c.input_left = sc.input_left_down;
+    c.view_w = sc.view_w;
+    c.view_h = sc.view_h;
     if (anims && L.kind == LayerKind::Puppet && L.puppet) {
         c.anims = anims;
         c.anim_defs = &L.puppet_layers;
@@ -7862,6 +7920,19 @@ static inline void fb_texel_premul(const uint8_t *trgba, int tw, int th, bool ne
 }
 
 /* Composites cached layers over the clear color, premultiplied source-over. */
+/* M3.3b: records the output view size and derives cursorWorldPosition from the host-fed
+ * cursorScreenPosition using the same cover-fit mapping as layer rendering. */
+static void fb_scene_set_view(FbScene &sc, double out_w, double out_h) {
+    if (!(out_w > 0.0) || !(out_h > 0.0)) return;
+    sc.view_w = out_w;
+    sc.view_h = out_h;
+    const double cover = std::max(out_w / sc.ortho_w, out_h / sc.ortho_h);
+    const double scene_left = sc.ortho_w * 0.5 - (out_w / cover) * 0.5;
+    const double scene_top = sc.ortho_h * 0.5 + (out_h / cover) * 0.5;
+    sc.input_world_x = scene_left + sc.input_screen_x / cover;
+    sc.input_world_y = scene_top - sc.input_screen_y / cover;
+}
+
 static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out, int ow, int oh) {
     if (!out || ow <= 0 || oh <= 0) return -1;
     if ((uint64_t)ow * (uint64_t)oh > 64ull * 1024 * 1024) return -1;
@@ -7903,6 +7974,7 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
     const double scene_left = sc.ortho_w * 0.5 - vis_w * 0.5;
     const double scene_top = sc.ortho_h * 0.5 + vis_h * 0.5;
 
+    fb_scene_set_view(sc, (double)ow, (double)oh);
     fb_build_eval(sc);
     const std::vector<Layer> &layers_now = sc.animated ? sc.eval_layers : sc.layers;
 
@@ -8704,6 +8776,13 @@ extern "C" double fb_win_scene_get_time(const FbScene *scene) {
 
 extern "C" int32_t fb_win_scene_is_animated(const FbScene *scene) {
     return (scene && scene->dynamic) ? 1 : 0;
+}
+
+extern "C" void fb_win_scene_set_input(FbScene *scene, double screen_x, double screen_y, int32_t left_down) {
+    if (!scene) return;
+    scene->input_screen_x = std::isfinite(screen_x) ? screen_x : 0.0;
+    scene->input_screen_y = std::isfinite(screen_y) ? screen_y : 0.0;
+    scene->input_left_down = left_down != 0;
 }
 
 extern "C" int32_t fb_win_scene_compose(FbScene *scene, double cursor_nx, double cursor_ny,
@@ -10865,6 +10944,93 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -199;
             }
         }
+        /* M3.3b SceneScript cursor input: input.* + engine.screenResolution + value.x/.y. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-input";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "ignored") != nullptr || strstr(diag, "unsupported") != nullptr ||
+                    !fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -203;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto red = [&](int x, int y) { return at(x, y, 2) > 230 && at(x, y, 1) < 40 && at(x, y, 0) < 40; };
+                auto green = [&](int x, int y) { return at(x, y, 1) > 230 && at(x, y, 2) < 40 && at(x, y, 0) < 40; };
+                auto bg = [&](int x, int y) { return at(x, y, 2) < 45 && at(x, y, 1) < 70 && at(x, y, 0) < 100; };
+                fb_win_scene_set_time(fx, 0.0);
+                /* Screen pixel row = 36 - world y. Default input (0,0), button up: follower at
+                 * world (10,10) -> pixel (10,26); screen layer at world (6,31) -> pixel (6,5). */
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -203;
+                }
+                if (!red(10, 26) || !green(6, 5) || !bg(40, 12)) {
+                    fb_win_scene_close(fx);
+                    return -204;
+                }
+                /* cursor at screen pixel (40,12), button up: follower stays; screen layer maps to
+                 * world (40+6, 36-12-5) = (46,19) -> pixel (46,17). */
+                fb_win_scene_set_input(fx, 40.0, 12.0, 0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -205;
+                }
+                if (!red(10, 26) || !bg(40, 12) || !green(46, 17) || !bg(6, 5)) {
+                    fb_win_scene_close(fx);
+                    return -205;
+                }
+                /* left button down: follower jumps to cursorWorldPosition (40, 36-12) = (40,24)
+                 * -> pixel (40,12); old spot clears; screen layer stays at pixel (46,17). */
+                fb_win_scene_set_input(fx, 40.0, 12.0, 1);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -206;
+                }
+                if (!red(40, 12) || !bg(10, 26) || !green(46, 17)) {
+                    fb_win_scene_close(fx);
+                    return -206;
+                }
+                /* 2x output (128x72, cover=2): cursor screen (80,24) -> world (40,24), so the red
+                 * layer is at output pixel (80,24); the screen layer sits at world (46,19) ->
+                 * output pixel (92,34); the old spot world (10,10) -> pixel (20,52) is clear.
+                 * (Also proves engine.screenResolution follows the view.) */
+                {
+                    const int W2 = 128, H2 = 72;
+                    std::vector<uint8_t> img2((size_t)W2 * H2 * 4);
+                    auto at2 = [&](int x, int y, int ch) { return (int)img2[((size_t)y * W2 + x) * 4 + ch]; };
+                    fb_win_scene_set_input(fx, 80.0, 24.0, 1);
+                    if (fb_win_scene_compose(fx, 0.0, 0.0, img2.data(), W2, H2) != 0) {
+                        fb_win_scene_close(fx);
+                        return -207;
+                    }
+                    if (!(at2(80, 24, 2) > 230 && at2(80, 24, 1) < 40 && at2(80, 24, 0) < 40) ||
+                        !(at2(92, 34, 1) > 230 && at2(92, 34, 2) < 40 && at2(92, 34, 0) < 40) ||
+                        !(at2(20, 52, 2) < 45 && at2(20, 52, 1) < 70 && at2(20, 52, 0) < 100)) {
+                        fb_win_scene_close(fx);
+                        return -207;
+                    }
+                }
+                /* button released (cursor still at screen 40,12): follower returns to world (10,10)
+                 * -> pixel (10,26); the screen layer stays at pixel (46,17). */
+                fb_win_scene_set_input(fx, 40.0, 12.0, 0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -208;
+                }
+                if (!red(10, 26) || !green(46, 17) || !bg(40, 12)) {
+                    fb_win_scene_close(fx);
+                    return -208;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -203;
+            }
+        }
         return 0;
     }
     return 0;
@@ -11587,6 +11753,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         float chroma_strength = 0.0f;
     };
     try {
+        fb_scene_set_view(*scene, (double)out_w, (double)out_h);
         fb_build_eval(*scene);
         const std::vector<Layer> &layers_now = scene->animated ? scene->eval_layers : scene->layers;
         std::vector<DrawItem> items;
@@ -12230,6 +12397,51 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                         tm, cx, cy, bad, W * H, max_diff);
                 result = -30 - pass;
                 break;
+            }
+        }
+        /* M3.3b: GPU-vs-CPU comparison with cursor input + 256x144 view (engine.screenResolution,
+         * input.cursorWorldPosition/cursorScreenPosition, cursorLeftDown and value.x/.y). */
+        if (result == 0) {
+            const char *idir = "tests/fixtures/we-input";
+            FbScene *in_scene = nullptr;
+            if (fb_win_scene_open((const uint8_t *)idir, strlen(idir), &in_scene, nullptr, 0) != 0 || !in_scene) {
+                result = -31;
+            } else {
+                if (fb_win_scene_gpu_prepare(in_scene, dev, ctx, nullptr, 0) != 0) {
+                    result = -32;
+                } else {
+                    fb_win_scene_set_time(in_scene, 0.0);
+                    fb_win_scene_set_input(in_scene, 100.0, 60.0, 1);
+                    if (fb_win_scene_gpu_draw(in_scene, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -33;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mapped = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mapped);
+                        if (FAILED(hr) || !mapped.pData) {
+                            result = -34;
+                        } else {
+                            if (fb_win_scene_compose(in_scene, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -35;
+                            } else {
+                                size_t bad = 0;
+                                int max_diff = 0;
+                                bool ok = fb_gpu_compare(reinterpret_cast<const uint8_t *>(mapped.pData),
+                                                         mapped.RowPitch, cpu.data(), W, H, &bad, &max_diff);
+                                if (!ok) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-input cursor: %zu/%d pixels exceed "
+                                            "tolerance (max diff %d)\n",
+                                            bad, W * H, max_diff);
+                                    result = -36;
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(in_scene);
+                fb_win_scene_close(in_scene);
             }
         }
     } while (0);

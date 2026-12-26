@@ -931,6 +931,15 @@ extern "C" int32_t fb_win_desktop_scene_show(uint64_t handle, uint32_t monitor_i
     return 0;
 }
 
+/* M3.3b: forwards the cursor (pixels relative to the monitor) and left button to scripts. */
+static void fb_scene_feed_input(FbMonitor *m, const POINT *cursor) {
+    if (!m->scene) return;
+    const double sx = (double)(cursor->x - m->mon_left);
+    const double sy = (double)(cursor->y - m->mon_top);
+    const int down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ? 1 : 0;
+    fb_win_scene_set_input(m->scene, sx, sy, down);
+}
+
 /* Recomposites the monitor's cached scene for the current cursor and presents it. */
 static void fb_present_scene(FbMonitor *m, double nx, double ny) {
     if (!m->scene) return;
@@ -1210,6 +1219,7 @@ extern "C" int32_t fb_win_desktop_tick(uint64_t handle, uint32_t timeout_ms) {
         m->scene_cursor_x = nx;
         m->scene_cursor_y = ny;
         m->scene_last_ms = t;
+        fb_scene_feed_input(m, &cursor);
         fb_present_scene(m, nx, ny);
     }
     return 1;

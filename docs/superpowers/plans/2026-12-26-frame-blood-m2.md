@@ -210,6 +210,13 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 43: M3.3b SceneScript cursor input + engine.screenResolution (0.42.0)
+
+- [x] input global (cursorScreenPosition/cursorWorldPosition/cursorLeftDown), engine.screenResolution, vec-like value.x/.y/.z/.w read/write.
+- [x] fb_scene_set_view (view size + world cursor mapping) in compose and GPU draw; fb_win_scene_set_input; host feeds cursor + left button.
+- [x] Fixture tools/make_input_fixture.ps1 + tests/fixtures/we-input selftest -203..-208; GPU-vs-CPU compare with input on we-input.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smoke (cursor + left button); docs+version 0.42.0; commit+push+CI.
+
 ### Task 42: M3.3a Chromatic Aberration (0.41.0)
 
 - [x] ChromaticAberration kind/token/parse (strength); LayerLook chroma fields; fb_layer_look case; CPU fb_chroma + compose loop path.

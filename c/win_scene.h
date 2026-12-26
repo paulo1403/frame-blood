@@ -77,6 +77,10 @@
  *     cb_blur block size) between the blur-target render and composite.
  *   - M3.3a chromatic aberration: radial R/B channel split pass (CPU fb_chroma bilinear
  *     sampling, GPU ps_chroma with strength in cb_blur) on the blur targets.
+ *   - M3.3b SceneScript cursor input: input.cursorScreenPosition/cursorWorldPosition/
+ *     cursorLeftDown + engine.screenResolution, vec-like value.x/.y/.z/.w reads/writes;
+ *     fb_win_scene_set_input feeds screen pixels + left button from the host; world cursor
+ *     is derived from the cover-fit view in both CPU compose and GPU draw.
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes
@@ -172,6 +176,15 @@ double fb_win_scene_get_time(const FbScene *scene);
  * should then present every frame even without cursor movement), 0 for static scenes and
  * scenes whose only timelines are start-paused (they hold frame 0). */
 int32_t fb_win_scene_is_animated(const FbScene *scene);
+
+/* ---- M3.3b SceneScript cursor input + view size ------------------------------------
+ * fb_win_scene_set_input feeds the cursor position in output pixels relative to the
+ * wallpaper area's top-left (x right, y down) and whether the left mouse button is down.
+ * Scripts read input.cursorScreenPosition (those pixels), input.cursorWorldPosition
+ * (cover-fit scene units, x right / y up from the bottom-left of the scene, z = 0),
+ * input.cursorLeftDown, and engine.screenResolution (last output size in pixels).
+ * Defaults to (0,0), button up, so selftests stay deterministic without a host. */
+void fb_win_scene_set_input(FbScene *scene, double screen_x, double screen_y, int32_t left_down);
 
 /* ---- M3.2m audio reactivity (WASAPI loopback + FFT) --------------------------------
  * Bands: bass (20-200 Hz), mid (200-2000 Hz), treble (2000-12000 Hz) and level (2*RMS),

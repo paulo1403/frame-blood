@@ -246,9 +246,15 @@ deferred (`docs/linux-status.md`).
 - **M3.3a Chromatic Aberration (DONE, 0.41.0)**: radial R/B channel split pass on the blur
   targets (strength param), bilinear clamp sampling CPU fb_chroma + GPU ps_chroma; fixture
   we-chroma (-199..-202) and we-scene fx-chroma (GPU compare).
+- **M3.3b SceneScript cursor input (DONE, 0.42.0)**: `input` global
+  (`cursorScreenPosition`, `cursorWorldPosition`, `cursorLeftDown`), `engine.screenResolution`,
+  vec-like array `value.x/.y/.z/.w` reads/writes; `fb_scene_set_view` maps screen cursor to
+  world in compose + GPU draw; host feeds cursor/left button via `fb_win_scene_set_input`;
+  fixture we-input (-203..-208) + GPU-vs-CPU compare on we-input.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
   user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
-  SceneScript (embedded QuickJS; property scripts, mouse/time/audio input); puppet `.mdl`
+  SceneScript (embedded QuickJS; full language, init/applyUserProperties/cursor events,
+  timers, localStorage, scene-global scripts); puppet `.mdl`
   skinning; 3D models/lighting; audio reactivity (WASAPI loopback + FFT); MP4-in-TEX textures;
   real-scene validation corpus (20-30 Workshop scenes on the owner machine, log skipped
   features).
