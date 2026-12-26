@@ -105,6 +105,14 @@
 - [x] Verified: folder `live --volume 50` + resume, single image save/resume, invalid volume exit 2.
 - [x] Version 0.9.0; push; CI green.
 
+### Task 11: M3 parallel subagents — sync, WE video projects, scenes research (0.10.0)
+
+- [x] `m3/sync` (`f7d1609`): one-frame video lookahead with PTS pacing, audio no self-loop (ended flag), `fb_video_restart` restarts video+audio together (seek, clear pending PCM, flush WASAPI, reset epoch), pause shifts epoch; smoke `video --volume 50` 14s clean.
+- [x] `m3/we-video` (`edc0ac1`): `we.blood` (`parse_project`/`load_project`/`video_file`, 7 tests), `video <project-dir>` plays WE type=video, `live <project-dir>` routes to video, clear errors for scene/web/application.
+- [x] `m3/scene-research` (`3e3da1e`): `docs/m3-scenes-research.md` (PKG/TEX/scene.json formats, OSS renderers, M3.0 static layers → M3.1 effects/particles → M3.2 SceneScript, architecture `c/win_scene.cpp` + minimal Blood FFI, risks/licensing, sources).
+- [x] Merged all three cleanly into main; 40 VM tests, check/lint/build, two-monitor smoke (loop 14s clean; WE video project plays via `video` and `live`; scene project exits 1 with message).
+- [x] Version 0.10.0; docs updated; push + CI; worktrees cleaned.
+
 ### Task 4: Verify + docs + push
 
 - [x] Local: two-screen screenshot — secondary DISPLAY2 shows `01-horizon`, primary DISPLAY1 shows `02-peak`, icons visible; rotation confirmed with 2s interval.
