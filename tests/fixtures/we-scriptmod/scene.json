@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "scripts": [
+    { "script": "import * as Lib from 'scripts/lib.js';\nexport function init() {\n    shared.libFactor = Lib.factor(0);\n}\nexport function update() {\n    shared.fromScene = Lib.half(1.0);\n}" }
+  ],
+  "objects": [
+    { "id": 1, "name": "mod", "solid": true, "origin": "32 18 0", "size": "8 8", "alpha": 1.0, "visible": true,
+      "color": { "value": "0.5 0.5 0.5", "script": "import * as Lib from 'scripts/lib.js';\nexport function update(value) {\n    const base = Lib.half(1.0);\n    const f = shared.libFactor;\n    const k = base * f;\n    const s = shared.fromScene;\n    return [0.2 * k + 0.2, 0.2 * s + 0.2, Lib.BASE * 0.2];\n}" } }
+  ]
+}

@@ -1848,6 +1848,12 @@ struct ScriptTimer {
     bool active = true;
     ScriptValue callback;
 };
+/* M3.3k: imported user module instance (compiled program + its own runtime/globals/modules). */
+struct ScriptRuntime;
+struct ScriptModuleInst {
+    std::shared_ptr<ScriptProgram> prog;
+    std::shared_ptr<ScriptRuntime> rt;
+};
 /* M3.3c: persistent per-script module state (top-level globals + one-shot lifecycle events). */
 struct ScriptRuntime {
     std::map<std::string, ScriptValue> globals;
@@ -1858,6 +1864,8 @@ struct ScriptRuntime {
     /* M3.3d timers. */
     std::vector<ScriptTimer> timers;
     int next_timer_id = 1;
+    /* M3.3k imported project JS modules (alias -> module instance). */
+    std::map<std::string, std::shared_ptr<ScriptModuleInst>> modules;
 };
 
 struct PropScript {
@@ -2706,6 +2714,8 @@ struct FbScene {
     /* M3.3f SceneScript shared object + persistent localStorage (per scene handle). */
     std::shared_ptr<std::map<std::string, ScriptValue>> shared_vars =
         std::make_shared<std::map<std::string, ScriptValue>>();
+    /* M3.3k scene-global scripts (top-level scene.json "scripts"), run each build before layers. */
+    std::vector<PropScript> scene_scripts;
     std::map<std::string, ScriptValue> ls_screen, ls_global;
     std::string ls_path;
     bool ls_loaded = false;
@@ -2757,8 +2767,13 @@ struct ScriptProgram {
     ScriptFn cursor_enter;  /* export function cursorEnter(event) */
     ScriptFn cursor_leave;  /* export function cursorLeave(event) */
     ScriptFn cursor_move;   /* export function cursorMove(event) */
-    /* M3.3g ES module imports: alias -> module name (WEMath / WEColor / WEVector). */
+    /* M3.3g ES module imports: alias -> module name (WEMath / WEColor / WEVector or a project module path). */
     std::vector<std::pair<std::string, std::string>> imports;
+    /* M3.3k named top-level functions (event handlers + helper functions) and exported names. */
+    std::map<std::string, ScriptFn> funcs;
+    std::vector<std::string> exports;
+    /* M3.3k project JS modules imported by this script: alias -> compiled module program. */
+    std::map<std::string, std::shared_ptr<ScriptProgram>> user_modules;
 };
 
 static bool fb_js_tokenize(const std::string &src, std::vector<JsTok> &out, std::string &err) {
@@ -2889,13 +2904,15 @@ static bool fb_js_tokenize(const std::string &src, std::vector<JsTok> &out, std:
 
 /* M3.3c: scans a script into top-level module statements and named event functions
  * (update, init, applyUserProperties). Other functions are parsed over but not callable. */
-static bool fb_js_extract_update(const std::vector<JsTok> &all, ScriptProgram &out, std::string &err) {
+static bool fb_js_extract_update(const std::vector<JsTok> &all, ScriptProgram &out, std::string &err,
+                                 bool require_handler = true) {
     std::vector<JsTok> top;
     bool have_any = false;
+    bool export_next = false; /* M3.3k: `export function f` marks the next function declaration exported */
     size_t i = 0;
     while (i < all.size() && all[i].kind != JsTok::End) {
         if (all[i].kind == JsTok::Id && all[i].s == "import") {
-            /* M3.3g: import * as Alias from 'WEMath'|'WEColor'|'WEVector'; (default alias too). */
+            /* M3.3g/k: import * as Alias from '<builtin | project module path>'; (default alias too). */
             size_t j = i + 1;
             std::string alias;
             if (j + 2 < all.size() && all[j].kind == JsTok::Sym && all[j].s == "*" && all[j + 1].kind == JsTok::Id &&
@@ -2915,8 +2932,8 @@ static bool fb_js_extract_update(const std::vector<JsTok> &all, ScriptProgram &o
                 return false;
             }
             const std::string mod = all[j + 1].s;
-            if (mod != "WEMath" && mod != "WEColor" && mod != "WEVector") {
-                err = "unsupported import '" + mod + "'";
+            if (mod.empty()) {
+                err = "empty import module";
                 return false;
             }
             out.imports.push_back({alias, mod});
@@ -2929,6 +2946,7 @@ static bool fb_js_extract_update(const std::vector<JsTok> &all, ScriptProgram &o
             all[i + 1].kind == JsTok::Id &&
             (all[i + 1].s == "function" || all[i + 1].s == "let" || all[i + 1].s == "const" ||
              all[i + 1].s == "var")) {
+            export_next = true;
             i++;
             continue;
         }
@@ -2982,6 +3000,9 @@ static bool fb_js_extract_update(const std::vector<JsTok> &all, ScriptProgram &o
                 err = "unterminated " + fname + " body";
                 return false;
             }
+            out.funcs[fname] = fn; /* M3.3k: named helper/event function, callable from scripts */
+            if (export_next) out.exports.push_back(fname);
+            export_next = false;
             if (fname == "update") {
                 out.body = fn.body;
                 out.nparams = std::max(1, (int)fn.params.size());
@@ -3015,13 +3036,14 @@ static bool fb_js_extract_update(const std::vector<JsTok> &all, ScriptProgram &o
             continue;
         }
         top.push_back(all[i]);
+        export_next = false; /* only the immediate declaration after `export` is exported */
         i++;
     }
     JsTok e;
     e.kind = JsTok::End;
     top.push_back(e);
     out.top = std::move(top);
-    if (!have_any) {
+    if (!have_any && require_handler) {
         err = "no update() function";
         return false;
     }
@@ -3273,24 +3295,102 @@ static const Json *fb_prop_script_src(const Json *prop) {
     return (s && s->type == Json::Str) ? s : nullptr;
 }
 
-static bool fb_compile_script(const Json *prop, const std::string &label, const char *propname, PropScript &out,
-                              Diag &diag) {
+/* M3.3k: compiles a JS module source into a ScriptProgram (module files need no event handler). */
+static bool fb_js_compile_module(const std::string &src, std::shared_ptr<ScriptProgram> &out, std::string &err) {
+    std::vector<JsTok> toks;
+    if (!fb_js_tokenize(src, toks, err)) return false;
+    auto prog = std::make_shared<ScriptProgram>();
+    if (!fb_js_extract_update(toks, *prog, err, false)) return false;
+    out = prog;
+    return true;
+}
+
+/* M3.3k: resolves project-relative user module imports of `prog` into prog.user_modules
+ * (recursively; builtins WEMath/WEColor/WEVector stay runtime builtins). */
+static void fb_js_resolve_imports(ScriptProgram &prog, const Vfs *vfs, const std::string &label, Diag &diag,
+                                  int depth) {
+    for (const auto &im : prog.imports) {
+        const std::string &alias = im.first;
+        const std::string &mod = im.second;
+        if (mod == "WEMath" || mod == "WEColor" || mod == "WEVector") continue;
+        if (prog.user_modules.count(alias)) continue;
+        if (!vfs) {
+            diag.add("%s: module import '%s' ignored (no project files)", label.c_str(), mod.c_str());
+            continue;
+        }
+        if (depth > 8) {
+            diag.add("%s: module import '%s' ignored (nesting too deep)", label.c_str(), mod.c_str());
+            continue;
+        }
+        std::string rel = mod;
+        if (rel.rfind("./", 0) == 0) rel = rel.substr(2);
+        std::vector<std::string> cands;
+        auto addc = [&](const std::string &s) {
+            if (!s.empty() && std::find(cands.begin(), cands.end(), s) == cands.end()) cands.push_back(s);
+        };
+        addc(rel);
+        addc("scripts/" + rel);
+        if (rel.size() < 3 || rel.compare(rel.size() - 3, 3, ".js") != 0) {
+            addc(rel + ".js");
+            addc("scripts/" + rel + ".js");
+        }
+        std::string src, got;
+        for (const auto &c : cands) {
+            std::vector<uint8_t> bytes;
+            std::string rerr;
+            if (fb_vfs_read(*vfs, c, bytes, rerr)) {
+                src.assign(bytes.begin(), bytes.end());
+                got = c;
+                break;
+            }
+        }
+        if (got.empty()) {
+            diag.add("%s: module '%s' not found", label.c_str(), mod.c_str());
+            continue;
+        }
+        std::shared_ptr<ScriptProgram> mp;
+        std::string merr;
+        if (!fb_js_compile_module(src, mp, merr)) {
+            diag.add("%s: module '%s' ignored (%s)", label.c_str(), got.c_str(), merr.c_str());
+            continue;
+        }
+        fb_js_resolve_imports(*mp, vfs, label, diag, depth + 1);
+        prog.user_modules[alias] = mp;
+    }
+}
+
+static bool fb_compile_script_src(const std::string &src, const std::string &label, const char *propname, PropScript &out,
+                                  Diag &diag, const Vfs *vfs, bool require_handler) {
     out.prog.reset();
     out.rt.reset();
     out.props.clear();
-    const Json *src = fb_prop_script_src(prop);
-    if (!src) return false;
     std::vector<JsTok> toks;
     std::string err;
-    if (!fb_js_tokenize(src->s, toks, err)) {
+    if (!fb_js_tokenize(src, toks, err)) {
         diag.add("%s: %s script ignored (%s)", label.c_str(), propname, err.c_str());
         return false;
     }
     auto prog = std::make_shared<ScriptProgram>();
-    if (!fb_js_extract_update(toks, *prog, err)) {
+    if (!fb_js_extract_update(toks, *prog, err, require_handler)) {
         diag.add("%s: %s script ignored (%s)", label.c_str(), propname, err.c_str());
         return false;
     }
+    fb_js_resolve_imports(*prog, vfs, label, diag, 0);
+    out.prog = prog;
+    out.rt = std::make_shared<ScriptRuntime>();
+    return true;
+}
+
+static bool fb_compile_script(const Json *prop, const std::string &label, const char *propname, PropScript &out,
+                              Diag &diag, const Vfs *vfs = nullptr) {
+    const Json *src = fb_prop_script_src(prop);
+    if (!src) {
+        out.prog.reset();
+        out.rt.reset();
+        out.props.clear();
+        return false;
+    }
+    if (!fb_compile_script_src(src->s, label, propname, out, diag, vfs, true)) return false;
     if (const Json *sp = prop->get("scriptproperties"); sp && sp->type == Json::Obj) {
         for (const auto &kv : sp->o) {
             ScriptValue v;
@@ -3307,8 +3407,6 @@ static bool fb_compile_script(const Json *prop, const std::string &label, const 
             out.props.push_back({kv.first, v, user_key});
         }
     }
-    out.prog = prog;
-    out.rt = std::make_shared<ScriptRuntime>();
     return true;
 }
 
@@ -3370,6 +3468,10 @@ static void fb_load_user_props(const std::string &dir, std::map<std::string, Scr
         if (val) out[kv.first] = fb_js_user_value(val);
     }
 }
+
+static bool fb_js_invoke(const JsClosure &cl, const std::vector<ScriptValue> &args, const ScriptCtx *ctx, double now,
+                         ScriptRuntime *rt, std::map<std::string, ScriptValue> *globals, ScriptValue &ret,
+                         std::string &err);
 
 struct JsInterp {
     const std::vector<JsTok> *toks = nullptr;
@@ -3741,6 +3843,33 @@ struct JsInterp {
     }
 
     ScriptValue call_builtin(const std::string &obj, const std::string &fn, std::vector<ScriptValue> &args) {
+        if (obj.rfind("usermod:", 0) == 0) {
+            /* M3.3k: call a function of an imported project module (module's own runtime/globals). */
+            const std::string alias = obj.substr(8);
+            if (!rt) {
+                fail("module '" + alias + "' is unavailable");
+                return ScriptValue();
+            }
+            auto mit = rt->modules.find(alias);
+            if (mit == rt->modules.end() || !mit->second || !mit->second->rt) {
+                fail("unknown module '" + alias + "'");
+                return ScriptValue();
+            }
+            ScriptRuntime &mrt = *mit->second->rt;
+            auto fit = mrt.globals.find(fn);
+            if (fit == mrt.globals.end() || fit->second.type != ScriptValue::Func || !fit->second.fn) {
+                fail("module '" + alias + "' has no function '" + fn + "'");
+                return ScriptValue();
+            }
+            ScriptValue ret;
+            std::string err;
+            if (!fb_js_invoke(*fit->second.fn, args, ctx, now, &mrt, &mrt.globals, ret, err)) {
+                if (std::getenv("FB_SCRIPT_DEBUG")) std::fprintf(stderr, "script error: %s\n", err.c_str());
+                fail("module '" + alias + "' error: " + err);
+                return ScriptValue();
+            }
+            return ret;
+        }
         auto arg = [&](size_t i) { return i < args.size() ? to_num(args[i]) : std::nan(""); };
         auto vec_arg = [&](size_t idx, double *dst, int n) -> bool {
             if (idx >= args.size()) return false;
@@ -4410,6 +4539,19 @@ struct JsInterp {
             if (prop == "blend") return ScriptValue::number(ctl && rt.has_blend ? rt.blend : def.blend);
             if (prop == "visible") return ScriptValue::boolean(ctl && rt.has_visible ? rt.visible : def.visible);
             fail("unsupported animation layer property '" + prop + "'");
+            return ScriptValue();
+        }
+        if (obj.rfind("usermod:", 0) == 0) {
+            /* M3.3k: exported/global value of an imported project module (module globals map). */
+            const std::string alias = obj.substr(8);
+            if (rt) {
+                auto mit = rt->modules.find(alias);
+                if (mit != rt->modules.end() && mit->second && mit->second->rt) {
+                    auto git = mit->second->rt->globals.find(prop);
+                    if (git != mit->second->rt->globals.end()) return git->second;
+                }
+            }
+            fail("unknown module export " + alias + "." + prop);
             return ScriptValue();
         }
         fail("unsupported builtin '" + obj + "'");
@@ -5328,6 +5470,59 @@ static bool fb_js_run_body(const PropScript &ps, const std::vector<JsTok> &toks,
     return true;
 }
 
+/* M3.3k: binds all named top-level functions of a program as callable closures in `globals`. */
+static void fb_js_bind_funcs(const ScriptProgram &prog, std::map<std::string, ScriptValue> &globals) {
+    for (const auto &kv : prog.funcs) {
+        auto cl = std::make_shared<JsClosure>();
+        cl->body = kv.second.body;
+        cl->params = kv.second.params;
+        cl->expr_body = false;
+        globals[kv.first] = ScriptValue::function(cl);
+    }
+}
+
+/* M3.3k: instantiates an imported project module: binds its own imports (builtins / nested user
+ * modules) and functions, then runs its top-level statements once in its own runtime/globals. */
+static bool fb_module_run(const std::shared_ptr<ScriptModuleInst> &inst, double now, const ScriptCtx *ctx,
+                          int depth = 0) {
+    if (!inst || !inst->prog || !inst->rt) return false;
+    ScriptProgram &mp = *inst->prog;
+    ScriptRuntime &mrt = *inst->rt;
+    for (const auto &im : mp.imports) {
+        auto um = mp.user_modules.find(im.first);
+        if (um != mp.user_modules.end() && um->second) {
+            if (depth > 8) return false;
+            auto sub = std::make_shared<ScriptModuleInst>();
+            sub->prog = um->second;
+            sub->rt = std::make_shared<ScriptRuntime>();
+            mrt.globals[im.first] = ScriptValue::builtin("usermod:" + im.first);
+            mrt.modules[im.first] = sub;
+            if (!fb_module_run(sub, now, ctx, depth + 1)) return false;
+        } else {
+            mrt.globals[im.first] = ScriptValue::builtin("module:" + im.second);
+        }
+    }
+    fb_js_bind_funcs(mp, mrt.globals);
+    if (mp.top.empty()) return true;
+    JsInterp in;
+    in.toks = &mp.top;
+    in.now = now;
+    in.ctx = ctx;
+    in.rt = &mrt;
+    in.globals = &mrt.globals;
+    in.module_scope = true;
+    ScriptValue ret;
+    while (!in.failed && in.cur().kind != JsTok::End) {
+        JsInterp::Flow flow = in.exec_stmt(ret);
+        if (flow == JsInterp::FlReturn || flow == JsInterp::FlBreak || flow == JsInterp::FlContinue) break;
+    }
+    if (in.failed) {
+        if (std::getenv("FB_SCRIPT_DEBUG")) std::fprintf(stderr, "script error: %s\n", in.err.c_str());
+        return false;
+    }
+    return true;
+}
+
 /* M3.3c: one-shot lifecycle in WE order: module top-level, init(), applyUserProperties(all). */
 static bool fb_script_lifecycle(const PropScript &ps, double now, const ScriptCtx *ctx) {
     if (!ps.prog || !ps.rt) return false;
@@ -5336,9 +5531,24 @@ static bool fb_script_lifecycle(const PropScript &ps, double now, const ScriptCt
     ScriptValue dummy;
     if (!rt.loaded) {
         rt.loaded = true;
-        /* M3.3g: imported modules are bound as globals for this script instance. */
-        for (const auto &im : ps.prog->imports)
-            rt.globals[im.first] = ScriptValue::builtin("module:" + im.second);
+        /* M3.3g/k: imported modules are bound as globals for this script instance. */
+        for (const auto &im : ps.prog->imports) {
+            auto um = ps.prog->user_modules.find(im.first);
+            if (um != ps.prog->user_modules.end() && um->second) {
+                auto inst = std::make_shared<ScriptModuleInst>();
+                inst->prog = um->second;
+                inst->rt = std::make_shared<ScriptRuntime>();
+                rt.globals[im.first] = ScriptValue::builtin("usermod:" + im.first);
+                rt.modules[im.first] = inst;
+                if (!fb_module_run(inst, now, ctx)) {
+                    rt.failed = true;
+                    return false;
+                }
+            } else {
+                rt.globals[im.first] = ScriptValue::builtin("module:" + im.second);
+            }
+        }
+        fb_js_bind_funcs(*ps.prog, rt.globals);
         if (!fb_js_run_body(ps, ps.prog->top, now, ctx, {}, true, false, dummy)) {
             rt.failed = true;
             return false;
@@ -9473,7 +9683,8 @@ static int fb_detect_effect_kind(const std::string &file, const Vfs &vfs) {
  * the pass constantshadervalues in the scene instance (inst_passes) or effect file
  * (def_passes). allow_bindings enables timeline/SceneScript bindings on scalar/vector uniforms. */
 static void fb_load_shader_uniforms(ShaderFx &fx, const Json *inst_passes, const Json *def_passes,
-                                    const std::string &label, Diag &diag, bool allow_bindings) {
+                                    const std::string &label, Diag &diag, bool allow_bindings,
+                                    const Vfs *vfs = nullptr) {
     for (ShaderUniform &u : fx.uniforms) {
         const std::string alt = "ui_editor_properties_" + u.name;
         const char *keys[2] = {u.name.c_str(), alt.c_str()};
@@ -9533,7 +9744,7 @@ static void fb_load_shader_uniforms(ShaderFx &fx, const Json *inst_passes, const
             if (fb_parse_timeline(anim, label, u.name.c_str(), tl, diag)) u.anim = std::move(tl);
         }
         if (fb_prop_script_src(raw))
-            (void)fb_compile_script(raw, label, u.name.c_str(), u.script, diag);
+            (void)fb_compile_script(raw, label, u.name.c_str(), u.script, diag, vfs);
     }
     /* M3.4g: constant array uniforms from constantshadervalues (JSON array). */
     for (ShaderArrayUniform &au : fx.array_uniforms) {
@@ -9619,7 +9830,7 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &tex
             const Json *raw = fb_passes_const_raw(inst_passes, key);
             if (!raw) raw = fb_passes_const_raw(def_passes, key);
             if (!fb_prop_script_src(raw)) return;
-            (void)fb_compile_script(raw, label, prop, slot, diag);
+            (void)fb_compile_script(raw, label, prop, slot, diag, &vfs);
         };
         LayerEffect le;
         le.kind = (EffectKind)kind;
@@ -9869,9 +10080,9 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &tex
                         }
                         fx->vertex = std::move(vfx);
                     }
-                    fb_load_shader_uniforms(*fx, inst_passes, def_passes, label, diag, true);
+                    fb_load_shader_uniforms(*fx, inst_passes, def_passes, label, diag, true, &vfs);
                     if (fx->vertex)
-                        fb_load_shader_uniforms(*fx->vertex, inst_passes, def_passes, label, diag, false);
+                        fb_load_shader_uniforms(*fx->vertex, inst_passes, def_passes, label, diag, false, &vfs);
                     if (fx->prog && fx->prog->samplers.size() > 1) {
                         const Json *ptex = p.get("textures");
                         for (size_t si = 1; si < fx->prog->samplers.size(); si++) {
@@ -10457,7 +10668,7 @@ static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const s
                 for (int c = 0; c < 3; c++) ps->ov_color[c] = std::clamp(t[c] / div, 0.0, 10.0);
                 if (scripted) {
                     std::string pn = "instanceoverride." + k;
-                    (void)fb_compile_script(&v, label, pn.c_str(), ps->sc_ov_color, diag);
+                    (void)fb_compile_script(&v, label, pn.c_str(), ps->sc_ov_color, diag, &vfs);
                 }
                 continue;
             } else {
@@ -10469,7 +10680,7 @@ static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const s
             *slot = f;
             if (scripted) {
                 std::string pn = "instanceoverride." + k;
-                (void)fb_compile_script(&v, label, pn.c_str(), *psc, diag);
+                (void)fb_compile_script(&v, label, pn.c_str(), *psc, diag, &vfs);
             }
         }
         if (!ps->sc_ov_lifetime.has() && ps->ov_lifetime < 0.001) {
@@ -11852,7 +12063,7 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             /* M3.2h property scripts (evaluated per frame after timelines). */
             auto parse_prop_script = [&](const char *prop, PropScript &slot) {
                 if (!fb_prop_script_src(obj.get(prop))) return;
-                (void)fb_compile_script(obj.get(prop), label, prop, slot, diag);
+                (void)fb_compile_script(obj.get(prop), label, prop, slot, diag, &vfs);
             };
             parse_prop_script("origin", L.sc_origin);
             parse_prop_script("scale", L.sc_scale);
@@ -12119,6 +12330,41 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
     sc.ev_wx = sc.ev_wy = sc.ev_lx = sc.ev_ly = 0.0;
     sc.blur_a.clear();
     sc.blur_b.clear();
+    /* M3.3k: scene-global scripts (top-level "scripts"): entries may be { "script": source },
+     * { "file": "scripts/x.js" } or a plain string (a ".js" path or inline source). They run
+     * each build before any layer scripting and share `shared` with layer scripts. */
+    sc.scene_scripts.clear();
+    if (const Json *ss = root.get("scripts"); ss && ss->type == Json::Arr) {
+        int ssi = 0;
+        for (const Json &e : ss->a) {
+            std::string src, sfile;
+            if (e.type == Json::Str) {
+                const bool looks_path = e.s.find('\n') == std::string::npos && e.s.size() > 3 &&
+                                        e.s.compare(e.s.size() - 3, 3, ".js") == 0;
+                if (looks_path) sfile = e.s;
+                else src = e.s;
+            } else if (e.type == Json::Obj) {
+                std::string s2;
+                if (e.get("script") && fb_json_str(e.get("script"), s2)) src = s2;
+                if (src.empty() && e.get("file") && fb_json_str(e.get("file"), sfile)) {
+                    std::vector<uint8_t> fb_bytes;
+                    std::string frerr;
+                    if (fb_vfs_read(vfs, sfile, fb_bytes, frerr))
+                        src.assign(fb_bytes.begin(), fb_bytes.end());
+                    else {
+                        diag.add("scene script '%s' not found", sfile.c_str());
+                        continue;
+                    }
+                }
+            }
+            if (src.empty()) continue;
+            std::string slabel = "scene.scripts[" + std::to_string(ssi++) + "]";
+            PropScript ps;
+            if (fb_compile_script_src(src, slabel, "scene", ps, diag, &vfs, false))
+                sc.scene_scripts.push_back(std::move(ps));
+        }
+    }
+    if (!sc.scene_scripts.empty()) sc.animated = true;
     for (const Layer &L : sc.layers) {
         if (L.skip) continue;
         auto playing = [](const Timeline &tl) { return tl.any() && !tl.paused; };
@@ -12194,7 +12440,41 @@ static double fb_mono_ms() {
 
 /* M3.1b: samples timelines into per-frame layer states and rebuilds local/world transforms
  * parent-before-child. No-op for scenes without animations (cached layers stay as opened). */
+/* M3.3k: runs scene-global scripts for the current time (before any layer evaluation). */
+static void fb_run_scene_scripts(FbScene &sc, double t) {
+    if (sc.scene_scripts.empty()) return;
+    std::map<std::string, ScriptValue> sp;
+    fb_script_scene_props(sc, t, sp);
+    ScriptCtx ctx;
+    ctx.user = &sc.user_props;
+    ctx.scene = &sp;
+    ctx.audio = &fb_audio_view(sc);
+    ctx.input_sx = sc.input_screen_x;
+    ctx.input_sy = sc.input_screen_y;
+    ctx.input_wx = sc.input_world_x;
+    ctx.input_wy = sc.input_world_y;
+    ctx.input_left = sc.input_left_down;
+    ctx.view_w = sc.view_w;
+    ctx.view_h = sc.view_h;
+    ctx.ev_wx = sc.ev_wx;
+    ctx.ev_wy = sc.ev_wy;
+    ctx.ev_lx = sc.ev_lx;
+    ctx.ev_ly = sc.ev_ly;
+    ctx.fb = &sc;
+    ctx.layer_index = -1;
+    for (PropScript &ss : sc.scene_scripts) {
+        if (!ss.prog || !ss.rt) continue;
+        ScriptValue r;
+        if (ss.prog->body.empty()) {
+            (void)fb_script_pump(ss, t, &ctx);
+        } else {
+            (void)fb_script_eval(ss, ScriptValue::number(t), t, r, &ctx);
+        }
+    }
+}
+
 static void fb_build_eval(FbScene &sc) {
+    fb_run_scene_scripts(sc, sc.anim_time);
     if (!sc.animated) return;
     /* M3.2p: scrubbing backwards resets script-driven animation layer runtime state. */
     if (sc.anim_rt_time < 0.0 || sc.anim_time + 1e-9 < sc.anim_rt_time) {
@@ -17189,6 +17469,43 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -306;
             }
         }
+        /* M3.3k SceneScript: project JS modules (import/export) + scene-global scripts sharing shared. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-scriptmod";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "module '") != nullptr || strstr(diag, "script ignored") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -309;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                    return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                           std::abs(at(x, y, 0) - B) <= tol;
+                };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -309;
+                }
+                /* module half()/factor() + scene script shared -> layer color (0.3, 0.3, 0.1). */
+                if (!near3(32, 18, 77, 77, 26, 5)) {
+                    fb_win_scene_close(fx);
+                    return -310;
+                }
+                if (!near3(20, 18, 25, 51, 76, 4)) {
+                    fb_win_scene_close(fx);
+                    return -311;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -309;
+            }
+        }
         return 0;
     }
     return 0;
@@ -19932,6 +20249,65 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(sts);
                 fb_win_scene_close(sts);
+            }
+        }
+        /* M3.3k: SceneScript project modules + scene-global scripts GPU vs CPU at 256x144. */
+        if (result == 0) {
+            const char *smdir = "tests/fixtures/we-scriptmod";
+            FbScene *sms = nullptr;
+            if (fb_win_scene_open((const uint8_t *)smdir, strlen(smdir), &sms, nullptr, 0) != 0 || !sms) {
+                result = -122;
+            } else {
+                if (fb_win_scene_gpu_prepare(sms, dev, ctx, nullptr, 0) != 0) {
+                    result = -122;
+                } else {
+                    fb_win_scene_set_time(sms, 0.0);
+                    if (fb_win_scene_gpu_draw(sms, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -123;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mM = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mM);
+                        if (FAILED(hr) || !mM.pData) {
+                            result = -123;
+                        } else {
+                            if (fb_win_scene_compose(sms, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -123;
+                            } else {
+                                size_t badM = 0;
+                                int mdM = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mM.pData), mM.RowPitch,
+                                                    cpu.data(), W, H, &badM, &mdM)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-scriptmod: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badM, W * H, mdM);
+                                    result = -124;
+                                } else {
+                                    /* layer centered at world (32,18) -> px 112..143, py 56..87; sample (128,72). */
+                                    const uint8_t *gr =
+                                        reinterpret_cast<const uint8_t *>(mM.pData) + (size_t)72 * mM.RowPitch;
+                                    const uint8_t *crr = cpu.data() + (size_t)72 * (size_t)W * 4;
+                                    auto close_to = [](int v, int e) { return v >= e - 8 && v <= e + 8; };
+                                    if (!close_to(gr[128 * 4 + 0], 77) || !close_to(gr[128 * 4 + 1], 77) ||
+                                        !close_to(gr[128 * 4 + 2], 26) || !close_to(crr[128 * 4 + 2], 77) ||
+                                        !close_to(crr[128 * 4 + 1], 77) || !close_to(crr[128 * 4 + 0], 26) ||
+                                        !close_to(gr[16 * 4 + 0], 25) || !close_to(gr[16 * 4 + 2], 76)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest scriptmod pixel: gpu=(%d,%d,%d) cpu=(%d,%d,%d) bg=(%d,%d,%d)\n",
+                                                gr[128 * 4 + 0], gr[128 * 4 + 1], gr[128 * 4 + 2], crr[128 * 4 + 2],
+                                                crr[128 * 4 + 1], crr[128 * 4 + 0], gr[16 * 4 + 0], gr[16 * 4 + 1],
+                                                gr[16 * 4 + 2]);
+                                        result = -125;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(sms);
+                fb_win_scene_close(sms);
             }
         }
     } while (0);

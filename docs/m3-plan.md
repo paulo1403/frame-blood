@@ -326,6 +326,10 @@ deferred (`docs/linux-status.md`).
 - **M3.4n struct declarations (DONE, 0.64.0)**: struct declarations, nested fields,
   constructors, member reads/assignments, struct-typed locals/params/returns; fixture
   we-shaderstruct (-306..-308) and GPU compare (-118..-121).
+- **M3.3k SceneScript user modules + scene-global scripts (DONE, 0.65.0)**: project JS
+  modules (import/export, private helpers, nested imports), named helper functions bound as
+  closures, scene.json top-level "scripts" running before layers with shared state; fixture
+  we-scriptmod (-309..-311) and GPU compare (-122..-125).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

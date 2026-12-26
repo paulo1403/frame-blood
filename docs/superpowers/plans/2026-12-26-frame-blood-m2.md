@@ -210,6 +210,13 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 66: M3.3k SceneScript project modules + scene-global scripts (0.65.0)
+
+- [x] Project JS module import resolution via project files, nested modules, module runtimes with private helpers/globals and exported functions/values.
+- [x] Named top-level functions bound as closures; scene.json top-level "scripts" (inline or file) executed before layer scripts sharing `shared`.
+- [x] Fixture tools/make_scriptmod_fixture.ps1 + tests/fixtures/we-scriptmod selftest -309..-311; GPU-vs-CPU selftest -122..-125.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smokes; docs+version 0.65.0; commit+push+CI.
+
 ### Task 65: M3.4n struct declarations in custom shaders (0.64.0)
 
 - [x] Parser: struct declarations, struct-typed decls/params/returns, member assignment paths.

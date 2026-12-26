@@ -124,6 +124,7 @@
  *   - M3.4l vertex-stage custom shaders: attribute/gl_Position/varying, vs_4_0 compile + CPU quad reference.
  *   - M3.4m shader preprocessor conditionals (#if/#ifdef/#elif/#else/#endif) + function-like macros.
  *   - M3.4n struct declarations: nested fields, constructors, member ops, struct params/returns.
+ *   - M3.3k SceneScript project modules (import/export, private helpers) + scene-global scripts.
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes
