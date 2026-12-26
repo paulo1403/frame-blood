@@ -211,6 +211,10 @@ deferred (`docs/linux-status.md`).
   fade clock per runtime (stateless t, controlled accumulated playback), rate/blend
   timelines evaluated per frame. Fixtures we-fade (-138..-144) and we-scene scripted
   puppet fade+timeline (GPU compare).
+- **M3.2r channelmap submesh overlay (DONE, 0.32.0)**: MDLV kind-2 submeshes parsed
+  (blend_channel_count, material, rigid/weighted skinning, UV4 overlay UVs), channel textures
+  loaded, MDLA extra tracks drive per-channel weight (layer/fade blending), CPU/GPU overlay
+  compositing; fixtures we-channel (-145..-149) and we-scene twist.mdl overlay (GPU compare).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
   user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
   SceneScript (embedded QuickJS; property scripts, mouse/time/audio input); puppet `.mdl`

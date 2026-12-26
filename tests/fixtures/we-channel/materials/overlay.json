@@ -1,0 +1,1 @@
+{ "passes": [ { "blending": "translucent", "shader": "puppettexturechannels", "textures": ["materials/overlay.tex"], "combos": {}, "constantshadervalues": {} } ] }

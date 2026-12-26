@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "pup", "image": "models/chan.json", "origin": "32 18 0", "visible": true,
+      "animationlayers": [
+        { "animation": 1, "rate": 1.0, "blend": 1.0, "visible": true, "additive": false, "name": "blink" }
+      ] }
+  ]
+}

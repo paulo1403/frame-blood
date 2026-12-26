@@ -459,7 +459,10 @@ function TwistAttAnim {
     for ($i = 0; $i -le 4; $i++) { foreach ($f in $zero) { $bw.Write([single]$f) }; foreach ($f in $zero) { $bw.Write([single]$f) }; foreach ($f in $one) { $bw.Write([single]$f) } }
     $bw.Write([uint32]0); $bw.Write([uint32]((4+1)*36))
     foreach ($hx in @(3.0,6.0,9.0,6.0,3.0)) { $bw.Write([single]$hx); $bw.Write([single]2.0); $bw.Write([single]0.0); foreach ($f in $zero) { $bw.Write([single]$f) }; foreach ($f in $one) { $bw.Write([single]$f) } }
-    $bw.Write([uint32]0); for ($i = 0; $i -lt 30; $i++) { $bw.Write([byte]0) }
+    # extra track 0 (channel overlay blend weights per frame)
+    $bw.Write([uint32]1); $bw.Write([uint32]0); $bw.Write([uint32](5*4))
+    foreach ($val in @(0.0,1.0,0.0,1.0,0.3)) { $bw.Write([single]$val) }
+    for ($i = 0; $i -lt 30; $i++) { $bw.Write([byte]0) }
     $bw.Write([uint32]2); $bw.Write([uint32]0)
     Put $ms ([Text.Encoding]::UTF8.GetBytes("kick")); $bw.Write([byte]0)
     Put $ms ([Text.Encoding]::UTF8.GetBytes("mirror")); $bw.Write([byte]0)
@@ -478,7 +481,7 @@ function TwistMdl([string]$mat) {
     $ms = New-Object System.IO.MemoryStream
     $bw = New-Object System.IO.BinaryWriter($ms)
     Put $ms (Magic9 "MDLV0019")
-    $bw.Write([uint32]0x01800009); $bw.Write([uint32]1); $bw.Write([uint32]1)
+    $bw.Write([uint32]0x01800009); $bw.Write([uint32]1); $bw.Write([uint32]2)
     Put $ms ([Text.Encoding]::UTF8.GetBytes($mat)); $bw.Write([byte]0)
     $bw.Write([uint32]0)
     for ($i = 0; $i -lt 6; $i++) { $bw.Write([single]0) }
@@ -497,6 +500,22 @@ function TwistMdl([string]$mat) {
     $idx = @(0,1,2, 0,2,3, 4,5,6, 4,6,7)
     $bw.Write([uint32]($idx.Count * 2))
     foreach ($i in $idx) { $bw.Write([uint16]$i) }
+    # M3.2r channelmap submesh (kind 2, rigid hand bone, uv4 first pair) - fractional quad off pixel grid
+    Put $ms ([Text.Encoding]::UTF8.GetBytes("materials/channelov.json")); $bw.Write([byte]0)
+    $bw.Write([uint32]2); $bw.Write([uint32]1)
+    for ($i = 0; $i -lt 6; $i++) { $bw.Write([single]0) }
+    $bw.Write([uint32]0x00800021)
+    $och = @(
+        @(0.3,-2.1, 0.0,1.0), @(6.2,-2.1, 1.0,1.0), @(6.2,2.3, 1.0,0.0), @(0.3,2.3, 0.0,0.0)
+    )
+    $bw.Write([uint32]($och.Count * 44))
+    foreach ($v in $och) {
+        $bw.Write([single]$v[0]); $bw.Write([single]$v[1]); $bw.Write([single]0)
+        $bw.Write([uint32]1); $bw.Write([uint32]0); $bw.Write([uint32]0); $bw.Write([uint32]0)
+        $bw.Write([single]$v[2]); $bw.Write([single]$v[3]); $bw.Write([single]0); $bw.Write([single]0)
+    }
+    $bw.Write([uint32](6 * 2))
+    foreach ($i in @(0,1,2, 0,2,3)) { $bw.Write([uint16]$i) }
     $bw.Flush()
     $meshBytes = $ms.ToArray()
     $ms = New-Object System.IO.MemoryStream
@@ -548,6 +567,19 @@ for ($y = 0; $y -lt 4; $y++) { for ($x = 0; $x -lt 8; $x++) {
 } }
 $tbw.Write([uint32]$traw.Length); Put $tms $traw; $tbw.Flush()
 $twistTex = $tms.ToArray()
+# M3.2r channel overlay material + 2x2 blue texture
+$ovMat = '{ "passes": [ { "blending": "translucent", "shader": "puppettexturechannels", "textures": ["materials/channelov.tex"], "combos": {}, "constantshadervalues": {} } ] }'
+$oms = New-Object System.IO.MemoryStream
+Put $oms (Magic9 "TEXV0005"); Put $oms (Magic9 "TEXI0001")
+$obw = New-Object System.IO.BinaryWriter($oms)
+$obw.Write([uint32]0); $obw.Write([uint32]0)
+$obw.Write([uint32]2); $obw.Write([uint32]2); $obw.Write([uint32]2); $obw.Write([uint32]2); $obw.Write([uint32]0)
+Put $oms (Magic9 "TEXB0001")
+$obw.Write([uint32]1); $obw.Write([uint32]1); $obw.Write([uint32]2); $obw.Write([uint32]2)
+$oraw = New-Object byte[] 16
+for ($i = 0; $i -lt 4; $i++) { $oraw[$i*4+2] = 255; $oraw[$i*4+3] = 255 }
+$obw.Write([uint32]$oraw.Length); Put $oms $oraw; $obw.Flush()
+$ovTex = $oms.ToArray()
 
 $entries = @(
     @{ Path = "scene.json"; Data = (JsonBytes $sceneJson) },
@@ -575,7 +607,9 @@ $entries = @(
     @{ Path = "models/twist.json"; Data = (JsonBytes $twistModel) },
     @{ Path = "models/twist.mdl"; Data = $twistMdl },
     @{ Path = "materials/twist.json"; Data = (JsonBytes $twistMat) },
-    @{ Path = "materials/twist.tex"; Data = $twistTex }
+    @{ Path = "materials/twist.tex"; Data = $twistTex },
+    @{ Path = "materials/channelov.json"; Data = (JsonBytes $ovMat) },
+    @{ Path = "materials/channelov.tex"; Data = $ovTex }
 )
 $pkg = New-Pkg $entries
 

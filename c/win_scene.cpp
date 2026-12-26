@@ -1140,10 +1140,27 @@ struct MdlBone {
     Mat4 bind_local, pose_local, bind_world, inv_bind, rest_world;
     double base_pos[3] = {0, 0, 0}, base_rot[3] = {0, 0, 0}, base_scale[3] = {1, 1, 1};
 };
+struct PuppetChannelVert {
+    float x = 0.0f, y = 0.0f; /* current local position (after skinning) */
+    float ox = 0.0f, oy = 0.0f; /* authored bind-pose local position */
+    float u = 0.0f, v = 0.0f; /* overlay texture coordinates (from a_TexCoordVec4 or a_TexCoord) */
+    int bone[4] = {0, 0, 0, 0};
+    float weight[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+    bool skinned = false;
+};
+/* M3.2r: MDLV kind-2 auxiliary blend-overlay submesh (puppettexturechannels subset). */
+struct PuppetChannelMesh {
+    std::string material;
+    int blend_channels = 1;
+    std::vector<PuppetChannelVert> verts;
+    std::vector<uint32_t> indices;
+    std::shared_ptr<Texture> tex; /* overlay texture loaded from `material` at scene open */
+};
 struct PuppetMesh {
     std::string material;          /* primary submesh material path from MDLV (may be empty) */
     std::vector<PuppetVertex> verts;
     std::vector<uint32_t> indices; /* triangle list */
+    std::vector<PuppetChannelMesh> channels; /* MDLV kind-2 overlay submeshes */
     std::vector<MdlBone> bones;
     std::vector<MdlClip> clips;
     std::vector<MdlAttachment> attachments;
@@ -1154,6 +1171,8 @@ struct PuppetMesh {
 struct PuppetPose {
     std::vector<float> vx, vy;       /* animated local vertex positions (one per mesh vertex) */
     std::vector<Mat4> bone_world;    /* animated bone world (layer-local) matrices */
+    std::vector<std::vector<float>> ch_vx, ch_vy; /* per channel submesh skinned local positions */
+    std::vector<double> ch_weight;                /* per channel submesh opacity 0..1 from MDLA extra tracks */
 };
 
 /* R = Rz(rz) * Ry(ry) * Rx(rx), matrix = T(pos) * R * S(scale) (column-major 4x4). */
@@ -1253,9 +1272,9 @@ static bool fb_mdl_parse(const uint8_t *data, size_t size, const std::string &la
         uint32_t kind = 0;
         if (!r.u32(kind)) return bad("truncated submesh kind");
         if (kind != 0 && kind != 2) return bad("unknown submesh kind");
+        uint32_t channel_blend_count = 1;
         if (kind == 2) {
-            uint32_t blend_count = 0;
-            if (!r.u32(blend_count)) return bad("truncated channelmap submesh");
+            if (!r.u32(channel_blend_count)) return bad("truncated channelmap submesh");
         }
         uint32_t vflags = model_flags;
         if (ver >= 17) {
@@ -1299,7 +1318,77 @@ static bool fb_mdl_parse(const uint8_t *data, size_t size, const std::string &la
             uint16_t pad2 = 0;
             if (!r.u16(pad2)) return bad("truncated MDLV trailer");
         }
-        if (got_mesh || kind == 2) continue; /* ponytail: only the first renderable submesh renders */
+        if (kind == 2) {
+            /* M3.2r: channelmap / blend-overlay auxiliary submesh (rigid single-bone or weighted). */
+            if (!(vflags & 0x1u)) return bad("channel submesh has no positions");
+            if (!(vflags & 0x20u) && !(vflags & 0x8u)) return bad("channel submesh has no texcoords");
+            if (out.channels.size() >= 16) return bad("too many channel submeshes");
+            PuppetChannelMesh ch;
+            ch.material = mat0;
+            ch.blend_channels = (int)std::clamp<uint32_t>(channel_blend_count, 1u, 16u);
+            const uint8_t *vb = data + vstart;
+            for (size_t vi = 0; vi < vcount; vi++) {
+                const uint8_t *vp = vb + vi * stride;
+                size_t vo = 0;
+                auto rf = [&]() {
+                    float f = 0;
+                    std::memcpy(&f, vp + vo, 4);
+                    vo += 4;
+                    return f;
+                };
+                auto ru = [&]() {
+                    uint32_t u = 0;
+                    std::memcpy(&u, vp + vo, 4);
+                    vo += 4;
+                    return u;
+                };
+                PuppetChannelVert cv;
+                cv.x = rf();
+                cv.y = rf();
+                (void)rf(); /* z */
+                if (vflags & 0x2u) vo += 12;
+                if (vflags & 0x4u) vo += 16;
+                bool has_bones = false;
+                if (vflags & 0x800000u) {
+                    for (int k = 0; k < 4; k++) cv.bone[k] = (int)ru();
+                    has_bones = true;
+                }
+                if (vflags & 0x1000000u) {
+                    for (int k = 0; k < 4; k++) cv.weight[k] = rf();
+                    cv.skinned = true;
+                } else if (has_bones) {
+                    cv.skinned = true; /* WE rigid 1-bone convention: weight[0] = 1 */
+                }
+                if (vflags & 0x8u) {
+                    cv.u = rf();
+                    cv.v = rf();
+                }
+                if (vflags & 0x20u) {
+                    const float u4 = rf();
+                    const float v4 = rf();
+                    (void)rf();
+                    (void)rf();
+                    if (!(vflags & 0x8u)) {
+                        cv.u = u4;
+                        cv.v = v4;
+                    }
+                }
+                if (!std::isfinite(cv.x) || !std::isfinite(cv.y) || !std::isfinite(cv.u) || !std::isfinite(cv.v))
+                    return bad("non-finite channel vertex");
+                cv.ox = cv.x;
+                cv.oy = cv.y;
+                ch.verts.push_back(cv);
+            }
+            ch.indices.resize(icount);
+            for (size_t ii = 0; ii < icount; ii++) {
+                uint16_t idx = (uint16_t)(data[istart + ii * 2] | (data[istart + ii * 2 + 1] << 8));
+                if ((size_t)idx >= vcount) return bad("channel index out of range");
+                ch.indices[ii] = idx;
+            }
+            out.channels.push_back(std::move(ch));
+            continue;
+        }
+        if (got_mesh) continue; /* ponytail: only the first renderable submesh renders */
         if (!(vflags & 0x1u)) return bad("puppet mesh has no positions");
         if (!(vflags & 0x8u)) return bad("puppet mesh has no texcoords");
         const uint8_t *vb = data + vstart;
@@ -1350,8 +1439,7 @@ static bool fb_mdl_parse(const uint8_t *data, size_t size, const std::string &la
         }
         out.material = mat0;
         got_mesh = true;
-    }
-    if (!got_mesh) return bad("no renderable submesh");
+    }    if (!got_mesh) return bad("no renderable submesh");
 
     /* Optional MDLS skeleton section. */
     const size_t after_mesh = r.o;
@@ -1443,6 +1531,30 @@ static bool fb_mdl_parse(const uint8_t *data, size_t size, const std::string &la
                 pvx.x = (float)(sx / sw);
                 pvx.y = (float)(sy / sw);
                 if (!std::isfinite(pvx.x) || !std::isfinite(pvx.y)) return bad("non-finite skinned vertex");
+            }
+            for (PuppetChannelMesh &ch : out.channels) {
+                for (PuppetChannelVert &cv : ch.verts) {
+                    if (!cv.skinned) continue;
+                    double wsum = 0.0;
+                    for (int k = 0; k < 4; k++) wsum += (double)cv.weight[k];
+                    if (!(wsum > 1e-9)) continue;
+                    double sx = 0.0, sy = 0.0, sw = 0.0;
+                    for (int k = 0; k < 4; k++) {
+                        const double wk = (double)cv.weight[k];
+                        if (wk == 0.0) continue;
+                        const int bi = cv.bone[k];
+                        if (bi < 0 || (uint32_t)bi >= bone_count)
+                            return bad("channel blend index out of range");
+                        const Mat4 &M = skin[(size_t)bi];
+                        sx += wk * (M.m[0] * cv.ox + M.m[4] * cv.oy + M.m[12]);
+                        sy += wk * (M.m[1] * cv.ox + M.m[5] * cv.oy + M.m[13]);
+                        sw += wk;
+                    }
+                    cv.x = (float)(sx / sw);
+                    cv.y = (float)(sy / sw);
+                    if (!std::isfinite(cv.x) || !std::isfinite(cv.y))
+                        return bad("non-finite skinned channel vertex");
+                }
             }
         } else {
             r.o = after_mesh; /* unknown/other section: stop parsing sections */
@@ -1936,10 +2048,25 @@ static std::shared_ptr<PuppetPose> fb_puppet_eval_pose(const PuppetMesh &mesh,
     const size_t nv = mesh.verts.size();
     pose->vx.resize(nv);
     pose->vy.resize(nv);
+    const size_t nc = mesh.channels.size();
+    pose->ch_vx.resize(nc);
+    pose->ch_vy.resize(nc);
+    pose->ch_weight.assign(nc, 0.0);
+    for (size_t ci = 0; ci < nc; ci++) {
+        const size_t cnv = mesh.channels[ci].verts.size();
+        pose->ch_vx[ci].resize(cnv);
+        pose->ch_vy[ci].resize(cnv);
+    }
     if (nb == 0) {
         for (size_t i = 0; i < nv; i++) {
             pose->vx[i] = mesh.verts[i].x;
             pose->vy[i] = mesh.verts[i].y;
+        }
+        for (size_t ci = 0; ci < nc; ci++) {
+            for (size_t i = 0; i < mesh.channels[ci].verts.size(); i++) {
+                pose->ch_vx[ci][i] = mesh.channels[ci].verts[i].x;
+                pose->ch_vy[ci][i] = mesh.channels[ci].verts[i].y;
+            }
         }
         return pose;
     }
@@ -1997,6 +2124,19 @@ static std::shared_ptr<PuppetPose> fb_puppet_eval_pose(const PuppetMesh &mesh,
                 }
             }
         }
+        /* M3.2r: blend-overlay channel weights from this clip's extra scalar tracks. */
+        for (size_t ci = 0; ci < nc; ci++) {
+            if (ci >= clip->extra_tracks.size()) continue;
+            const std::vector<float> &tr = clip->extra_tracks[ci];
+            if (tr.empty()) continue;
+            const size_t a = std::min((size_t)std::max(f0, 0), tr.size() - 1);
+            const size_t b = std::min(a + 1, tr.size() - 1);
+            const double val = (1.0 - frac) * (double)tr[a] + frac * (double)tr[b];
+            if (al.additive)
+                pose->ch_weight[ci] += val * w;
+            else
+                pose->ch_weight[ci] += (val - pose->ch_weight[ci]) * w;
+        }
     }
     std::vector<Mat4> loc(nb);
     for (size_t bi = 0; bi < nb; bi++) loc[bi] = fb_m4_trs(pos[bi].data(), rot[bi].data(), scl[bi].data());
@@ -2041,6 +2181,34 @@ static std::shared_ptr<PuppetPose> fb_puppet_eval_pose(const PuppetMesh &mesh,
             pose->vx[vi] = v.x;
             pose->vy[vi] = v.y;
         }
+    }
+    /* M3.2r: skin channel submesh vertices with the same bone matrices. */
+    for (size_t ci = 0; ci < nc; ci++) {
+        const PuppetChannelMesh &ch = mesh.channels[ci];
+        for (size_t vi = 0; vi < ch.verts.size(); vi++) {
+            const PuppetChannelVert &v = ch.verts[vi];
+            double sx = 0.0, sy = 0.0, sw = 0.0;
+            if (v.skinned) {
+                for (int k = 0; k < 4; k++) {
+                    const double wk = (double)v.weight[k];
+                    if (wk == 0.0) continue;
+                    const int bi = v.bone[k];
+                    if (bi < 0 || (size_t)bi >= nb) continue;
+                    const Mat4 &M = skin[(size_t)bi];
+                    sx += wk * (M.m[0] * v.ox + M.m[4] * v.oy + M.m[12]);
+                    sy += wk * (M.m[1] * v.ox + M.m[5] * v.oy + M.m[13]);
+                    sw += wk;
+                }
+            }
+            if (sw > 1e-9) {
+                pose->ch_vx[ci][vi] = (float)(sx / sw);
+                pose->ch_vy[ci][vi] = (float)(sy / sw);
+            } else {
+                pose->ch_vx[ci][vi] = v.x;
+                pose->ch_vy[ci][vi] = v.y;
+            }
+        }
+        pose->ch_weight[ci] = std::clamp(pose->ch_weight[ci], 0.0, 1.0);
     }
     return pose;
 }
@@ -5394,6 +5562,46 @@ static bool fb_raster_text(const std::string &text, const std::string &font, dou
     return true;
 }
 
+/* Minimal material loader for puppet channel submeshes: pass 0 textures[0] -> texture. */
+static std::shared_ptr<Texture> fb_load_material_first_texture(const Vfs &vfs, TexCache &cache,
+                                                               const std::string &mat_path, const std::string &label,
+                                                               Diag &diag) {
+    std::vector<uint8_t> mb;
+    std::string err;
+    if (!fb_vfs_read(vfs, mat_path, mb, err)) {
+        diag.add("%s: %s", label.c_str(), err.c_str());
+        return nullptr;
+    }
+    Json mj;
+    std::string jerr;
+    if (!fb_parse_json(mb.data(), mb.size(), mj, jerr) || mj.type != Json::Obj) {
+        diag.add("%s: channel material '%s' is not valid JSON (%s)", label.c_str(), mat_path.c_str(), jerr.c_str());
+        return nullptr;
+    }
+    const Json *passes = mj.get("passes");
+    if (!passes || passes->type != Json::Arr || passes->a.empty() || passes->a[0].type != Json::Obj) {
+        diag.add("%s: channel material '%s' has no passes", label.c_str(), mat_path.c_str());
+        return nullptr;
+    }
+    std::string tex_raw;
+    const Json *textures = passes->a[0].get("textures");
+    if (textures && textures->type == Json::Arr && !textures->a.empty()) {
+        const Json *t0 = fb_dyn_value(&textures->a[0]);
+        if (t0 && t0->type == Json::Str) tex_raw = t0->s;
+    }
+    if (tex_raw.empty()) {
+        diag.add("%s: channel material '%s' has no texture in passes[0].textures[0]", label.c_str(), mat_path.c_str());
+        return nullptr;
+    }
+    std::string terr;
+    std::shared_ptr<Texture> tex = fb_load_texture(cache, tex_raw, mat_path, terr);
+    if (!tex) {
+        diag.add("%s: %s", label.c_str(), terr.c_str());
+        return nullptr;
+    }
+    return tex;
+}
+
 static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
     Vfs vfs;
     int err_code = 0;
@@ -5792,6 +6000,10 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                     L.kind = LayerKind::Puppet;
                     L.puppet = puppet_mesh;
                     L.sprite = false;
+                    for (PuppetChannelMesh &ch : L.puppet->channels) {
+                        if (ch.tex || ch.material.empty()) continue;
+                        ch.tex = fb_load_material_first_texture(vfs, cache, ch.material, label, diag);
+                    }
                     if (has_size && size[0] > 0 && size[1] > 0) {
                         L.w = size[0];
                         L.h = size[1];
@@ -6922,54 +7134,80 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
         const double la = std::clamp(std::clamp(L.alpha, 0.0, 1.0) * look.alpha_mul, 0.0, 1.0);
         if (la <= 0.0) return;
         const std::vector<PuppetVertex> &vs = L.puppet->verts;
-        const std::vector<uint32_t> &is = L.puppet->indices;
         const bool has_pose = L.pose && L.pose->vx.size() == vs.size() && L.pose->vy.size() == vs.size();
-        for (size_t ti = 0; ti + 2 < is.size(); ti += 3) {
-            const PuppetVertex &a = vs[is[ti]], &b = vs[is[ti + 1]], &c = vs[is[ti + 2]];
-            auto proj = [&](uint32_t vi, const PuppetVertex &v, double &px, double &py) {
-                const double vx = has_pose ? (double)L.pose->vx[vi] : (double)v.x;
-                const double vy = has_pose ? (double)L.pose->vy[vi] : (double)v.y;
-                const double sx = W.a * vx + W.b * vy + W.tx;
-                const double sy = W.c * vx + W.d * vy + W.ty;
-                px = (sx - scene_left) * cover;
-                py = (scene_top - sy) * cover;
-            };
-            double ax = 0, ay = 0, bx = 0, by = 0, cx2 = 0, cy2 = 0;
-            proj(is[ti], a, ax, ay);
-            proj(is[ti + 1], b, bx, by);
-            proj(is[ti + 2], c, cx2, cy2);
-            const double det = (bx - ax) * (cy2 - ay) - (cx2 - ax) * (by - ay);
-            if (!std::isfinite(det) || std::fabs(det) < 1e-9) continue;
-            const double inv = 1.0 / det;
-            const int px0 = std::max(0, (int)std::floor(std::min({ax, bx, cx2})));
-            const int px1 = std::min(ow, (int)std::ceil(std::max({ax, bx, cx2})));
-            const int py0 = std::max(0, (int)std::floor(std::min({ay, by, cy2})));
-            const int py1 = std::min(oh, (int)std::ceil(std::max({ay, by, cy2})));
-            if (px0 >= px1 || py0 >= py1) continue;
-            for (int y = py0; y < py1; y++) {
-                const double sy = (double)y + 0.5;
-                float *row = dst_canvas + ((size_t)y * (size_t)ow) * 4;
-                for (int x = px0; x < px1; x++) {
-                    const double sx = (double)x + 0.5;
-                    const double w0 = ((bx - sx) * (cy2 - sy) - (cx2 - sx) * (by - sy)) * inv;
-                    const double w1 = ((cx2 - sx) * (ay - sy) - (ax - sx) * (cy2 - sy)) * inv;
-                    const double w2 = 1.0 - w0 - w1;
-                    if (w0 < -1e-6 || w1 < -1e-6 || w2 < -1e-6) continue;
-                    const double u = w0 * a.u + w1 * b.u + w2 * c.u;
-                    const double v = w0 * a.v + w1 * b.v + w2 * c.v;
-                    if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) continue;
-                    double sr = 0, sg = 0, sb = 0, sa = 0;
-                    fb_texel_premul(trgba, tw, th, tex->nearest, u, v, sr, sg, sb, sa);
-                    if (sa <= 0.0) continue;
-                    const double outa = sa * la;
-                    float *dst = row + (size_t)x * 4;
-                    const float invf = (float)(1.0 - outa);
-                    dst[0] = (float)(sr * cr * la + dst[0] * invf);
-                    dst[1] = (float)(sg * cg * la + dst[1] * invf);
-                    dst[2] = (float)(sb * cb * la + dst[2] * invf);
-                    dst[3] = (float)(outa + dst[3] * invf);
+        /* Rasterizes one textured triangle list with barycentric UV interpolation; positions come
+         * from the per-frame pose when available (animated) or the rest vertex arrays. */
+        auto draw_mesh = [&](const std::vector<uint32_t> &ix, auto &&getx, auto &&gety, auto &&getu, auto &&getv,
+                             const Texture *ctex, double alpha_mul) {
+            if (!ctex || !ctex->valid_image(0) || alpha_mul <= 0.0) return;
+            const uint8_t *crgba = ctex->image_rgba(0);
+            const int ctw = ctex->image_w(0), cth = ctex->image_h(0);
+            if (!crgba || ctw <= 0 || cth <= 0) return;
+            const double la_eff = la * alpha_mul;
+            for (size_t ti = 0; ti + 2 < ix.size(); ti += 3) {
+                const uint32_t i0 = ix[ti], i1 = ix[ti + 1], i2 = ix[ti + 2];
+                auto proj = [&](uint32_t vi, double &px, double &py) {
+                    const double gx = getx(vi), gy = gety(vi);
+                    const double sx = W.a * gx + W.b * gy + W.tx;
+                    const double sy = W.c * gx + W.d * gy + W.ty;
+                    px = (sx - scene_left) * cover;
+                    py = (scene_top - sy) * cover;
+                };
+                double ax = 0, ay = 0, bx = 0, by = 0, cx2 = 0, cy2 = 0;
+                proj(i0, ax, ay);
+                proj(i1, bx, by);
+                proj(i2, cx2, cy2);
+                const double det = (bx - ax) * (cy2 - ay) - (cx2 - ax) * (by - ay);
+                if (!std::isfinite(det) || std::fabs(det) < 1e-9) continue;
+                const double inv = 1.0 / det;
+                const double u0 = getu(i0), v0 = getv(i0), u1 = getu(i1), v1 = getv(i1), u2 = getu(i2), v2 = getv(i2);
+                const int px0 = std::max(0, (int)std::floor(std::min({ax, bx, cx2})));
+                const int px1 = std::min(ow, (int)std::ceil(std::max({ax, bx, cx2})));
+                const int py0 = std::max(0, (int)std::floor(std::min({ay, by, cy2})));
+                const int py1 = std::min(oh, (int)std::ceil(std::max({ay, by, cy2})));
+                if (px0 >= px1 || py0 >= py1) continue;
+                for (int y = py0; y < py1; y++) {
+                    const double sy = (double)y + 0.5;
+                    float *row = dst_canvas + ((size_t)y * (size_t)ow) * 4;
+                    for (int x = px0; x < px1; x++) {
+                        const double sx = (double)x + 0.5;
+                        const double w0 = ((bx - sx) * (cy2 - sy) - (cx2 - sx) * (by - sy)) * inv;
+                        const double w1 = ((cx2 - sx) * (ay - sy) - (ax - sx) * (cy2 - sy)) * inv;
+                        const double w2 = 1.0 - w0 - w1;
+                        if (w0 < -1e-6 || w1 < -1e-6 || w2 < -1e-6) continue;
+                        const double u = w0 * u0 + w1 * u1 + w2 * u2;
+                        const double v = w0 * v0 + w1 * v1 + w2 * v2;
+                        if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) continue;
+                        double sr = 0, sg = 0, sb = 0, sa = 0;
+                        fb_texel_premul(crgba, ctw, cth, ctex->nearest, u, v, sr, sg, sb, sa);
+                        if (sa <= 0.0) continue;
+                        const double outa = sa * la_eff;
+                        float *dst = row + (size_t)x * 4;
+                        const float invf = (float)(1.0 - outa);
+                        dst[0] = (float)(sr * cr * la_eff + dst[0] * invf);
+                        dst[1] = (float)(sg * cg * la_eff + dst[1] * invf);
+                        dst[2] = (float)(sb * cb * la_eff + dst[2] * invf);
+                        dst[3] = (float)(outa + dst[3] * invf);
+                    }
                 }
             }
+        };
+        auto px = [&](uint32_t vi) { return has_pose ? (double)L.pose->vx[vi] : (double)vs[vi].x; };
+        auto py = [&](uint32_t vi) { return has_pose ? (double)L.pose->vy[vi] : (double)vs[vi].y; };
+        draw_mesh(L.puppet->indices, px, py, [&](uint32_t vi) { return (double)vs[vi].u; },
+                  [&](uint32_t vi) { return (double)vs[vi].v; }, tex, 1.0);
+        /* M3.2r: channel submeshes composited over the primary mesh weighted by MDLA extra tracks. */
+        for (size_t ci = 0; L.pose && ci < L.puppet->channels.size() && ci < L.pose->ch_weight.size(); ci++) {
+            const PuppetChannelMesh &ch = L.puppet->channels[ci];
+            const double cw = L.pose->ch_weight[ci];
+            if (cw <= 1e-4 || !ch.tex) continue;
+            const bool ch_pose = ci < L.pose->ch_vx.size() && L.pose->ch_vx[ci].size() == ch.verts.size() &&
+                                 L.pose->ch_vy[ci].size() == ch.verts.size();
+            draw_mesh(ch.indices,
+                      [&](uint32_t vi) { return ch_pose ? (double)L.pose->ch_vx[ci][vi] : (double)ch.verts[vi].x; },
+                      [&](uint32_t vi) { return ch_pose ? (double)L.pose->ch_vy[ci][vi] : (double)ch.verts[vi].y; },
+                      [&](uint32_t vi) { return (double)ch.verts[vi].u; },
+                      [&](uint32_t vi) { return (double)ch.verts[vi].v; }, ch.tex.get(), cw);
         }
     };
 
@@ -8810,6 +9048,106 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -138;
             }
         }
+        /* M3.2r channelmap submesh overlay: MDLV kind-2 quad blended by MDLA extra track 0. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-channel";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "skipped") != nullptr || strstr(diag, "ignored") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -145;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto compose = [&](double t) {
+                    fb_win_scene_set_time(fx, t);
+                    return fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H);
+                };
+                auto chan_weight = [&](double want, int code) {
+                    if (!fx->animated || fx->eval_layers.empty() || !fx->eval_layers[0].pose ||
+                        fx->eval_layers[0].pose->ch_weight.empty()) {
+                        fb_win_scene_close(fx);
+                        return code;
+                    }
+                    return std::fabs(fx->eval_layers[0].pose->ch_weight[0] - want) <= 1e-3 ? 0 : code;
+                };
+                /* t=0: extra track weight 0 -> only the primary mesh: (28,17) red, (26,17) red, (38,17) green. */
+                if (compose(0.0) != 0) {
+                    fb_win_scene_close(fx);
+                    return -145;
+                }
+                if (!(at(28, 17, 2) > 220 && at(28, 17, 1) < 40 && at(28, 17, 0) < 40) ||
+                    !(at(26, 17, 2) > 220 && at(26, 17, 1) < 40 && at(26, 17, 0) < 40) ||
+                    !(at(38, 17, 1) > 220 && at(38, 17, 2) < 40 && at(38, 17, 0) < 40)) {
+                    fb_win_scene_close(fx);
+                    return -146;
+                }
+                if (int rc = chan_weight(0.0, -146)) {
+                    fb_win_scene_close(fx);
+                    return rc;
+                }
+                /* t=0.75: raw frame 1.5 -> weight 0.5 between extra frames (0 -> 1): solid blue overlay
+                 * at 50% over red primary -> (R~128, G~0, B~128) at (28,17). */
+                if (compose(0.75) != 0) {
+                    fb_win_scene_close(fx);
+                    return -145;
+                }
+                {
+                    const int R = at(28, 17, 2), G = at(28, 17, 1), B = at(28, 17, 0);
+                    if (R < 114 || R > 142 || B < 114 || B > 142 || G > 20) {
+                        fb_win_scene_close(fx);
+                        return -147;
+                    }
+                }
+                if (int rc = chan_weight(0.5, -147)) {
+                    fb_win_scene_close(fx);
+                    return rc;
+                }
+                /* t=1.0: extra frame 2 -> weight 1: overlay quad (world x 27..31, y 16..20) blue at (28,17);
+                 * primary outside the overlay stays red at (26,17) and green at (38,17). */
+                if (compose(1.0) != 0) {
+                    fb_win_scene_close(fx);
+                    return -145;
+                }
+                if (!(at(28, 17, 0) > 200 && at(28, 17, 2) < 40 && at(28, 17, 1) < 40) ||
+                    !(at(26, 17, 2) > 220 && at(26, 17, 1) < 40 && at(26, 17, 0) < 40) ||
+                    !(at(38, 17, 1) > 220 && at(38, 17, 2) < 40 && at(38, 17, 0) < 40)) {
+                    fb_win_scene_close(fx);
+                    return -148;
+                }
+                if (int rc = chan_weight(1.0, -148)) {
+                    fb_win_scene_close(fx);
+                    return rc;
+                }
+                /* t=1.5: extra frame 3 -> still weight 1 (blue); t=2.0 loops to frame 0 -> weight 0 (red again). */
+                if (compose(1.5) != 0) {
+                    fb_win_scene_close(fx);
+                    return -145;
+                }
+                if (!(at(28, 17, 0) > 200 && at(28, 17, 2) < 40)) {
+                    fb_win_scene_close(fx);
+                    return -149;
+                }
+                if (compose(2.0) != 0) {
+                    fb_win_scene_close(fx);
+                    return -145;
+                }
+                if (!(at(28, 17, 2) > 220 && at(28, 17, 0) < 40 && at(28, 17, 1) < 40)) {
+                    fb_win_scene_close(fx);
+                    return -149;
+                }
+                if (int rc = chan_weight(0.0, -149)) {
+                    fb_win_scene_close(fx);
+                    return rc;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -145;
+            }
+        }
         return 0;
     }
     return 0;
@@ -9282,8 +9620,24 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
             }
             const Texture *t = nullptr;
             if (L.kind == LayerKind::Image || L.kind == LayerKind::Puppet) t = L.tex.get();
-            if (L.kind == LayerKind::Puppet && L.puppet)
+            if (L.kind == LayerKind::Puppet && L.puppet) {
                 puppet_verts += (UINT)(L.puppet->indices.size() / 3) * 6; /* one 4-vertex quad per triangle */
+                for (const PuppetChannelMesh &ch : L.puppet->channels) {
+                    const Texture *ct = ch.tex.get();
+                    if (!ct) continue;
+                    puppet_verts += (UINT)(ch.indices.size() / 3) * 6;
+                    for (int img = 0; img < ct->image_count(); img++) {
+                        if (!ct->valid_image(img)) continue;
+                        auto key = std::make_pair(ct, img);
+                        if (g->srvs.find(key) != g->srvs.end()) continue;
+                        ID3D11ShaderResourceView *csrv = nullptr;
+                        if (!fb_gpu_upload_texture(dev, ct->image_rgba(img), ct->image_w(img), ct->image_h(img), &csrv,
+                                                   L.label.c_str(), d))
+                            return fail(-4);
+                        g->srvs[key] = csrv;
+                    }
+                }
+            }
             if (!t) continue;
             for (int img = 0; img < t->image_count(); img++) {
                 if (!t->valid_image(img)) continue;
@@ -9535,6 +9889,47 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                     for (int k = 0; k < 6; k++) verts[cursor + k] = corner[order[k]];
                     items.push_back({cursor, pit->second, ptx->nearest, false, 0, false, 0, 0, 0});
                     cursor += 6;
+                }
+                /* M3.2r: channel submeshes drawn after the primary mesh, alpha scaled by extra-track weight. */
+                for (size_t ci = 0; L.pose && ci < L.puppet->channels.size() && ci < L.pose->ch_weight.size(); ci++) {
+                    const PuppetChannelMesh &ch = L.puppet->channels[ci];
+                    const double cw = L.pose->ch_weight[ci];
+                    if (cw <= 1e-4 || !ch.tex || !ch.tex->valid_image(0)) continue;
+                    const Texture *ctx = ch.tex.get();
+                    auto cit = g->srvs.find(std::make_pair(ctx, 0));
+                    if (cit == g->srvs.end()) continue;
+                    const bool ch_pose = ci < L.pose->ch_vx.size() && L.pose->ch_vx[ci].size() == ch.verts.size() &&
+                                         L.pose->ch_vy[ci].size() == ch.verts.size();
+                    const float cw_mul = (float)cw;
+                    for (size_t ti = 0; ti + 2 < ch.indices.size() && !overflow; ti += 3) {
+                        if (cursor + 6 > g->vb_verts) {
+                            overflow = true;
+                            break;
+                        }
+                        FbGpuVertex c4[4];
+                        for (int k = 0; k < 4; k++) {
+                            const uint32_t vi = ch.indices[ti + (size_t)(k < 3 ? k : 2)];
+                            const PuppetChannelVert &v = ch.verts[vi];
+                            const double vx = ch_pose ? (double)L.pose->ch_vx[ci][vi] : (double)v.x;
+                            const double vy = ch_pose ? (double)L.pose->ch_vy[ci][vi] : (double)v.y;
+                            const double sx = PW.a * vx + PW.b * vy + PW.tx;
+                            const double sy = PW.c * vx + PW.d * vy + PW.ty;
+                            const double px2 = (sx - scene_left) * cover;
+                            const double py2 = (scene_top - sy) * cover;
+                            c4[k].x = (float)((px2 / (double)out_w) * 2.0 - 1.0);
+                            c4[k].y = (float)(1.0 - (py2 / (double)out_h) * 2.0);
+                            c4[k].u = v.u;
+                            c4[k].v = v.v;
+                            c4[k].r = pcr * cw_mul;
+                            c4[k].g = pcg * cw_mul;
+                            c4[k].b = pcb * cw_mul;
+                            c4[k].a = pca * cw_mul;
+                        }
+                        for (int k = 0; k < 6; k++) verts[cursor + k] = c4[order[k]];
+                        items.push_back({cursor, cit->second, ctx->nearest, false, 0, false, 0, 0, 0});
+                        cursor += 6;
+                    }
+                    if (overflow) break;
                 }
                 if (overflow) break;
                 continue;

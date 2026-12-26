@@ -210,6 +210,13 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 33: M3.2r channelmap submesh overlay (0.32.0)
+
+- [x] MDLV kind-2 decoding (material, blend_channel_count, rigid/weighted skinning, UV4); channel texture loading helper; PuppetPose ch_vx/ch_vy/ch_weight from extra tracks.
+- [x] CPU raster_puppet overlay compositing and GPU prepare/draw channel support.
+- [x] Fixture tools/make_channel_fixture.ps1 + tests/fixtures/we-channel selftest -145..-149; we-scene twist.mdl overlay + extra track for GPU compare.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smoke; docs+version 0.32.0; commit+push+CI.
+
 ### Task 32: M3.2q animation-layer fades + rate/blend timelines (0.31.0)
 
 - [x] animationlayers blendin/blendout/blendtime parsing + fade weight in fb_puppet_eval_pose; runtime fade clock for script-controlled layers; rate/blend timelines evaluated per frame.
