@@ -210,6 +210,13 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 67: M3.5a 3D model layers: OBJ mesh + perspective camera + directional lighting (0.66.0)
+
+- [x] Model JSON + OBJ subset loader (v/vt/f, polygon fan, negative indices), texture/material/light/ambient; LayerKind::Model + TRS fields.
+- [x] Shared projection/lighting/sort helper; CPU barycentric textured rasterizer; GPU triangle emission with per-item vertex count and model texture upload.
+- [x] Fixture tools/make_model3d_fixture.ps1 + tests/fixtures/we-model3d selftest -312..-314; GPU-vs-CPU selftest -126..-129.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smokes; docs+version 0.66.0; commit+push+CI.
+
 ### Task 66: M3.3k SceneScript project modules + scene-global scripts (0.65.0)
 
 - [x] Project JS module import resolution via project files, nested modules, module runtimes with private helpers/globals and exported functions/values.

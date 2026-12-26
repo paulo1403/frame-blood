@@ -330,6 +330,9 @@ deferred (`docs/linux-status.md`).
   modules (import/export, private helpers, nested imports), named helper functions bound as
   closures, scene.json top-level "scripts" running before layers with shared state; fixture
   we-scriptmod (-309..-311) and GPU compare (-122..-125).
+- **M3.5a 3D model layers (DONE, 0.66.0)**: "model" objects with OBJ mesh, texture, TRS,
+  perspective projection, flat directional lighting and painter-sorted blending on CPU+GPU;
+  fixture we-model3d (-312..-314) and GPU compare (-126..-129).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

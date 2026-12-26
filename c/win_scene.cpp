@@ -1719,7 +1719,7 @@ static bool fb_mdl_parse(const uint8_t *data, size_t size, const std::string &la
     }
     return true;
 }
-enum class LayerKind { Solid, Image, Particle, Puppet };
+enum class LayerKind { Solid, Image, Particle, Puppet, Model };
 
 /* ---- M3.1b timeline animation (clean-room keyframe playback from scene.json) ---- */
 struct AnimKey {
@@ -2618,6 +2618,19 @@ static Mat2 fb_puppet_mat2(const Mat4 &m) {
     return r;
 }
 
+/* M3.5a: 3D model mesh (clean-room OBJ subset: flat-shaded textured triangles, painter-sorted). */
+struct Model3D {
+    struct Tri {
+        double pos[3][3]; /* 3 vertices xyz in model space */
+        double uv[3][2];
+    };
+    std::vector<Tri> tris;
+    std::shared_ptr<Texture> tex; /* optional diffuse texture (null = white) */
+    double color[3] = {1.0, 1.0, 1.0};
+    double light[3] = {0.4, 0.7, -0.6}; /* direction toward the directional light (world space) */
+    double ambient = 0.25;
+};
+
 struct Layer {
     LayerKind kind = LayerKind::Solid;
     std::string label;
@@ -2649,6 +2662,11 @@ struct Layer {
     int attach_bone = -1;                       /* resolved attachment bone in the parent puppet */
     Mat4 attach_local;                          /* resolved attachment local matrix */
     std::shared_ptr<Texture> tex;
+    /* M3.5a 3D model layer: static TRS (origin/scale/angles xyz) + mesh/material. */
+    std::shared_ptr<Model3D> model3d;
+    double m3_pos[3] = {0.0, 0.0, 0.0};
+    double m3_scale[3] = {1.0, 1.0, 1.0};
+    double m3_rot[3] = {0.0, 0.0, 0.0};
     Mat2 local;
     Mat2 world;
     int state = 0; /* 0 unvisited, 1 visiting, 2 done */
@@ -6278,6 +6296,147 @@ static void fb_parse_color(const Json *v, double color[3]) {
         }
     }
     for (int k = 0; k < 3; k++) color[k] = c[k];
+}
+
+/* M3.5a: loads a clean-room 3D model descriptor (JSON) and its OBJ mesh.
+ * Model JSON: { "mesh": "models/x.obj", "texture": "textures/x.tex" (optional),
+ *               "color": "1 1 1", "light": "0.4 0.7 -0.6", "ambient": 0.25 }.
+ * OBJ subset: `v x y z`, `vt u v`, `f` polygons (fanned to triangles) with `v`, `v/vt`,
+ * `v//vn` or `v/vt/vn` refs (negative indices supported; vn ignored -> flat face normals). */
+static bool fb_load_model3d(const Vfs &vfs, const std::vector<uint8_t> &bytes, const std::string &mpath,
+                            TexCache &cache, std::shared_ptr<Model3D> &out, std::string &err) {
+    Json j;
+    std::string jerr;
+    if (!fb_parse_json(bytes.data(), bytes.size(), j, jerr) || j.type != Json::Obj) {
+        err = "model JSON invalid (" + jerr + ")";
+        return false;
+    }
+    std::string mesh_rel;
+    if (!j.get("mesh") || !fb_json_str(j.get("mesh"), mesh_rel) || mesh_rel.empty()) {
+        err = "model has no mesh";
+        return false;
+    }
+    std::string dir;
+    const size_t sl = mpath.find_last_of('/');
+    if (sl != std::string::npos) dir = mpath.substr(0, sl + 1);
+    auto m3 = std::make_shared<Model3D>();
+    std::string tex_rel;
+    if (j.get("texture") && fb_json_str(j.get("texture"), tex_rel) && !tex_rel.empty()) {
+        std::string terr;
+        m3->tex = fb_load_texture(cache, tex_rel, mpath, terr);
+        if (!m3->tex || !m3->tex->valid_image(0)) {
+            err = "model texture '" + tex_rel + "' missing";
+            return false;
+        }
+    }
+    if (j.get("color")) fb_parse_color(j.get("color"), m3->color);
+    if (j.get("light")) {
+        double t[3] = {0.4, 0.7, -0.6};
+        const int n = fb_json_vec(j.get("light"), t, 3);
+        if (n > 0)
+            for (int k = 0; k < 3; k++) m3->light[k] = t[k];
+    }
+    double amb = 0.25;
+    if (j.get("ambient") && fb_json_num(j.get("ambient"), amb)) m3->ambient = std::clamp(amb, 0.0, 1.0);
+    std::vector<std::string> cands;
+    auto addc = [&](const std::string &s) {
+        if (!s.empty() && std::find(cands.begin(), cands.end(), s) == cands.end()) cands.push_back(s);
+    };
+    addc(mesh_rel);
+    if (!dir.empty()) addc(dir + mesh_rel);
+    addc("models/" + mesh_rel);
+    std::vector<uint8_t> obytes;
+    std::string opath;
+    for (const auto &c : cands) {
+        std::string oe;
+        if (fb_vfs_read(vfs, c, obytes, oe)) {
+            opath = c;
+            break;
+        }
+    }
+    if (opath.empty()) {
+        err = "mesh '" + mesh_rel + "' not found";
+        return false;
+    }
+    std::vector<std::array<double, 3>> pos;
+    std::vector<std::array<double, 2>> uvs;
+    const std::string osrc(obytes.begin(), obytes.end());
+    auto tokens = [](const std::string &ln) {
+        std::vector<std::string> out;
+        size_t p = 0;
+        while (p < ln.size()) {
+            while (p < ln.size() && (ln[p] == ' ' || ln[p] == '\t' || ln[p] == '\r')) p++;
+            const size_t s = p;
+            while (p < ln.size() && ln[p] != ' ' && ln[p] != '\t' && ln[p] != '\r') p++;
+            if (p > s) out.push_back(ln.substr(s, p - s));
+        }
+        return out;
+    };
+    auto obj_idx = [](const std::string &x, int count) -> int {
+        if (x.empty()) return -1;
+        int v = std::atoi(x.c_str());
+        if (v < 0) v = count + v;
+        else v -= 1;
+        return v;
+    };
+    size_t i = 0;
+    const size_t n = osrc.size();
+    while (i < n) {
+        size_t e = osrc.find('\n', i);
+        if (e == std::string::npos) e = n;
+        std::string line = osrc.substr(i, e - i);
+        i = e + 1;
+        const size_t a = line.find_first_not_of(" \t\r");
+        if (a == std::string::npos || line[a] == '#') continue;
+        const std::vector<std::string> tk = tokens(line.substr(a));
+        if (tk.empty()) continue;
+        if (tk[0] == "v" && tk.size() >= 4) {
+            pos.push_back({std::atof(tk[1].c_str()), std::atof(tk[2].c_str()), std::atof(tk[3].c_str())});
+        } else if (tk[0] == "vt" && tk.size() >= 3) {
+            uvs.push_back({std::atof(tk[1].c_str()), std::atof(tk[2].c_str())});
+        } else if (tk[0] == "f" && tk.size() >= 4) {
+            struct Ref {
+                int p = -1, t = -1;
+            };
+            std::vector<Ref> refs;
+            for (size_t k = 1; k < tk.size(); k++) {
+                const std::string &s = tk[k];
+                Ref r;
+                const size_t s1 = s.find('/');
+                if (s1 == std::string::npos) {
+                    r.p = obj_idx(s, (int)pos.size());
+                } else {
+                    r.p = obj_idx(s.substr(0, s1), (int)pos.size());
+                    const size_t s2 = s.find('/', s1 + 1);
+                    const std::string ts = s2 == std::string::npos ? s.substr(s1 + 1) : s.substr(s1 + 1, s2 - s1 - 1);
+                    if (!ts.empty()) r.t = obj_idx(ts, (int)uvs.size());
+                }
+                if (r.p >= 0 && r.p < (int)pos.size()) refs.push_back(r);
+            }
+            for (size_t k = 2; k < refs.size(); k++) {
+                const size_t tri[3] = {0, k - 1, k};
+                Model3D::Tri t;
+                for (int c = 0; c < 3; c++) {
+                    const Ref &r = refs[tri[c]];
+                    for (int d = 0; d < 3; d++) t.pos[c][d] = pos[(size_t)r.p][d];
+                    if (r.t >= 0 && r.t < (int)uvs.size()) {
+                        t.uv[c][0] = uvs[(size_t)r.t][0];
+                        t.uv[c][1] = uvs[(size_t)r.t][1];
+                    } else {
+                        t.uv[c][0] = 0.5;
+                        t.uv[c][1] = 0.5;
+                    }
+                }
+                m3->tris.push_back(t);
+            }
+        }
+    }
+    if (m3->tris.empty()) {
+        err = "mesh '" + opath + "' has no faces";
+        return false;
+    }
+    out = std::move(m3);
+    return true;
 }
 
 /* ---------------- M3.1b timeline parsing + evaluation ---------------- */
@@ -11751,9 +11910,10 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                 for (int k = 0; k < 3; k++) color[k] = std::clamp(color[k], 0.0, 1.0);
             }
 
-            std::string image_path, material_path, particle, light, alignment;
+            std::string image_path, material_path, particle, light, alignment, model_path;
             if (obj.get("image")) fb_json_str(obj.get("image"), image_path);
             if (obj.get("material")) fb_json_str(obj.get("material"), material_path);
+            if (obj.get("model")) fb_json_str(obj.get("model"), model_path);
             if (obj.get("particle")) fb_json_str(obj.get("particle"), particle);
             if (obj.get("light")) fb_json_str(obj.get("light"), light);
             if (obj.get("alignment")) fb_json_str(obj.get("alignment"), alignment);
@@ -11813,6 +11973,38 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                     diag.add("%s: solid layer has no size; layer skipped", label.c_str());
                     continue;
                 }
+                added = true;
+            } else if (!model_path.empty()) {
+                /* M3.5a: 3D model object ("model": path to model JSON). */
+                std::string mpath = model_path;
+                std::vector<uint8_t> mbytes;
+                std::string merr2;
+                if (!fb_vfs_read(vfs, mpath, mbytes, merr2)) {
+                    std::string m2 = model_path + ".json";
+                    if (fb_vfs_read(vfs, m2, mbytes, merr2)) mpath = m2;
+                    else {
+                        diag.add("%s: model '%s' not found; layer skipped", label.c_str(), model_path.c_str());
+                        continue;
+                    }
+                }
+                std::shared_ptr<Model3D> m3;
+                if (!fb_load_model3d(vfs, mbytes, mpath, cache, m3, merr2)) {
+                    diag.add("%s: model '%s' skipped (%s)", label.c_str(), mpath.c_str(), merr2.c_str());
+                    continue;
+                }
+                L.kind = LayerKind::Model;
+                L.model3d = m3;
+                L.w = 1.0;
+                L.h = 1.0;
+                L.m3_pos[0] = origin[0];
+                L.m3_pos[1] = origin[1];
+                L.m3_pos[2] = origin[2];
+                L.m3_scale[0] = scale[0];
+                L.m3_scale[1] = scale[1];
+                L.m3_scale[2] = scale[2];
+                L.m3_rot[0] = angles[0];
+                L.m3_rot[1] = angles[1];
+                L.m3_rot[2] = angles[2];
                 added = true;
             } else if (!image_path.empty() || !material_path.empty()) {
                 std::string mat_path = material_path;
@@ -13260,6 +13452,125 @@ static inline void fb_texel_premul(const uint8_t *trgba, int tw, int th, bool ne
     a = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
 }
 
+/* ---- M3.5a 3D models: TRS transform, fixed pinhole camera, flat directional light ----------
+ * Clean-room subset: camera at (0,0,-kM3CamDist) looking +z with focal = kM3CamDist so the
+ * z=0 plane maps 1:1 to scene units (projected = world.xy * camDist / (z + camDist)). Faces
+ * are flat shaded (geometric normal, double-sided toward the camera), sorted back-to-front
+ * by centroid depth and blended premultiplied source-over in both the CPU and GPU paths. */
+constexpr double kM3CamDist = 200.0;
+struct M3DrawTri {
+    double sx[3], sy[3]; /* projected scene-unit positions */
+    double u[3], v[3];
+    double depth;        /* centroid camera-space distance (z + camDist) */
+    float r, g, b, a;    /* premultiplied vertex colour = material * light * tint * alpha */
+};
+
+static bool fb_m3_project(const Layer &L, const Model3D &m, std::vector<M3DrawTri> &out_tris, double cr, double cg,
+                          double cb, double alpha) {
+    const double rx = L.m3_rot[0], ry = L.m3_rot[1], rz = L.m3_rot[2];
+    const double cx = std::cos(rx), sx = std::sin(rx);
+    const double cy = std::cos(ry), sy = std::sin(ry);
+    const double cz = std::cos(rz), sz = std::sin(rz);
+    /* world = Rz * Ry * Rx * (local * scale) + position */
+    const double R[3][3] = {{cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx},
+                            {sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx},
+                            {-sy, cy * sx, cy * cx}};
+    double Lw[3] = {m.light[0], m.light[1], m.light[2]};
+    const double ll = std::sqrt(Lw[0] * Lw[0] + Lw[1] * Lw[1] + Lw[2] * Lw[2]);
+    if (ll > 1e-9) {
+        Lw[0] /= ll;
+        Lw[1] /= ll;
+        Lw[2] /= ll;
+    }
+    out_tris.clear();
+    out_tris.reserve(m.tris.size());
+    for (const Model3D::Tri &t : m.tris) {
+        double w[3][3];
+        bool behind = false;
+        for (int k = 0; k < 3; k++) {
+            const double lx = t.pos[k][0] * L.m3_scale[0], ly = t.pos[k][1] * L.m3_scale[1],
+                         lz = t.pos[k][2] * L.m3_scale[2];
+            w[k][0] = R[0][0] * lx + R[0][1] * ly + R[0][2] * lz + L.m3_pos[0];
+            w[k][1] = R[1][0] * lx + R[1][1] * ly + R[1][2] * lz + L.m3_pos[1];
+            w[k][2] = R[2][0] * lx + R[2][1] * ly + R[2][2] * lz + L.m3_pos[2];
+            if (w[k][2] + kM3CamDist < 1.0) behind = true;
+        }
+        if (behind) continue;
+        const double e1[3] = {w[1][0] - w[0][0], w[1][1] - w[0][1], w[1][2] - w[0][2]};
+        const double e2[3] = {w[2][0] - w[0][0], w[2][1] - w[0][1], w[2][2] - w[0][2]};
+        double n[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+        const double nl = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        if (nl < 1e-12) continue;
+        n[0] /= nl;
+        n[1] /= nl;
+        n[2] /= nl;
+        if (n[2] > 0.0) { /* double-sided: orient the normal toward the camera (-z) */
+            n[0] = -n[0];
+            n[1] = -n[1];
+            n[2] = -n[2];
+        }
+        const double ndl = std::max(0.0, n[0] * Lw[0] + n[1] * Lw[1] + n[2] * Lw[2]);
+        const double light = std::clamp(m.ambient + (1.0 - m.ambient) * ndl, 0.0, 1.0);
+        M3DrawTri d;
+        d.depth = 0.0;
+        for (int k = 0; k < 3; k++) {
+            const double inv = kM3CamDist / (w[k][2] + kM3CamDist);
+            d.sx[k] = w[k][0] * inv;
+            d.sy[k] = w[k][1] * inv;
+            d.u[k] = t.uv[k][0];
+            d.v[k] = t.uv[k][1];
+            d.depth += w[k][2];
+        }
+        d.depth = d.depth / 3.0 + kM3CamDist;
+        d.r = (float)(std::clamp(m.color[0] * cr * light, 0.0, 1.0) * alpha);
+        d.g = (float)(std::clamp(m.color[1] * cg * light, 0.0, 1.0) * alpha);
+        d.b = (float)(std::clamp(m.color[2] * cb * light, 0.0, 1.0) * alpha);
+        d.a = (float)alpha;
+        out_tris.push_back(d);
+    }
+    std::stable_sort(out_tris.begin(), out_tris.end(),
+                     [](const M3DrawTri &a, const M3DrawTri &b) { return a.depth > b.depth; });
+    return !out_tris.empty();
+}
+
+static void fb_raster_m3(const Model3D &m, const std::vector<M3DrawTri> &tris, float *canvas, int ow, int oh,
+                         double scene_left, double scene_top, double cover) {
+    const uint8_t *trgba = m.tex ? m.tex->image_rgba(0) : nullptr;
+    const int tw = m.tex ? m.tex->image_w(0) : 0, th = m.tex ? m.tex->image_h(0) : 0;
+    const bool nearest = m.tex ? m.tex->nearest : true;
+    for (const M3DrawTri &t : tris) {
+        const double x0 = (t.sx[0] - scene_left) * cover, y0 = (scene_top - t.sy[0]) * cover;
+        const double x1 = (t.sx[1] - scene_left) * cover, y1 = (scene_top - t.sy[1]) * cover;
+        const double x2 = (t.sx[2] - scene_left) * cover, y2 = (scene_top - t.sy[2]) * cover;
+        const double area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+        if (std::fabs(area) < 1e-12) continue;
+        const int ix0 = std::max(0, (int)std::floor(std::min(x0, std::min(x1, x2))));
+        const int iy0 = std::max(0, (int)std::floor(std::min(y0, std::min(y1, y2))));
+        const int ix1 = std::min(ow - 1, (int)std::ceil(std::max(x0, std::max(x1, x2))));
+        const int iy1 = std::min(oh - 1, (int)std::ceil(std::max(y0, std::max(y1, y2))));
+        for (int py = iy0; py <= iy1; py++) {
+            for (int px = ix0; px <= ix1; px++) {
+                const double cx = (double)px + 0.5, cy = (double)py + 0.5;
+                const double w0 = ((x1 - cx) * (y2 - cy) - (x2 - cx) * (y1 - cy)) / area;
+                const double w1 = ((x2 - cx) * (y0 - cy) - (x0 - cx) * (y2 - cy)) / area;
+                const double w2 = 1.0 - w0 - w1;
+                if (w0 < 0.0 || w1 < 0.0 || w2 < 0.0) continue;
+                const double u = w0 * t.u[0] + w1 * t.u[1] + w2 * t.u[2];
+                const double v = w0 * t.v[0] + w1 * t.v[1] + w2 * t.v[2];
+                double sr = 1.0, sg = 1.0, sb = 1.0, sa = 1.0;
+                if (trgba) fb_texel_premul(trgba, tw, th, nearest, u, v, sr, sg, sb, sa);
+                const double fr = sr * t.r, fg = sg * t.g, fb = sb * t.b, fa = sa * t.a;
+                float *dst = canvas + ((size_t)py * (size_t)ow + (size_t)px) * 4;
+                const float inv = (float)(1.0 - fa);
+                dst[0] = (float)(fr + dst[0] * inv);
+                dst[1] = (float)(fg + dst[1] * inv);
+                dst[2] = (float)(fb + dst[2] * inv);
+                dst[3] = (float)(fa + dst[3] * inv);
+            }
+        }
+    }
+}
+
 /* Composites cached layers over the clear color, premultiplied source-over. */
 /* M3.3b: records the output view size and derives cursorWorldPosition from the host-fed
  * cursorScreenPosition using the same cover-fit mapping as layer rendering. */
@@ -13759,6 +14070,19 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
         }
         if (L.kind == LayerKind::Puppet) {
             raster_puppet(L, canvas.data(), look);
+            continue;
+        }
+        if (L.kind == LayerKind::Model) {
+            /* M3.5a: 3D model drawn directly over the canvas (no 2D effects pipeline). */
+            if (!L.model3d) continue;
+            const double mbr = std::clamp(L.brightness, 0.0, 1.0);
+            const double mla = std::clamp(std::clamp(L.alpha, 0.0, 1.0) * look.alpha_mul, 0.0, 1.0);
+            const double mcr = std::clamp(L.cr * mbr * look.tint_r, 0.0, 1.0);
+            const double mcg = std::clamp(L.cg * mbr * look.tint_g, 0.0, 1.0);
+            const double mcb = std::clamp(L.cb * mbr * look.tint_b, 0.0, 1.0);
+            std::vector<M3DrawTri> mtris;
+            if (fb_m3_project(L, *L.model3d, mtris, mcr, mcg, mcb, mla))
+                fb_raster_m3(*L.model3d, mtris, canvas.data(), ow, oh, scene_left, scene_top, cover);
             continue;
         }
         int brx = 0, bry = 0, bdir = 0;
@@ -17506,6 +17830,44 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -309;
             }
         }
+        /* M3.5a 3D model layer: OBJ cube + texture + TRS + perspective projection + flat directional light. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-model3d";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "skipped") != nullptr || strstr(diag, "not found") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -312;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                    return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                           std::abs(at(x, y, 0) - B) <= tol;
+                };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -312;
+                }
+                /* flat-shaded cube: top face (36,14) brightest, side faces mid, lower faces dark. */
+                if (!near3(32, 18, 108, 108, 108, 5) || !near3(36, 14, 172, 172, 172, 6) ||
+                    !near3(28, 14, 120, 120, 120, 6) || !near3(28, 22, 48, 48, 48, 6)) {
+                    fb_win_scene_close(fx);
+                    return -313;
+                }
+                if (!near3(6, 6, 26, 51, 77, 4)) {
+                    fb_win_scene_close(fx);
+                    return -314;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -312;
+            }
+        }
         return 0;
     }
     return 0;
@@ -18130,10 +18492,12 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
         UINT active = 0;
         UINT particle_verts = 0;
         UINT puppet_verts = 0;
+        UINT model_verts = 0;
         UINT blur_quads = 0;
         for (const Layer &L : scene->layers) {
             if (L.skip || L.w <= 0 || L.h <= 0) continue;
             active++;
+            if (L.kind == LayerKind::Model && L.model3d) model_verts += (UINT)L.model3d->tris.size() * 3;
             if (L.kind != LayerKind::Particle) {
                 for (const LayerEffect &ef : L.effects) {
                     if (ef.kind == EffectKind::DirectionalBlur) {
@@ -18208,6 +18572,7 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
             }
             const Texture *t = nullptr;
             if (L.kind == LayerKind::Image || L.kind == LayerKind::Puppet) t = L.tex.get();
+            if (L.kind == LayerKind::Model && L.model3d && L.model3d->tex) t = L.model3d->tex.get();
             if (L.kind == LayerKind::Puppet && L.puppet) {
                 puppet_verts += (UINT)(L.puppet->indices.size() / 3) * 6; /* one 4-vertex quad per triangle */
                 for (const PuppetChannelMesh &ch : L.puppet->channels) {
@@ -18246,7 +18611,7 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
                 g->srvs[key] = srv;
             }
         }
-        UINT cap = std::max<UINT>(1, active) * 6 + particle_verts + puppet_verts + blur_quads * 6;
+        UINT cap = std::max<UINT>(1, active) * 6 + particle_verts + puppet_verts + model_verts + blur_quads * 6;
         if (cap > 1200000) cap = 1200000; /* ponytail: rope particles reserve 32 quads each; cap ~38 MB */
         D3D11_BUFFER_DESC vbd = {};
         vbd.ByteWidth = cap * (UINT)sizeof(FbGpuVertex);
@@ -18318,6 +18683,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         float chroma_strength = 0.0f;
         bool shader = false; /* M3.4a/c custom GLSL-subset post-effect shader chain */
         std::vector<ShaderPassLook> sh_passes; /* M3.4b/c evaluated per-pass uniforms */
+        UINT count = 6; /* M3.5a vertices in this draw (3 per model triangle, 6 per quad) */
     };
     try {
         fb_scene_set_view(*scene, (double)out_w, (double)out_h);
@@ -18334,6 +18700,56 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         bool overflow = false;
         for (const Layer &L : layers_now) {
             if (L.skip || L.w <= 0 || L.h <= 0) continue;
+            if (L.kind == LayerKind::Model) {
+                /* M3.5a: 3D model layer (flat-shaded premultiplied triangles, painter order). */
+                if (!L.model3d) continue;
+                LayerLook ml;
+                fb_layer_look(*scene, L, scene->anim_time, ml);
+                const double mbr = std::clamp(L.brightness, 0.0, 1.0);
+                const double mla = std::clamp(std::clamp(L.alpha, 0.0, 1.0) * ml.alpha_mul, 0.0, 1.0);
+                const double mcr = std::clamp(L.cr * mbr * ml.tint_r, 0.0, 1.0);
+                const double mcg = std::clamp(L.cg * mbr * ml.tint_g, 0.0, 1.0);
+                const double mcb = std::clamp(L.cb * mbr * ml.tint_b, 0.0, 1.0);
+                std::vector<M3DrawTri> mtris;
+                if (!fb_m3_project(L, *L.model3d, mtris, mcr, mcg, mcb, mla)) continue;
+                ID3D11ShaderResourceView *msrv = g->white_srv;
+                bool mpoint = true;
+                if (L.model3d->tex) {
+                    auto sit = g->srvs.find(std::make_pair(L.model3d->tex.get(), 0));
+                    if (sit == g->srvs.end()) continue;
+                    msrv = sit->second;
+                    mpoint = L.model3d->tex->nearest;
+                }
+                const UINT mcount = (UINT)mtris.size() * 3;
+                if (cursor + mcount > g->vb_verts) {
+                    overflow = true;
+                    break;
+                }
+                DrawItem mi{};
+                mi.start = cursor;
+                mi.srv = msrv;
+                mi.point = mpoint;
+                mi.wrap = false;
+                mi.blend = 0;
+                mi.count = mcount;
+                for (const M3DrawTri &t : mtris) {
+                    for (int k = 0; k < 3; k++) {
+                        const double px = (t.sx[k] - scene_left) * cover;
+                        const double py = (scene_top - t.sy[k]) * cover;
+                        FbGpuVertex &vv = verts[cursor++];
+                        vv.x = (float)((px / (double)out_w) * 2.0 - 1.0);
+                        vv.y = (float)(1.0 - (py / (double)out_h) * 2.0);
+                        vv.u = (float)t.u[k];
+                        vv.v = (float)t.v[k];
+                        vv.r = t.r;
+                        vv.g = t.g;
+                        vv.b = t.b;
+                        vv.a = t.a;
+                    }
+                }
+                items.push_back(mi);
+                continue;
+            }
             if (L.kind == LayerKind::Particle) {
                 if (!L.particle || !L.particle->tex) continue;
                 ParticleSystem &ps = *L.particle;
@@ -18751,7 +19167,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                     first_post.threshold_on = false;
                 }
                 set_color_cb(it.xf, first_post);
-                ctx->Draw(6, it.start);
+                ctx->Draw(it.count, it.start);
                 ID3D11ShaderResourceView *ns = nullptr;
                 ctx->PSSetShaderResources(0, 1, &ns);
 
@@ -18983,7 +19399,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                     ctx->PSSetSamplers(0, 1, &ismp);
                     ctx->PSSetShaderResources(0, 1, &it.srv);
                     set_color_cb(it.xf, it.post);
-                    ctx->Draw(6, it.start);
+                    ctx->Draw(it.count, it.start);
                     ctx->PSSetShaderResources(0, 1, &ns);
                     continue;
                 }
@@ -19004,7 +19420,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
             ctx->PSSetSamplers(0, 1, &smp);
             ctx->PSSetShaderResources(0, 1, &it.srv);
             set_color_cb(it.xf, it.post);
-            ctx->Draw(6, it.start);
+            ctx->Draw(it.count, it.start);
         }
         ID3D11ShaderResourceView *null_srv = nullptr;
         ctx->PSSetShaderResources(0, 1, &null_srv);
@@ -20308,6 +20724,75 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(sms);
                 fb_win_scene_close(sms);
+            }
+        }
+        /* M3.5a: 3D model layer GPU vs CPU at 256x144. */
+        if (result == 0) {
+            const char *m3dir = "tests/fixtures/we-model3d";
+            FbScene *m3s = nullptr;
+            if (fb_win_scene_open((const uint8_t *)m3dir, strlen(m3dir), &m3s, nullptr, 0) != 0 || !m3s) {
+                result = -126;
+            } else {
+                if (fb_win_scene_gpu_prepare(m3s, dev, ctx, nullptr, 0) != 0) {
+                    result = -126;
+                } else {
+                    fb_win_scene_set_time(m3s, 0.0);
+                    if (fb_win_scene_gpu_draw(m3s, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -127;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mQ = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mQ);
+                        if (FAILED(hr) || !mQ.pData) {
+                            result = -127;
+                        } else {
+                            if (fb_win_scene_compose(m3s, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -127;
+                            } else {
+                                size_t badQ = 0;
+                                int mdQ = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mQ.pData), mQ.RowPitch,
+                                                    cpu.data(), W, H, &badQ, &mdQ)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-model3d: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badQ, W * H, mdQ);
+                                    result = -128;
+                                } else {
+                                    const uint8_t *gr =
+                                        reinterpret_cast<const uint8_t *>(mQ.pData) + (size_t)72 * mQ.RowPitch;
+                                    const uint8_t *crr = cpu.data() + (size_t)72 * (size_t)W * 4;
+                                    const uint8_t *grb =
+                                        reinterpret_cast<const uint8_t *>(mQ.pData) + (size_t)56 * mQ.RowPitch;
+                                    const uint8_t *grd =
+                                        reinterpret_cast<const uint8_t *>(mQ.pData) + (size_t)88 * mQ.RowPitch;
+                                    const uint8_t *grbg =
+                                        reinterpret_cast<const uint8_t *>(mQ.pData) + (size_t)16 * mQ.RowPitch;
+                                    auto close_to = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                                    /* centre pixel: GPU staging matches CPU (tol 8); bright top face at (144,56)
+                                     * is clearly brighter than the dark lower face at (112,88); corner is background. */
+                                    if (!close_to(gr[128 * 4 + 0], crr[128 * 4 + 0], 8) ||
+                                        !close_to(gr[128 * 4 + 1], crr[128 * 4 + 1], 8) ||
+                                        !close_to(gr[128 * 4 + 2], crr[128 * 4 + 2], 8) ||
+                                        !(grb[144 * 4 + 0] > grd[112 * 4 + 0] + 20) ||
+                                        !close_to(grbg[16 * 4 + 0], 26, 5) || !close_to(grbg[16 * 4 + 2], 77, 5)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest model3d pixel: gpu=(%d,%d,%d) cpu=(%d,%d,%d) "
+                                                "bright=%d dark=%d bg=(%d,%d,%d)\n",
+                                                gr[128 * 4 + 0], gr[128 * 4 + 1], gr[128 * 4 + 2],
+                                                crr[128 * 4 + 2], crr[128 * 4 + 1], crr[128 * 4 + 0],
+                                                grb[144 * 4 + 0], grd[112 * 4 + 0], grbg[16 * 4 + 0], grbg[16 * 4 + 1],
+                                                grbg[16 * 4 + 2]);
+                                        result = -129;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(m3s);
+                fb_win_scene_close(m3s);
             }
         }
     } while (0);
