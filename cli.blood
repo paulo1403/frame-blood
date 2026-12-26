@@ -9,6 +9,7 @@ pub enum Command {
     Doctor
     Apply { path: str }
     Live { path: str, every_secs: u64, shuffle: bool }
+    Resume
     Video { path: str }
     Unknown { arg: str }
 }
@@ -21,6 +22,7 @@ pub fn parse(args: Vec<str>) -> Command {
     if first == "doctor" { return .Doctor }
     if first == "apply" && args.len() >= 2 { return .Apply { path: args[1].clone() } }
     if first == "video" && args.len() >= 2 { return .Video { path: args[1].clone() } }
+    if first == "live" && args.len() == 2 && args[1] == "--resume" { return .Resume }
     if first == "live" && args.len() >= 2 {
         let path = args[1].clone()
         let every: u64 = 0
@@ -51,7 +53,7 @@ pub fn version_text() -> str {
 }
 
 pub fn help_text() -> str {
-    "frame-blood 0.7.0 - experimental live wallpaper engine in Blood\n\nUsage:\n  frame-blood --help                    Show this help\n  frame-blood --version                 Show the version\n  frame-blood doctor                    Show the detected platform and backend\n  frame-blood apply <image>             Set a static wallpaper image\n  frame-blood live <image|video|folder> [--every SECONDS] [--shuffle]\n                                        Show behind desktop icons until Ctrl+C (Windows; Linux X11)\n  frame-blood video <file>              Play a looping video behind desktop icons (Windows, M2)\n\nM0: static images on Windows (SystemParametersInfoW) and Linux (GNOME, KDE, Sway, X11/feh).\nM1: live host window behind desktop icons on Windows.\nM2: mixed image+video playlists, multi-monitor, Linux X11 host, video wallpapers (Windows via Media Foundation), auto-pause (fullscreen/battery).\n"
+    "frame-blood 0.7.0 - experimental live wallpaper engine in Blood\n\nUsage:\n  frame-blood --help                    Show this help\n  frame-blood --version                 Show the version\n  frame-blood doctor                    Show the detected platform and backend\n  frame-blood apply <image>             Set a static wallpaper image\n  frame-blood live <image|video|folder> [--every SECONDS] [--shuffle]\n                                        Show behind desktop icons until Ctrl+C (Windows; Linux X11)\n  frame-blood live --resume             Resume the last saved live folder playlist\n  frame-blood video <file>              Play a looping video behind desktop icons (Windows, M2)\n\nM0: static images on Windows (SystemParametersInfoW) and Linux (GNOME, KDE, Sway, X11/feh).\nM1: live host window behind desktop icons on Windows.\nM2: mixed image+video playlists, multi-monitor, Linux X11 host, video wallpapers (Windows via Media Foundation), auto-pause (fullscreen/battery).\n"
 }
 
 test "no arguments shows help" {
@@ -89,6 +91,15 @@ test "live parses --every and --shuffle" {
     assert parse(["live", "pics", "--shuffle", "--every", "5"]) is .Live { path: "pics", every_secs: 5, shuffle: true }
 }
 
+test "live --resume is resume" {
+    assert parse(["live", "--resume"]) is .Resume
+}
+
+test "live --resume only matches exact form" {
+    assert parse(["live", "pics", "--resume"]) is .Unknown { arg: "--resume" }
+    assert parse(["live", "--resume", "extra"]) is .Unknown { arg: "extra" }
+}
+
 test "live rejects bad options" {
     assert parse(["live"]) is .Unknown { arg: "live" }
     assert parse(["live", "pics", "--every"]) is .Unknown { arg: "--every" }
@@ -108,6 +119,7 @@ test "doctor is doctor" {
 test "help mentions apply, live, video and options" {
     assert help_text().contains("apply <image>")
     assert help_text().contains("live <image|video|folder>")
+    assert help_text().contains("live --resume")
     assert help_text().contains("video <file>")
     assert help_text().contains("--every")
     assert help_text().contains("--shuffle")

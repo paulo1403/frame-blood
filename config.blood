@@ -1,0 +1,62 @@
+/// Persistent config for resuming live folder playlists.
+namespace frame_blood.config
+
+@derive(std.Json)
+pub struct Config {
+    path: str
+    every_secs: u64
+    shuffle: bool
+}
+
+/// `%APPDATA%\frame-blood\config.json` on Windows, else `$HOME/.config/frame-blood/config.json`.
+fn config_path() -> str needs { std.sys.Env } {
+    let appdata = std.sys.Env.var("APPDATA") ?? ""
+    if !appdata.is_empty() {
+        return std.path.join(std.path.join(appdata, "frame-blood"), "config.json")
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        return std.path.join(std.path.join(std.path.join(home, ".config"), "frame-blood"), "config.json")
+    }
+    std.path.join("frame-blood", "config.json")
+}
+
+/// Writes `cfg` as JSON, creating the config directory if needed.
+pub fn save(cfg: Config) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let path = config_path()
+    let dir = std.path.parent(path) ?? "."
+    std.sys.Fs.make_dir_all(dir)?
+    let text = std.json.encode(cfg)
+    std.sys.write_text(path, text)?
+}
+
+/// Loads the saved config, or `.None` if missing, unreadable or invalid.
+pub fn load() -> Option<Config> needs { std.sys.Fs, std.sys.Env } {
+    let path = config_path()
+    let exists = std.sys.Fs.exists(path) ?? false
+    if !exists { return .None }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => { return .None }
+        std.Malformed { .. } => { return .None }
+    }
+    let loaded: Option<Config> = try { .Some(std.json.decode<Config>(text)?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    loaded
+}
+
+test "config json round-trip" {
+    let cfg = Config { path: "C:/pics", every_secs: 30, shuffle: true }
+    let text = std.json.encode(cfg)
+    let back = std.json.decode<Config>(text) ?? Config { path: "", every_secs: 0, shuffle: false }
+    assert back.path == "C:/pics"
+    assert back.every_secs == 30
+    assert back.shuffle
+}
+
+test "config json decode rejects invalid text" {
+    let bad: Option<bool> = (try { std.json.decode<Config>("not json")?; .Some(true) } catch {
+        std.json.Bad { .. } => .None
+    })
+    assert bad is .None
+}
