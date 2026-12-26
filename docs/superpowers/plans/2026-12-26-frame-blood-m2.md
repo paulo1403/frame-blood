@@ -210,6 +210,12 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 54: M3.3i SceneScript engine.animate (0.53.0)
+
+- [x] LayerTween store, engine.animate call parsing (from/to, options, callbacks, stop handle), easing constants, tween application in fb_eval_scripts.
+- [x] Fixture tools/make_animate_fixture.ps1 + tests/fixtures/we-animate selftest -267..-272; GPU-vs-CPU selftest -69..-73.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smokes; docs+version 0.53.0; commit+push+CI.
+
 ### Task 53: M3.4d MP4 video textures (0.52.0)
 
 - [x] .mp4 texture loading via win_video.cpp, frame selection/loop wrap, CPU sampling, GPU UpdateSubresource per frame, dynamic flag, decoder cleanup.

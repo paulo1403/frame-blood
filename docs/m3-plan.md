@@ -288,6 +288,9 @@ deferred (`docs/linux-status.md`).
   win_video.cpp (Media Foundation), scene-clock frame selection + loop wrap, CPU RGBA
   sampling + GPU UpdateSubresource per frame; fixture we-video (-261..-266) and GPU compare
   (-64..-68).
+- **M3.3i engine.animate (DONE, 0.53.0)**: per-layer tweens for alpha/brightness/origin/
+  scale/color with from/to, seconds/ms, delay, easing constants, onComplete/onCancelled
+  callbacks and stop handle; fixture we-animate (-267..-272) and GPU compare (-69..-73).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);
