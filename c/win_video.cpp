@@ -28,6 +28,7 @@ struct FbAudio {
     size_t pending_off;
     int started;
     int failed;
+    int ended; /* audio EOF reached; wait for the video loop restart */
 };
 
 struct FbVideo {
@@ -37,6 +38,15 @@ struct FbVideo {
     int stride; /* signed bytes per row (negative = top-down from MF) */
     double fps;
     FbAudio *audio; /* NULL when volume == 0 or the file has no audio stream */
+    /* one sample decoded ahead so the host can pace by its presentation timestamp */
+    IMFSample *pending_sample;
+    LONGLONG pending_ts;
+    double pending_pts_ms;
+    int eof;
+    int have_epoch;
+    LONGLONG epoch_100ns;
+    double last_pts_ms;
+    int have_last_pts;
 };
 
 static int fb_mf_started = 0;
@@ -93,13 +103,9 @@ static int fb_audio_fill_pending(FbAudio *a) {
             return 0;
         }
         if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
-            if (sample) sample->Release();
-            PROPVARIANT var;
-            memset(&var, 0, sizeof(var));
-            var.vt = VT_I8;
-            var.hVal.QuadPart = 0;
-            a->reader->SetCurrentPosition(GUID_NULL, var); /* loop audio with the video */
-            continue;
+            /* Audio never loops on its own: mark ended and leave sample (if any) pending. */
+            a->ended = 1;
+            if (!sample) return 0;
         }
         if (!sample) continue;
         IMFMediaBuffer *buf = NULL;
@@ -127,13 +133,14 @@ static int fb_audio_fill_pending(FbAudio *a) {
         buf->Release();
         sample->Release();
         if (a->pending && a->pending_off < a->pending_len) return 1;
+        if (a->ended) return 0;
     }
     return 0;
 }
 
 /* Queue decoded PCM into the WASAPI buffer without blocking. */
 static void fb_audio_feed(FbAudio *a) {
-    if (!a || a->failed || !a->started) return;
+    if (!a || a->failed || a->ended || !a->started) return;
     UINT32 padding = 0;
     if (FAILED(a->client->GetCurrentPadding(&padding))) { a->failed = 1; return; }
     if (padding >= a->buffer_frames) return;
@@ -162,6 +169,28 @@ static void fb_audio_pause(FbAudio *a, int paused) {
         a->started = 0;
     } else if (!paused && !a->started) {
         if (SUCCEEDED(a->client->Start())) a->started = 1;
+    }
+}
+
+/* Loop restart: drop stale PCM and WASAPI queue, seek the audio reader to 0. */
+static void fb_audio_restart(FbAudio *a) {
+    if (!a || a->failed) return;
+    if (a->pending) {
+        free(a->pending);
+        a->pending = NULL;
+    }
+    a->pending_len = 0;
+    a->pending_off = 0;
+    a->ended = 0;
+    PROPVARIANT var;
+    memset(&var, 0, sizeof(var));
+    var.vt = VT_I8;
+    var.hVal.QuadPart = 0;
+    a->reader->SetCurrentPosition(GUID_NULL, var);
+    if (a->started) {
+        a->client->Stop();
+        a->client->Reset();
+        if (FAILED(a->client->Start())) a->failed = 1;
     }
 }
 
@@ -350,57 +379,90 @@ int fb_video_width(FbVideo *v) { return v ? v->width : 0; }
 int fb_video_height(FbVideo *v) { return v ? v->height : 0; }
 double fb_video_fps(FbVideo *v) { return v ? v->fps : 30.0; }
 
+int fb_video_next_pts_ms(FbVideo *v, double *pts_ms) {
+    if (!v || !pts_ms) return -1;
+    if (v->eof) return 1;
+    if (!v->pending_sample) {
+        int got = 0;
+        for (int tries = 0; tries < 16; tries++) {
+            DWORD stream_index = 0;
+            DWORD flags = 0;
+            LONGLONG ts = 0;
+            IMFSample *sample = NULL;
+            HRESULT hr = v->reader->ReadSample((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0,
+                                               &stream_index, &flags, &ts, &sample);
+            if (FAILED(hr)) return -2;
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+                if (sample) sample->Release();
+                v->eof = 1;
+                return 1;
+            }
+            if (!sample) continue; /* stream tick or format change without a sample */
+            v->pending_sample = sample;
+            v->pending_ts = ts;
+            got = 1;
+            break;
+        }
+        if (!got) return -5;
+        if (!v->have_epoch) {
+            v->epoch_100ns = v->pending_ts;
+            v->have_epoch = 1;
+        }
+        double pts = (double)(v->pending_ts - v->epoch_100ns) / 10000.0;
+        if (pts < 0) pts = 0;
+        /* Some streams report flat/non-monotonic timestamps: fall back to nominal spacing. */
+        if (v->have_last_pts && pts <= v->last_pts_ms) pts = v->last_pts_ms + 1000.0 / v->fps;
+        v->last_pts_ms = pts;
+        v->have_last_pts = 1;
+        v->pending_pts_ms = pts;
+    }
+    *pts_ms = v->pending_pts_ms;
+    return 0;
+}
+
 int fb_video_read_frame(FbVideo *v, unsigned char *dst_bgra) {
     if (!v || !dst_bgra) return -1;
-    for (int tries = 0; tries < 16; tries++) {
-        DWORD stream_index = 0;
-        DWORD flags = 0;
-        LONGLONG ts = 0;
-        IMFSample *sample = NULL;
-        HRESULT hr = v->reader->ReadSample((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0,
-                                           &stream_index, &flags, &ts, &sample);
-        if (FAILED(hr)) return -2;
-        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
-            if (sample) sample->Release();
-            return 1;
-        }
-        if (!sample) continue; /* stream tick or format change without a sample */
-
-        IMFMediaBuffer *buf = NULL;
-        hr = sample->ConvertToContiguousBuffer(&buf);
-        if (FAILED(hr) || !buf) {
-            sample->Release();
-            return -3;
-        }
-        BYTE *ptr = NULL;
-        DWORD len = 0;
-        hr = buf->Lock(&ptr, NULL, &len);
-        if (FAILED(hr)) {
-            buf->Release();
-            sample->Release();
-            return -4;
-        }
-        int row_bytes = v->width * 4;
-        int abs_stride = v->stride < 0 ? -v->stride : v->stride;
-        if (abs_stride < row_bytes) abs_stride = row_bytes;
-        if ((size_t)abs_stride * (size_t)v->height > (size_t)len) {
-            /* Trust the buffer length over a bad stride. */
-            abs_stride = row_bytes;
-        }
-        for (int y = 0; y < v->height; y++) {
-            const unsigned char *src =
-                v->stride < 0 ? ptr + (size_t)y * (size_t)abs_stride
-                              : ptr + (size_t)(v->height - 1 - y) * (size_t)abs_stride;
-            unsigned char *d = dst_bgra + (size_t)y * (size_t)row_bytes;
-            memcpy(d, src, (size_t)row_bytes);
-            for (int x = 0; x < v->width; x++) d[x * 4 + 3] = 255; /* opaque */
-        }
-        buf->Unlock();
+    if (!v->pending_sample) {
+        double pts = 0;
+        int r = fb_video_next_pts_ms(v, &pts);
+        if (r != 0) return r;
+    }
+    if (!v->pending_sample) return 1;
+    IMFSample *sample = v->pending_sample;
+    v->pending_sample = NULL;
+    IMFMediaBuffer *buf = NULL;
+    HRESULT hr = sample->ConvertToContiguousBuffer(&buf);
+    if (FAILED(hr) || !buf) {
+        sample->Release();
+        return -3;
+    }
+    BYTE *ptr = NULL;
+    DWORD len = 0;
+    hr = buf->Lock(&ptr, NULL, &len);
+    if (FAILED(hr)) {
         buf->Release();
         sample->Release();
-        return 0;
+        return -4;
     }
-    return -5;
+    int row_bytes = v->width * 4;
+    int abs_stride = v->stride < 0 ? -v->stride : v->stride;
+    if (abs_stride < row_bytes) abs_stride = row_bytes;
+    if ((size_t)abs_stride * (size_t)v->height > (size_t)len) {
+        /* Trust the buffer length over a bad stride. */
+        abs_stride = row_bytes;
+    }
+    for (int y = 0; y < v->height; y++) {
+        const unsigned char *src =
+            v->stride < 0 ? ptr + (size_t)y * (size_t)abs_stride
+                          : ptr + (size_t)(v->height - 1 - y) * (size_t)abs_stride;
+        unsigned char *d = dst_bgra + (size_t)y * (size_t)row_bytes;
+        memcpy(d, src, (size_t)row_bytes);
+        for (int x = 0; x < v->width; x++) d[x * 4 + 3] = 255; /* opaque */
+    }
+    buf->Unlock();
+    buf->Release();
+    sample->Release();
+    return 0;
 }
 
 void fb_video_audio_feed(FbVideo *v) {
@@ -413,15 +475,27 @@ void fb_video_audio_pause(FbVideo *v, int paused) {
 
 void fb_video_restart(FbVideo *v) {
     if (!v || !v->reader) return;
+    if (v->pending_sample) {
+        v->pending_sample->Release();
+        v->pending_sample = NULL;
+    }
+    v->eof = 0;
+    v->have_epoch = 0;
+    v->epoch_100ns = 0;
+    v->last_pts_ms = 0;
+    v->have_last_pts = 0;
     PROPVARIANT var;
     memset(&var, 0, sizeof(var));
     var.vt = VT_I8;
     var.hVal.QuadPart = 0;
     v->reader->SetCurrentPosition(GUID_NULL, var);
+    /* Video and audio loop together: audio restarts in the same step as video. */
+    if (v->audio) fb_audio_restart(v->audio);
 }
 
 void fb_video_close(FbVideo *v) {
     if (!v) return;
+    if (v->pending_sample) v->pending_sample->Release();
     if (v->audio) fb_audio_close(v->audio);
     if (v->reader) v->reader->Release();
     free(v);

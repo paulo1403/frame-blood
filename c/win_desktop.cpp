@@ -58,6 +58,12 @@ typedef struct FbMonitor {
     int frame_h;
     double frame_period_ms;
     double next_due_ms;
+    double play_epoch_ms;   /* fb_now_ms() at PTS 0 of the current loop */
+    double pending_pts_ms;  /* PTS of the prefetched frame */
+    int have_prefetched;
+    int eof_pending;
+    int was_paused;
+    double paused_at_ms;
 } FbMonitor;
 
 typedef struct FbDesktop {
@@ -778,7 +784,13 @@ extern "C" int32_t fb_win_desktop_video_open(uint64_t handle, uint32_t monitor_i
     double fps = fb_video_fps(v);
     if (fps < 1.0) fps = 30.0;
     m->frame_period_ms = 1000.0 / fps;
-    m->next_due_ms = fb_now_ms();
+    m->play_epoch_ms = fb_now_ms();
+    m->next_due_ms = m->play_epoch_ms;
+    m->pending_pts_ms = 0;
+    m->have_prefetched = 0;
+    m->eof_pending = 0;
+    m->was_paused = 0;
+    m->paused_at_ms = 0;
     return 0;
 }
 
@@ -801,10 +813,20 @@ extern "C" int32_t fb_win_desktop_tick(uint64_t handle, uint32_t timeout_ms) {
         if (!m->video) continue;
         fb_video_audio_pause(m->video, paused ? 1 : 0);
         if (paused) {
-            /* Keep the frame deadline near now so playback resumes on the next frame
-               without fast-forwarding while paused. */
-            m->next_due_ms = now + m->frame_period_ms;
+            if (!m->was_paused) {
+                m->was_paused = 1;
+                m->paused_at_ms = now;
+            }
             continue;
+        }
+        if (m->was_paused) {
+            /* Shift the playback epoch by the pause duration: resume where we stopped,
+               never fast-forward through the paused frames. */
+            double delta = now - m->paused_at_ms;
+            m->was_paused = 0;
+            m->play_epoch_ms += delta;
+            m->next_due_ms += delta;
+            if (m->next_due_ms < now) m->next_due_ms = now;
         }
         any_video = 1;
         double due = m->next_due_ms - now;
@@ -821,28 +843,84 @@ extern "C" int32_t fb_win_desktop_tick(uint64_t handle, uint32_t timeout_ms) {
         }
     }
     if (!any_video) return 1;
+    if (paused) return 1;
     for (int i = 0; i < d->count; i++) {
         FbMonitor *m = d->mon[i];
         if (!m->video) continue;
         int guard = 0;
-        while (fb_now_ms() >= m->next_due_ms && guard < 3) {
+        while (guard < 3) {
+            double t = fb_now_ms();
+            if (m->eof_pending) {
+                if (t < m->next_due_ms) break;
+                /* End of video stream: loop video and audio together. */
+                fb_video_restart(m->video);
+                m->eof_pending = 0;
+                double pts = 0;
+                int r = fb_video_next_pts_ms(m->video, &pts);
+                if (r < 0) {
+                    fprintf(stderr, "frame-blood: video decode error (%d)\n", r);
+                    return 0;
+                }
+                if (r == 1) { /* empty stream: avoid a busy loop */
+                    m->eof_pending = 1;
+                    m->next_due_ms = t + m->frame_period_ms;
+                    break;
+                }
+                m->have_prefetched = 1;
+                m->pending_pts_ms = pts;
+                m->play_epoch_ms = t - pts;
+                m->next_due_ms = t;
+                continue;
+            }
+            if (!m->have_prefetched) {
+                double pts = 0;
+                int r = fb_video_next_pts_ms(m->video, &pts);
+                if (r < 0) {
+                    fprintf(stderr, "frame-blood: video decode error (%d)\n", r);
+                    return 0;
+                }
+                if (r == 1) {
+                    m->eof_pending = 1;
+                    m->next_due_ms = t + m->frame_period_ms;
+                    break;
+                }
+                m->have_prefetched = 1;
+                m->pending_pts_ms = pts;
+                m->next_due_ms = m->play_epoch_ms + pts;
+            }
+            if (t < m->next_due_ms) break;
             int r = fb_video_read_frame(m->video, m->frame);
             if (r < 0) {
                 fprintf(stderr, "frame-blood: video decode error (%d)\n", r);
                 return 0;
             }
             if (r == 1) {
-                fb_video_restart(m->video);
-                m->next_due_ms = fb_now_ms();
+                m->have_prefetched = 0;
+                m->eof_pending = 1;
+                m->next_due_ms = t + m->frame_period_ms;
                 break;
             }
+            m->have_prefetched = 0;
+            double shown_pts = m->pending_pts_ms;
             fb_present_video_frame(m, m->frame, m->frame_w, m->frame_h);
-            m->next_due_ms += m->frame_period_ms;
-            double t = fb_now_ms();
-            if (m->next_due_ms < t) m->next_due_ms = t + m->frame_period_ms;
+            /* Prefetch the next frame so the next deadline comes from its PTS. */
+            double next_pts = 0;
+            r = fb_video_next_pts_ms(m->video, &next_pts);
+            if (r == 0) {
+                m->have_prefetched = 1;
+                m->pending_pts_ms = next_pts;
+                m->next_due_ms = m->play_epoch_ms + next_pts;
+            } else if (r == 1) {
+                m->eof_pending = 1;
+                m->next_due_ms = m->play_epoch_ms + shown_pts + m->frame_period_ms;
+            } else {
+                fprintf(stderr, "frame-blood: video decode error (%d)\n", r);
+                return 0;
+            }
             guard += 1;
         }
-        fb_video_audio_feed(m->video);
+        /* At video EOF stop feeding audio tail too; the loop restart resets both. */
+        if (!m->eof_pending) fb_video_audio_feed(m->video);
     }
     return 1;
 }
