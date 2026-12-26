@@ -210,6 +210,13 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 35: M3.2t native stock color effects (0.34.0)
+
+- [x] EffectKind/parse/token entries for hue/saturation/contrast/colorize with values, timelines and SceneScript bindings.
+- [x] ColorXf affine transform composed into LayerLook; CPU raster solid/image/particles/puppet application; GPU ColorParams cbuffer (b1) + per-DrawItem transform.
+- [x] Fixture tools/make_color_fixture.ps1 + tests/fixtures/we-color selftest -158..-167; we-scene fx-color chain for GPU-vs-CPU.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smoke; docs+version 0.34.0; commit+push+CI.
+
 ### Task 34: M3.2s state machines + blend parameters (0.33.0)
 
 - [x] Model JSON statemachines parser/validator; scene animationlayers "statemachine" support; runtime + pose evaluation (1D blends, request/completion transitions, crossfade).

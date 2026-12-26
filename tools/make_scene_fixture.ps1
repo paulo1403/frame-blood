@@ -260,7 +260,14 @@ $sceneJson = @'
         { "statemachine": "main", "rate": 1.0, "blend": 0.5, "visible": true, "additive": false, "name": "sm" }
       ],
       "color": { "value": "1 1 1", "script": "export function update(value) { const a = thisLayer.getAnimationLayer(0); if (engine.runtime < 0.3) { a.pause(); a.setFrame(1); } else if (engine.runtime < 1.0) { a.play(); } else { a.setFrame(3); a.play(); } const b = thisLayer.getAnimationLayer(2); if (engine.runtime < 0.4) { b.setBlendParameter(\"reach\", 0.75); } else { b.requestTarget(\"wave\"); } return value; }" } },
-    { "id": 22, "name": "puppet-tip", "parent": 21, "attachment": "handtip", "solid": true, "origin": "0 0 0", "size": "2 2", "color": "1 1 0", "alpha": 1.0, "visible": true }
+    { "id": 22, "name": "puppet-tip", "parent": 21, "attachment": "handtip", "solid": true, "origin": "0 0 0", "size": "2 2", "color": "1 1 0", "alpha": 1.0, "visible": true },
+    { "id": 23, "name": "fx-color", "solid": true, "origin": "62 22 0", "size": "4 4", "color": "0.8 0.2 0.4", "alpha": 1.0, "visible": true,
+      "effects": [
+        { "file": "effects/saturation/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_saturation": 0.0 } } ] },
+        { "file": "effects/contrast/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_contrast": 1.5 } } ] },
+        { "file": "effects/hue/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_hue": 30.0 } } ] },
+        { "file": "effects/colorize/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_color": "1 0.6 0.2", "ui_editor_properties_strength": 0.5 } } ] }
+      ] }
   ]
 }
 '@

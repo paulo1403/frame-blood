@@ -220,6 +220,10 @@ deferred (`docs/linux-status.md`).
   animations, transition crossfades, completion transitions, SceneScript requestTarget/
   getState/getTarget/getAvailableTargetRequests/set/get/resetBlendParameter, .length.
   Fixtures we-sm (-150..-157) and we-scene twist statemachine (GPU compare).
+- **M3.2t native color effects (DONE, 0.34.0)**: hue/saturation/contrast/colorize whitelist
+  entries, affine 3x4 color transform composed in effect order, timelines/scripts for their
+  parameters, CPU (solid/image/particles/puppets) + GPU cbuffer b1 application; fixtures
+  we-color (-158..-167) and we-scene fx-color chain (GPU compare).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
   user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
   SceneScript (embedded QuickJS; property scripts, mouse/time/audio input); puppet `.mdl`

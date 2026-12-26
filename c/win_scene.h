@@ -61,6 +61,8 @@
  *   - M3.2s state machines + blend parameters: clean-room model JSON statemachines,
  *     request/completion transitions with crossfade, 1D blend animations, SceneScript
  *     requestTarget/getState/getTarget/getAvailableTargetRequests/blend parameters.
+ *   - M3.2t native color effects: hue/saturation/contrast/colorize affine 3x4 transforms
+ *     (timelines/scripts, CPU solid/image/particles/puppets + GPU ColorParams cbuffer).
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes
