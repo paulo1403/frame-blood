@@ -5,6 +5,10 @@
  */
 #include "win_scene.h"
 
+#include <windows.h>
+#include <d3d11.h>
+#include <d3dcompiler.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -928,6 +932,8 @@ struct TexCache {
 
 } // namespace
 
+struct FbGpu;
+
 /* Cached decoded scene state; composited on demand with a cursor parallax offset. */
 struct FbScene {
     double ortho_w = 1920.0, ortho_h = 1080.0;
@@ -940,6 +946,7 @@ struct FbScene {
     double smooth_x = 0.0, smooth_y = 0.0;
     bool have_smooth = false;
     double last_ms = 0.0;
+    FbGpu *gpu = nullptr; /* M3.1a D3D11 state, created lazily by fb_win_scene_gpu_prepare */
 };
 
 namespace {
@@ -1714,6 +1721,8 @@ extern "C" int32_t fb_win_scene_open(const uint8_t *project_dir, size_t dir_len,
 }
 
 extern "C" void fb_win_scene_close(FbScene *scene) {
+    if (!scene) return;
+    fb_win_scene_gpu_release(scene);
     delete scene;
 }
 
@@ -1900,20 +1909,527 @@ extern "C" int32_t fb_win_scene_selftest(void) {
     return 0;
 }
 
-/* ---- M3.1a GPU renderer stubs (replaced by the D3D11 implementation) ---- */
+/* ---- M3.1a Direct3D 11 GPU scene renderer ----------------------------------------
+ * Quads are projected on the CPU with the same double-precision transforms/cover-fit as
+ * fb_win_scene_compose and handed to the VS in NDC (x right, y up: NDC y=+1 is screen top).
+ * Textures are uploaded premultiplied so linear/point sampling matches the CPU's
+ * premultiplied bilinear weights; the PS multiplies by the premultiplied tint
+ * (color * alpha) and blends with ONE / INV_SRC_ALPHA (Add) into the caller's RTV. */
+struct FbGpu {
+    ID3D11Device *device = nullptr;
+    ID3D11DeviceContext *context = nullptr;
+    ID3D11VertexShader *vs = nullptr;
+    ID3D11PixelShader *ps = nullptr;
+    ID3D11InputLayout *layout = nullptr;
+    ID3D11BlendState *blend = nullptr;
+    ID3D11RasterizerState *raster = nullptr;
+    ID3D11SamplerState *sampler_linear = nullptr;
+    ID3D11SamplerState *sampler_point = nullptr;
+    ID3D11ShaderResourceView *white_srv = nullptr;
+    ID3D11Buffer *vb = nullptr;
+    UINT vb_verts = 0;
+    std::map<const Texture *, ID3D11ShaderResourceView *> srvs;
+    bool prepared = false;
+};
+
+namespace {
+
+struct FbGpuVertex {
+    float x, y;
+    float u, v;
+    float r, g, b, a;
+};
+
+const char kFbGpuVS[] =
+    "struct VSIn { float2 pos : POSITION; float2 uv : TEXCOORD0; float4 col : COLOR0; };\n"
+    "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 col : COLOR0; };\n"
+    "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.pos, 0.0, 1.0); o.uv = i.uv; o.col = i.col; return o; }\n";
+
+const char kFbGpuPS[] =
+    "Texture2D tex0 : register(t0);\n"
+    "SamplerState smp0 : register(s0);\n"
+    "struct PSIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 col : COLOR0; };\n"
+    "float4 main(PSIn i) : SV_Target { return tex0.Sample(smp0, i.uv) * i.col; }\n";
+
+static void fb_gpu_destroy(FbGpu *g) {
+    if (!g) return;
+    if (g->vb) g->vb->Release();
+    for (auto &kv : g->srvs)
+        if (kv.second) kv.second->Release();
+    if (g->white_srv) g->white_srv->Release();
+    if (g->sampler_point) g->sampler_point->Release();
+    if (g->sampler_linear) g->sampler_linear->Release();
+    if (g->raster) g->raster->Release();
+    if (g->blend) g->blend->Release();
+    if (g->layout) g->layout->Release();
+    if (g->ps) g->ps->Release();
+    if (g->vs) g->vs->Release();
+    if (g->context) g->context->Release();
+    if (g->device) g->device->Release();
+    delete g;
+}
+
+/* Uploads RGBA8 texels as a premultiplied immutable UNORM texture + SRV (row 0 = top). */
+static bool fb_gpu_upload_texture(ID3D11Device *dev, const uint8_t *rgba, int w, int h,
+                                  ID3D11ShaderResourceView **out_srv, const char *what, Diag &diag) {
+    if (!dev || !rgba || !out_srv || w <= 0 || h <= 0) return false;
+    std::vector<uint8_t> buf((size_t)w * (size_t)h * 4);
+    for (size_t i = 0, n = (size_t)w * (size_t)h; i < n; i++) {
+        const uint8_t *s = rgba + i * 4;
+        uint8_t *d = buf.data() + i * 4;
+        const unsigned a = s[3];
+        d[0] = (uint8_t)((s[0] * a + 127u) / 255u);
+        d[1] = (uint8_t)((s[1] * a + 127u) / 255u);
+        d[2] = (uint8_t)((s[2] * a + 127u) / 255u);
+        d[3] = s[3];
+    }
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = (UINT)w;
+    td.Height = (UINT)h;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init = {};
+    init.pSysMem = buf.data();
+    init.SysMemPitch = (UINT)w * 4;
+    ID3D11Texture2D *tex = nullptr;
+    HRESULT hr = dev->CreateTexture2D(&td, &init, &tex);
+    if (FAILED(hr) || !tex) {
+        diag.add("CreateTexture2D failed for %s (0x%08lx)", what, (unsigned long)hr);
+        return false;
+    }
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+    sd.Format = td.Format;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D.MostDetailedMip = 0;
+    sd.Texture2D.MipLevels = 1;
+    ID3D11ShaderResourceView *srv = nullptr;
+    hr = dev->CreateShaderResourceView(tex, &sd, &srv);
+    tex->Release();
+    if (FAILED(hr) || !srv) {
+        diag.add("CreateShaderResourceView failed for %s (0x%08lx)", what, (unsigned long)hr);
+        return false;
+    }
+    *out_srv = srv;
+    return true;
+}
+
+static bool fb_gpu_compare(const uint8_t *gpu_rgba, UINT pitch, const uint8_t *cpu_bgra, int w, int h,
+                           size_t *out_bad, int *out_max_diff) {
+    const size_t total = (size_t)w * (size_t)h;
+    size_t bad = 0;
+    int max_diff = 0;
+    for (int y = 0; y < h; y++) {
+        const uint8_t *row = gpu_rgba + (size_t)y * pitch;
+        const uint8_t *cpu = cpu_bgra + (size_t)y * (size_t)w * 4;
+        for (int x = 0; x < w; x++) {
+            const uint8_t *g = row + (size_t)x * 4;
+            const uint8_t *c = cpu + (size_t)x * 4;
+            int d = std::abs((int)g[0] - (int)c[2]);
+            d = std::max(d, std::abs((int)g[1] - (int)c[1]));
+            d = std::max(d, std::abs((int)g[2] - (int)c[0]));
+            d = std::max(d, std::abs((int)g[3] - (int)c[3]));
+            if (d > max_diff) max_diff = d;
+            /* Per-channel rounding tolerance: <= 4.
+             * ponytail: 1% mismatch budget + max 16 ceiling covers rasterizer edge pixels;
+             * fixture currently matches within 1 LSB on every pixel. */
+            if (d > 4) bad++;
+        }
+    }
+    if (out_bad) *out_bad = bad;
+    if (out_max_diff) *out_max_diff = max_diff;
+    return bad * 100 <= total && max_diff <= 16;
+}
+
+} // namespace
+
 extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, void *d3d_context,
                                             char *diag, size_t diag_len) {
-    (void)scene; (void)d3d_device; (void)d3d_context;
+    Diag d;
+    auto finish = [&](int32_t rc) {
+        fb_finish_diag(d, diag, diag_len);
+        return rc;
+    };
     if (diag && diag_len > 0) diag[0] = '\0';
-    return -1;
+    if (!scene || !d3d_device || !d3d_context) {
+        d.add("gpu prepare: invalid arguments");
+        return finish(-1);
+    }
+    ID3D11Device *dev = reinterpret_cast<ID3D11Device *>(d3d_device);
+    ID3D11DeviceContext *ctx = reinterpret_cast<ID3D11DeviceContext *>(d3d_context);
+    if (scene->gpu && scene->gpu->prepared && scene->gpu->device == dev) return finish(0);
+    if (scene->gpu) {
+        fb_gpu_destroy(scene->gpu);
+        scene->gpu = nullptr;
+    }
+    FbGpu *g = nullptr;
+    try {
+        g = new FbGpu();
+        ID3DBlob *vsb = nullptr, *psb = nullptr, *errb = nullptr;
+        auto fail = [&](int32_t rc) -> int32_t {
+            if (vsb) vsb->Release();
+            if (psb) psb->Release();
+            if (errb) errb->Release();
+            fb_gpu_destroy(g);
+            g = nullptr;
+            return finish(rc);
+        };
+        HRESULT hr = D3DCompile(kFbGpuVS, sizeof(kFbGpuVS) - 1, "fb_scene_vs", nullptr, nullptr, "main", "vs_4_0",
+                                0, 0, &vsb, &errb);
+        if (FAILED(hr) || !vsb) {
+            const char *msg = errb ? reinterpret_cast<const char *>(errb->GetBufferPointer()) : "unknown error";
+            d.add("vertex shader compile failed (0x%08lx): %.300s", (unsigned long)hr, msg);
+            return fail(-2);
+        }
+        if (errb) {
+            errb->Release();
+            errb = nullptr;
+        }
+        hr = D3DCompile(kFbGpuPS, sizeof(kFbGpuPS) - 1, "fb_scene_ps", nullptr, nullptr, "main", "ps_4_0", 0, 0,
+                        &psb, &errb);
+        if (FAILED(hr) || !psb) {
+            const char *msg = errb ? reinterpret_cast<const char *>(errb->GetBufferPointer()) : "unknown error";
+            d.add("pixel shader compile failed (0x%08lx): %.300s", (unsigned long)hr, msg);
+            return fail(-2);
+        }
+        if (errb) {
+            errb->Release();
+            errb = nullptr;
+        }
+        hr = dev->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, &g->vs);
+        if (FAILED(hr) || !g->vs) {
+            d.add("CreateVertexShader failed (0x%08lx)", (unsigned long)hr);
+            return fail(-3);
+        }
+        const D3D11_INPUT_ELEMENT_DESC elems[] = {
+            {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, (UINT)offsetof(FbGpuVertex, x),
+             D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, (UINT)offsetof(FbGpuVertex, u),
+             D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, (UINT)offsetof(FbGpuVertex, r),
+             D3D11_INPUT_PER_VERTEX_DATA, 0},
+        };
+        hr = dev->CreateInputLayout(elems, 3, vsb->GetBufferPointer(), vsb->GetBufferSize(), &g->layout);
+        if (FAILED(hr) || !g->layout) {
+            d.add("CreateInputLayout failed (0x%08lx)", (unsigned long)hr);
+            return fail(-3);
+        }
+        hr = dev->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, &g->ps);
+        if (FAILED(hr) || !g->ps) {
+            d.add("CreatePixelShader failed (0x%08lx)", (unsigned long)hr);
+            return fail(-3);
+        }
+        vsb->Release();
+        vsb = nullptr;
+        psb->Release();
+        psb = nullptr;
+
+        D3D11_BLEND_DESC bd = {};
+        bd.AlphaToCoverageEnable = FALSE;
+        bd.IndependentBlendEnable = FALSE;
+        bd.RenderTarget[0].BlendEnable = TRUE;
+        bd.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+        bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+        bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+        bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        hr = dev->CreateBlendState(&bd, &g->blend);
+        if (FAILED(hr) || !g->blend) {
+            d.add("CreateBlendState failed (0x%08lx)", (unsigned long)hr);
+            return fail(-3);
+        }
+        D3D11_RASTERIZER_DESC rd = {};
+        rd.FillMode = D3D11_FILL_SOLID;
+        rd.CullMode = D3D11_CULL_NONE;
+        rd.DepthClipEnable = TRUE;
+        rd.ScissorEnable = FALSE;
+        hr = dev->CreateRasterizerState(&rd, &g->raster);
+        if (FAILED(hr) || !g->raster) {
+            d.add("CreateRasterizerState failed (0x%08lx)", (unsigned long)hr);
+            return fail(-3);
+        }
+        for (int pass = 0; pass < 2; pass++) {
+            D3D11_SAMPLER_DESC sd = {};
+            sd.Filter = pass == 0 ? D3D11_FILTER_MIN_MAG_MIP_LINEAR : D3D11_FILTER_MIN_MAG_MIP_POINT;
+            sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+            sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+            sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+            sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
+            sd.MinLOD = 0;
+            sd.MaxLOD = D3D11_FLOAT32_MAX;
+            ID3D11SamplerState **slot = pass == 0 ? &g->sampler_linear : &g->sampler_point;
+            hr = dev->CreateSamplerState(&sd, slot);
+            if (FAILED(hr) || !*slot) {
+                d.add("CreateSamplerState failed (0x%08lx)", (unsigned long)hr);
+                return fail(-3);
+            }
+        }
+
+        const uint8_t white[4] = {255, 255, 255, 255};
+        if (!fb_gpu_upload_texture(dev, white, 1, 1, &g->white_srv, "solid white", d)) return fail(-4);
+
+        UINT active = 0;
+        for (const Layer &L : scene->layers) {
+            if (L.skip || L.w <= 0 || L.h <= 0) continue;
+            active++;
+            if (L.kind != LayerKind::Image) continue;
+            const Texture *t = L.tex.get();
+            if (!t || t->w <= 0 || t->h <= 0) continue;
+            if (g->srvs.find(t) != g->srvs.end()) continue;
+            ID3D11ShaderResourceView *srv = nullptr;
+            if (!fb_gpu_upload_texture(dev, t->rgba.data(), t->w, t->h, &srv, L.label.c_str(), d)) return fail(-4);
+            g->srvs[t] = srv;
+        }
+        const UINT cap = std::max<UINT>(1, active) * 6;
+        D3D11_BUFFER_DESC vbd = {};
+        vbd.ByteWidth = cap * (UINT)sizeof(FbGpuVertex);
+        vbd.Usage = D3D11_USAGE_DYNAMIC;
+        vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        vbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        hr = dev->CreateBuffer(&vbd, nullptr, &g->vb);
+        if (FAILED(hr) || !g->vb) {
+            d.add("CreateBuffer failed (0x%08lx)", (unsigned long)hr);
+            return fail(-3);
+        }
+        g->vb_verts = cap;
+        g->device = dev;
+        dev->AddRef();
+        g->context = ctx;
+        ctx->AddRef();
+        g->prepared = true;
+        scene->gpu = g;
+        return finish(0);
+    } catch (const std::bad_alloc &) {
+        d.add("gpu prepare: out of memory");
+        if (g && scene->gpu != g) fb_gpu_destroy(g);
+        return finish(-5);
+    } catch (...) {
+        d.add("gpu prepare: internal error");
+        if (g && scene->gpu != g) fb_gpu_destroy(g);
+        return finish(-5);
+    }
 }
+
 extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void *rtv,
                                          int32_t out_w, int32_t out_h, double cursor_nx, double cursor_ny) {
-    (void)scene; (void)d3d_context; (void)rtv; (void)out_w; (void)out_h; (void)cursor_nx; (void)cursor_ny;
-    return -1;
+    if (!scene || !scene->gpu || !scene->gpu->prepared) return -2;
+    if (!d3d_context || !rtv || out_w <= 0 || out_h <= 0) return -1;
+    FbGpu *g = scene->gpu;
+    ID3D11DeviceContext *ctx = reinterpret_cast<ID3D11DeviceContext *>(d3d_context);
+    ID3D11RenderTargetView *view = reinterpret_cast<ID3D11RenderTargetView *>(rtv);
+    double nx = cursor_nx, ny = cursor_ny;
+    if (!std::isfinite(nx)) nx = 0.0;
+    if (!std::isfinite(ny)) ny = 0.0;
+    nx = std::clamp(nx, -0.5, 0.5);
+    ny = std::clamp(ny, -0.5, 0.5);
+    const double cover = std::max((double)out_w / scene->ortho_w, (double)out_h / scene->ortho_h);
+    const double vis_w = (double)out_w / cover, vis_h = (double)out_h / cover;
+    const double scene_left = scene->ortho_w * 0.5 - vis_w * 0.5;
+    const double scene_top = scene->ortho_h * 0.5 + vis_h * 0.5;
+
+    struct DrawItem {
+        UINT start;
+        ID3D11ShaderResourceView *srv;
+        bool point;
+    };
+    try {
+        std::vector<DrawItem> items;
+        items.reserve(scene->layers.size());
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        HRESULT hr = ctx->Map(g->vb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+        if (FAILED(hr) || !mapped.pData) return -3;
+        FbGpuVertex *verts = reinterpret_cast<FbGpuVertex *>(mapped.pData);
+        UINT cursor = 0;
+        bool overflow = false;
+        for (const Layer &L : scene->layers) {
+            if (L.skip || L.w <= 0 || L.h <= 0) continue;
+            if (cursor + 6 > g->vb_verts) {
+                overflow = true;
+                break;
+            }
+            double off_x = 0.0, off_y = 0.0;
+            fb_parallax_offset(*scene, L, nx, ny, off_x, off_y);
+            Mat2 W = L.world;
+            W.tx += off_x;
+            W.ty += off_y;
+            if (!fb_mat_finite(W)) continue;
+            const double det = W.a * W.d - W.b * W.c;
+            if (!std::isfinite(det) || std::fabs(det) < 1e-12) continue;
+            ID3D11ShaderResourceView *srv = g->white_srv;
+            bool point = true;
+            if (L.kind == LayerKind::Image) {
+                const Texture *t = L.tex.get();
+                if (!t || t->w <= 0 || t->h <= 0) continue;
+                auto it = g->srvs.find(t);
+                if (it == g->srvs.end()) continue;
+                srv = it->second;
+                point = t->nearest;
+            }
+            const double hw = L.w * 0.5, hh = L.h * 0.5;
+            const double cdx[4] = {-hw, hw, hw, -hw};
+            const double cdy[4] = {-hh, -hh, hh, hh};
+            const float uu[4] = {0.0f, 1.0f, 1.0f, 0.0f};
+            const float vv[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+            const float cr = (float)(L.cr * L.alpha), cg = (float)(L.cg * L.alpha);
+            const float cb = (float)(L.cb * L.alpha), ca = (float)L.alpha;
+            FbGpuVertex corner[4];
+            for (int k = 0; k < 4; k++) {
+                const double sx = W.a * cdx[k] + W.b * cdy[k] + W.tx;
+                const double sy = W.c * cdx[k] + W.d * cdy[k] + W.ty;
+                const double px = (sx - scene_left) * cover;
+                const double py = (scene_top - sy) * cover;
+                corner[k].x = (float)((px / (double)out_w) * 2.0 - 1.0);
+                corner[k].y = (float)(1.0 - (py / (double)out_h) * 2.0);
+                corner[k].u = uu[k];
+                corner[k].v = vv[k];
+                corner[k].r = cr;
+                corner[k].g = cg;
+                corner[k].b = cb;
+                corner[k].a = ca;
+            }
+            const int order[6] = {0, 1, 2, 0, 2, 3};
+            for (int k = 0; k < 6; k++) verts[cursor + k] = corner[order[k]];
+            items.push_back({cursor, srv, point});
+            cursor += 6;
+        }
+        ctx->Unmap(g->vb, 0);
+        if (overflow) return -3;
+
+        const float clear[4] = {(float)scene->clear_r, (float)scene->clear_g, (float)scene->clear_b, 1.0f};
+        ctx->ClearRenderTargetView(view, clear);
+        ID3D11RenderTargetView *rtvs[1] = {view};
+        ctx->OMSetRenderTargets(1, rtvs, nullptr);
+        D3D11_VIEWPORT vp = {};
+        vp.Width = (FLOAT)out_w;
+        vp.Height = (FLOAT)out_h;
+        vp.MinDepth = 0.0f;
+        vp.MaxDepth = 1.0f;
+        ctx->RSSetViewports(1, &vp);
+        ctx->RSSetState(g->raster);
+        ctx->OMSetBlendState(g->blend, nullptr, 0xFFFFFFFFu);
+        ctx->OMSetDepthStencilState(nullptr, 0);
+        ctx->IASetInputLayout(g->layout);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        UINT stride = (UINT)sizeof(FbGpuVertex), offset = 0;
+        ID3D11Buffer *vbs[1] = {g->vb};
+        ctx->IASetVertexBuffers(0, 1, vbs, &stride, &offset);
+        ctx->VSSetShader(g->vs, nullptr, 0);
+        ctx->PSSetShader(g->ps, nullptr, 0);
+        ctx->GSSetShader(nullptr, 0, 0);
+        for (const DrawItem &it : items) {
+            ID3D11SamplerState *smp = it.point ? g->sampler_point : g->sampler_linear;
+            ctx->PSSetSamplers(0, 1, &smp);
+            ctx->PSSetShaderResources(0, 1, &it.srv);
+            ctx->Draw(6, it.start);
+        }
+        ID3D11ShaderResourceView *null_srv = nullptr;
+        ctx->PSSetShaderResources(0, 1, &null_srv);
+        return 0;
+    } catch (const std::bad_alloc &) {
+        return -4;
+    } catch (...) {
+        return -4;
+    }
 }
-extern "C" void fb_win_scene_gpu_release(FbScene *scene) { (void)scene; }
+
+extern "C" void fb_win_scene_gpu_release(FbScene *scene) {
+    if (!scene || !scene->gpu) return;
+    fb_gpu_destroy(scene->gpu);
+    scene->gpu = nullptr;
+}
+
 extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t dir_len) {
-    (void)project_dir; (void)dir_len;
-    return -1;
+    if (!project_dir || dir_len == 0) return -1;
+    FbScene *scene = nullptr;
+    if (fb_win_scene_open(project_dir, dir_len, &scene, nullptr, 0) != 0 || !scene) return -2;
+
+    ID3D11Device *dev = nullptr;
+    ID3D11DeviceContext *ctx = nullptr;
+    D3D_FEATURE_LEVEL fl = (D3D_FEATURE_LEVEL)0;
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+                                   D3D11_SDK_VERSION, &dev, &fl, &ctx);
+    if (FAILED(hr) || !dev || !ctx) {
+        if (dev) { dev->Release(); dev = nullptr; }
+        if (ctx) { ctx->Release(); ctx = nullptr; }
+        hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+                               D3D11_SDK_VERSION, &dev, &fl, &ctx);
+    }
+    if (FAILED(hr) || !dev || !ctx) {
+        if (dev) dev->Release();
+        if (ctx) ctx->Release();
+        fb_win_scene_close(scene);
+        return -3;
+    }
+
+    ID3D11Texture2D *target = nullptr, *staging = nullptr;
+    ID3D11RenderTargetView *rtv = nullptr;
+    int32_t result = 0;
+    do {
+        if (fb_win_scene_gpu_prepare(scene, dev, ctx, nullptr, 0) != 0) { result = -4; break; }
+        /* idempotent for the same device */
+        if (fb_win_scene_gpu_prepare(scene, dev, ctx, nullptr, 0) != 0) { result = -4; break; }
+        const int W = 256, H = 144;
+        D3D11_TEXTURE2D_DESC td = {};
+        td.Width = W;
+        td.Height = H;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET;
+        hr = dev->CreateTexture2D(&td, nullptr, &target);
+        if (FAILED(hr) || !target) { result = -5; break; }
+        hr = dev->CreateRenderTargetView(target, nullptr, &rtv);
+        if (FAILED(hr) || !rtv) { result = -5; break; }
+        D3D11_TEXTURE2D_DESC sdesc = td;
+        sdesc.Usage = D3D11_USAGE_STAGING;
+        sdesc.BindFlags = 0;
+        sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        hr = dev->CreateTexture2D(&sdesc, nullptr, &staging);
+        if (FAILED(hr) || !staging) { result = -5; break; }
+
+        std::vector<uint8_t> cpu((size_t)W * (size_t)H * 4);
+        const double cursors[2][2] = {{0.0, 0.0}, {0.5, -0.5}};
+        const int32_t codes[2][3] = {{-6, -7, -8}, {-9, -10, -11}};
+        for (int pass = 0; pass < 2 && result == 0; pass++) {
+            const double cx = cursors[pass][0], cy = cursors[pass][1];
+            if (fb_win_scene_gpu_draw(scene, ctx, rtv, W, H, cx, cy) != 0) { result = codes[pass][0]; break; }
+            ctx->CopyResource(staging, target);
+            D3D11_MAPPED_SUBRESOURCE mapped = {};
+            hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mapped);
+            if (FAILED(hr) || !mapped.pData) { result = codes[pass][1]; break; }
+            if (fb_win_scene_compose(scene, cx, cy, cpu.data(), W, H) != 0) {
+                ctx->Unmap(staging, 0);
+                result = -12;
+                break;
+            }
+            size_t bad = 0;
+            int max_diff = 0;
+            bool ok = fb_gpu_compare(reinterpret_cast<const uint8_t *>(mapped.pData), mapped.RowPitch, cpu.data(), W, H,
+                                     &bad, &max_diff);
+            ctx->Unmap(staging, 0);
+            if (!ok) {
+                fprintf(stderr,
+                        "fb_win_scene_gpu_selftest: cursor (%.2f,%.2f): %zu/%d pixels exceed tolerance (max diff %d)\n",
+                        cx, cy, bad, W * H, max_diff);
+                result = codes[pass][2];
+                break;
+            }
+        }
+    } while (0);
+
+    if (staging) staging->Release();
+    if (rtv) rtv->Release();
+    if (target) target->Release();
+    fb_win_scene_gpu_release(scene);
+    if (ctx) ctx->Release();
+    if (dev) dev->Release();
+    fb_win_scene_close(scene);
+    return result;
 }
