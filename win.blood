@@ -27,6 +27,10 @@ pub extern service Desktop {
     fn fb_win_desktop_tick(handle: u64, timeout_ms: u32) -> i32 = "fb_win_desktop_tick";
     @target(os: "windows")
     fn fb_win_desktop_destroy(handle: u64) = "fb_win_desktop_destroy";
+    @target(os: "windows")
+    fn fb_win_desktop_poll_action(handle: u64) -> i32 = "fb_win_desktop_poll_action";
+    @target(os: "windows")
+    fn fb_win_desktop_toggle_pause(handle: u64) = "fb_win_desktop_toggle_pause";
 }
 
 /// Sets the desktop wallpaper to `path` (absolute). Returns false on failure or non-Windows.
@@ -76,4 +80,14 @@ pub fn tick(handle: u64, timeout_ms: u32) -> i32 needs { frame_blood.win.Desktop
 
 pub fn live_destroy(handle: u64) needs { frame_blood.win.Desktop } {
     if std.os.target() is .Windows { Desktop.fb_win_desktop_destroy(handle) }
+}
+
+/// Tray/menu action since the last poll: 0 none, 1 toggle-pause, 2 next, 3 quit.
+pub fn poll_action(handle: u64) -> i32 needs { frame_blood.win.Desktop } {
+    if std.os.target() is .Windows { Desktop.fb_win_desktop_poll_action(handle) } else { 0 }
+}
+
+/// Toggles the user pause state (tray icon). Video playback is skipped while paused.
+pub fn toggle_pause(handle: u64) needs { frame_blood.win.Desktop } {
+    if std.os.target() is .Windows { Desktop.fb_win_desktop_toggle_pause(handle) }
 }
