@@ -1,0 +1,1 @@
+{ "name": "fxloop", "passes": [ { "shader": "shaders/fxloop.frag", "blending": "normal" } ] }

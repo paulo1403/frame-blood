@@ -6486,15 +6486,19 @@ struct GlslStmt;
 using GlslExprP = std::shared_ptr<GlslExpr>;
 using GlslStmtP = std::shared_ptr<GlslStmt>;
 struct GlslExpr {
-    enum Kind { Num, Ident, Call, Member, Unary, Binary, Ternary } kind = Num;
+    enum Kind { Num, Ident, Call, Member, Unary, Binary, Ternary, Index, IncDec } kind = Num;
     double num = 0.0;
     std::string s;
     std::vector<GlslExprP> args;
 };
 struct GlslStmt {
-    enum Kind { Decl, Assign, If, Return, Block } kind = Block;
+    enum Kind { Decl, Assign, If, Return, Block, For } kind = Block;
     std::string type, name, op;
     GlslExprP expr;
+    GlslExprP index; /* Assign to array[name][index] */
+    int array_size = 0; /* Decl: local array size (0 = scalar/vector) */
+    GlslStmtP init;     /* For: initializer statement */
+    GlslStmtP step;     /* For: step statement */
     std::vector<GlslStmtP> a, b;
 };
 struct GlslUniformDecl {
@@ -6591,7 +6595,7 @@ static bool glsl_tokenize(const std::string &src, std::vector<GlslTok> &out, std
             out.push_back(t);
             continue;
         }
-        static const char *two[] = {"<=", ">=", "==", "!=", "&&", "||", "+=", "-=", "*=", "/=", nullptr};
+        static const char *two[] = {"++", "--", "<=", ">=", "==", "!=", "&&", "||", "+=", "-=", "*=", "/=", nullptr};
         bool matched = false;
         for (int k = 0; two[k]; k++) {
             if (src.compare(i, 2, two[k]) == 0) {
@@ -6685,17 +6689,50 @@ struct GlslParser {
         return mk(GlslExpr::Num);
     }
     GlslExprP parse_postfix() {
-        auto e = parse_primary();
-        while (err.empty() && eat(".")) {
-            if (cur().kind != GlslTok::Id) {
-                err = "expected swizzle after '.'";
-                return e;
-            }
-            auto m = mk(GlslExpr::Member);
-            m->s = cur().s;
+        GlslExprP e;
+        if (is_sym("++") || is_sym("--")) {
+            /* M3.4e prefix increment/decrement on a loop variable. */
+            auto u = mk(GlslExpr::IncDec);
+            u->s = std::string("pre") + cur().s;
             pos++;
-            m->args.push_back(e);
-            e = m;
+            if (cur().kind != GlslTok::Id) {
+                err = "expected identifier after ++/--";
+                return u;
+            }
+            auto id = mk(GlslExpr::Ident);
+            id->s = cur().s;
+            pos++;
+            u->args.push_back(id);
+            e = u;
+        } else {
+            e = parse_primary();
+        }
+        while (err.empty()) {
+            if (eat(".")) {
+                if (cur().kind != GlslTok::Id) {
+                    err = "expected swizzle after '.'";
+                    return e;
+                }
+                auto m = mk(GlslExpr::Member);
+                m->s = cur().s;
+                pos++;
+                m->args.push_back(e);
+                e = m;
+            } else if (eat("[")) {
+                auto ix = mk(GlslExpr::Index);
+                ix->args.push_back(e);
+                ix->args.push_back(parse_ternary());
+                if (!expect("]")) return ix;
+                e = ix;
+            } else if (is_sym("++") || is_sym("--")) {
+                auto u = mk(GlslExpr::IncDec);
+                u->s = std::string("post") + cur().s;
+                pos++;
+                u->args.push_back(e);
+                e = u;
+            } else {
+                break;
+            }
         }
         return e;
     }
@@ -6811,6 +6848,66 @@ struct GlslParser {
             b->a = parse_block();
             return b;
         }
+        if (is_id("for")) {
+            /* M3.4e: for (init; cond; step) body — init is a decl/assignment on an int/float. */
+            pos++;
+            auto st = std::make_shared<GlslStmt>();
+            st->kind = GlslStmt::For;
+            if (!expect("(")) return st;
+            if (!is_sym(";")) {
+                auto ini = std::make_shared<GlslStmt>();
+                if (cur().kind == GlslTok::Id && pk(1).kind == GlslTok::Id && glsl_type_comps(cur().s) >= 0) {
+                    ini->kind = GlslStmt::Decl;
+                    ini->type = cur().s;
+                    ini->name = pk(1).s;
+                    pos += 2;
+                    if (eat("=")) ini->expr = parse_ternary();
+                } else if (cur().kind == GlslTok::Id && pk(1).kind == GlslTok::Sym &&
+                           (pk(1).s == "=" || pk(1).s == "+=" || pk(1).s == "-=" || pk(1).s == "*=" ||
+                            pk(1).s == "/=")) {
+                    ini->kind = GlslStmt::Assign;
+                    ini->name = cur().s;
+                    ini->op = pk(1).s;
+                    pos += 2;
+                    ini->expr = parse_ternary();
+                } else {
+                    err = "unsupported for initializer";
+                    return st;
+                }
+                st->init = ini;
+            }
+            if (!expect(";")) return st;
+            if (!is_sym(";")) st->expr = parse_ternary();
+            if (!expect(";")) return st;
+            if (!is_sym(")")) {
+                auto sp = std::make_shared<GlslStmt>();
+                if (cur().kind == GlslTok::Id && pk(1).kind == GlslTok::Sym &&
+                    (pk(1).s == "++" || pk(1).s == "--")) {
+                    sp->kind = GlslStmt::Assign;
+                    sp->name = cur().s;
+                    sp->op = pk(1).s == "++" ? "+=" : "-=";
+                    pos += 2;
+                    auto one = mk(GlslExpr::Num);
+                    one->num = 1.0;
+                    sp->expr = one;
+                } else if (cur().kind == GlslTok::Id && pk(1).kind == GlslTok::Sym &&
+                           (pk(1).s == "=" || pk(1).s == "+=" || pk(1).s == "-=" || pk(1).s == "*=" ||
+                            pk(1).s == "/=")) {
+                    sp->kind = GlslStmt::Assign;
+                    sp->name = cur().s;
+                    sp->op = pk(1).s;
+                    pos += 2;
+                    sp->expr = parse_ternary();
+                } else {
+                    err = "unsupported for step";
+                    return st;
+                }
+                st->step = sp;
+            }
+            if (!expect(")")) return st;
+            if (err.empty()) st->a.push_back(parse_stmt());
+            return st;
+        }
         if (is_id("if")) {
             pos++;
             auto st = std::make_shared<GlslStmt>();
@@ -6839,9 +6936,50 @@ struct GlslParser {
             st->type = cur().s;
             st->name = pk(1).s;
             pos += 2;
+            if (is_sym("[")) {
+                pos++;
+                if (cur().kind != GlslTok::Num || cur().num < 1.0 || cur().num > 256.0) {
+                    err = "expected local array size";
+                    return st;
+                }
+                st->array_size = (int)cur().num;
+                pos++;
+                if (!expect("]")) return st;
+            }
             if (eat("=")) {
                 st->expr = parse_ternary();
             }
+            if (!expect(";")) return st;
+            return st;
+        }
+        if (cur().kind == GlslTok::Id && pk(1).kind == GlslTok::Sym && pk(1).s == "[") {
+            auto st = std::make_shared<GlslStmt>();
+            st->kind = GlslStmt::Assign;
+            st->name = cur().s;
+            pos += 2;
+            st->index = parse_ternary();
+            if (!expect("]")) return st;
+            if (!(cur().kind == GlslTok::Sym &&
+                  (cur().s == "=" || cur().s == "+=" || cur().s == "-=" || cur().s == "*=" || cur().s == "/="))) {
+                err = "expected assignment after array index";
+                return st;
+            }
+            st->op = cur().s;
+            pos++;
+            st->expr = parse_ternary();
+            if (!expect(";")) return st;
+            return st;
+        }
+        if (cur().kind == GlslTok::Id && pk(1).kind == GlslTok::Sym &&
+            (pk(1).s == "++" || pk(1).s == "--")) {
+            auto st = std::make_shared<GlslStmt>();
+            st->kind = GlslStmt::Assign;
+            st->name = cur().s;
+            st->op = pk(1).s == "++" ? "+=" : "-=";
+            pos += 2;
+            auto one = mk(GlslExpr::Num);
+            one->num = 1.0;
+            st->expr = one;
             if (!expect(";")) return st;
             return st;
         }
@@ -6959,6 +7097,20 @@ static void glsl_emit_expr(const GlslExpr &e, std::string &out, const GlslProgra
         break;
     }
     case GlslExpr::Ident: out += (e.s == "gl_FragColor" ? "fb_out" : e.s); break;
+    case GlslExpr::Index:
+        glsl_emit_expr(*e.args[0], out, prog);
+        out += '[';
+        glsl_emit_expr(*e.args[1], out, prog);
+        out += ']';
+        break;
+    case GlslExpr::IncDec: {
+        const std::string op = e.s.size() >= 2 ? e.s.substr(e.s.size() - 2) : std::string("++");
+        const bool pre = e.s.rfind("pre", 0) == 0;
+        if (pre) out += op;
+        glsl_emit_expr(*e.args[0], out, prog);
+        if (!pre) out += op;
+        break;
+    }
     case GlslExpr::Member:
         glsl_emit_expr(*e.args[0], out, prog);
         out += '.';
@@ -6996,6 +7148,15 @@ static void glsl_emit_expr(const GlslExpr &e, std::string &out, const GlslProgra
             out += ')';
             break;
         }
+        if ((e.s == "float" || e.s == "int") && e.args.size() == 1) {
+            /* scalar conversion cast, e.g. float(i) in loop index arithmetic */
+            out += "((";
+            out += e.s;
+            out += ")(";
+            glsl_emit_expr(*e.args[0], out, prog);
+            out += "))";
+            break;
+        }
         if ((e.s == "vec2" || e.s == "vec3" || e.s == "vec4") && e.args.size() == 1) {
             /* GLSL vecN(scalar) splat: HLSL vector constructors reject a single scalar, but a
              * vector cast replicates it (and is identity for vecN(vecN)). */
@@ -7025,22 +7186,68 @@ static void glsl_emit_expr(const GlslExpr &e, std::string &out, const GlslProgra
     }
 }
 
+static void glsl_emit_inline_stmt(const GlslStmt &st, std::string &out, const GlslProgram *prog) {
+    if (st.kind == GlslStmt::Decl) {
+        out += glsl_hlsl_type(st.type) + " " + st.name;
+        if (st.expr) {
+            out += " = ";
+            glsl_emit_expr(*st.expr, out, prog);
+        }
+    } else if (st.kind == GlslStmt::Assign) {
+        out += st.name;
+        if (st.index) {
+            out += '[';
+            glsl_emit_expr(*st.index, out, prog);
+            out += ']';
+        }
+        out += " " + st.op + " ";
+        glsl_emit_expr(*st.expr, out, prog);
+    }
+}
+
 static void glsl_emit_stmt(const GlslStmt &st, std::string &out, const std::string &ind,
                            const GlslProgram *prog) {
     switch (st.kind) {
     case GlslStmt::Decl:
         out += ind + glsl_hlsl_type(st.type) + " " + st.name;
-        if (st.expr) {
+        if (st.array_size > 0) {
+            out += "[" + std::to_string(st.array_size) + "]";
+        } else if (st.expr) {
             out += " = ";
             glsl_emit_expr(*st.expr, out, prog);
         }
         out += ";\n";
         break;
     case GlslStmt::Assign:
-        out += ind + (st.name == "gl_FragColor" ? "fb_out" : st.name) + " " + st.op + " ";
+        out += ind + (st.name == "gl_FragColor" ? "fb_out" : st.name);
+        if (st.index) {
+            out += '[';
+            glsl_emit_expr(*st.index, out, prog);
+            out += ']';
+        }
+        out += " " + st.op + " ";
         glsl_emit_expr(*st.expr, out, prog);
         out += ";\n";
         break;
+    case GlslStmt::For: {
+        out += ind + "for (";
+        if (st.init) glsl_emit_inline_stmt(*st.init, out, prog);
+        out += "; ";
+        if (st.expr) glsl_emit_expr(*st.expr, out, prog);
+        out += "; ";
+        if (st.step) glsl_emit_inline_stmt(*st.step, out, prog);
+        out += ") {\n";
+        if (!st.a.empty()) {
+            const GlslStmt &body = *st.a[0];
+            if (body.kind == GlslStmt::Block) {
+                for (const auto &s : body.a) glsl_emit_stmt(*s, out, ind + "    ", prog);
+            } else {
+                glsl_emit_stmt(body, out, ind + "    ", prog);
+            }
+        }
+        out += ind + "}\n";
+        break;
+    }
     case GlslStmt::Return:
         out += ind + "return ";
         if (st.expr) glsl_emit_expr(*st.expr, out, prog);
@@ -7189,7 +7396,8 @@ struct GlslSampler {
 };
 struct GlslEvalEnv {
     std::map<std::string, GlslVal> vars;
-    std::map<std::string, GlslSampler> samplers; /* M3.4c: sampler2D name -> bound texture */
+    std::map<std::string, std::vector<GlslVal>> arrays; /* M3.4e: local fixed-size arrays */
+    std::map<std::string, GlslSampler> samplers;        /* M3.4c: sampler2D name -> bound texture */
 };
 static GlslVal glsl_sample_sampler(const GlslSampler &s, float u, float v) {
     GlslVal r;
@@ -7228,24 +7436,65 @@ static bool glsl_eval_stmts(const std::vector<GlslStmtP> &stmts, GlslEvalEnv &en
     for (const auto &sp : stmts) {
         const GlslStmt &st = *sp;
         if (st.kind == GlslStmt::Decl) {
+            const int n = glsl_type_comps(st.type);
+            if (st.array_size > 0) {
+                GlslVal zero;
+                zero.n = n > 0 ? n : 1;
+                env.arrays[st.name].assign((size_t)st.array_size, zero);
+                continue;
+            }
             GlslVal v;
             if (st.expr) {
                 if (!glsl_eval_expr(*st.expr, env, v)) return false;
             }
-            const int n = glsl_type_comps(st.type);
             if (n > 0 && v.n != n) {
                 v = glsl_construct(n, {v});
             }
             env.vars[st.name] = v;
         } else if (st.kind == GlslStmt::Assign) {
-            GlslVal rhs;
-            if (!glsl_eval_expr(*st.expr, env, rhs)) return false;
-            if (st.op != "=") {
-                auto it = env.vars.find(st.name);
-                GlslVal old = it == env.vars.end() ? GlslVal() : it->second;
-                rhs = glsl_binary(old, rhs, st.op.substr(0, 1));
+            if (st.index) {
+                auto ait = env.arrays.find(st.name);
+                if (ait == env.arrays.end()) return false;
+                GlslVal iv;
+                if (!glsl_eval_expr(*st.index, env, iv)) return false;
+                const int idx = (int)std::floor(iv.v[0]);
+                if (idx < 0 || idx >= (int)ait->second.size()) return false;
+                GlslVal rhs;
+                if (!glsl_eval_expr(*st.expr, env, rhs)) return false;
+                if (st.op != "=") rhs = glsl_binary(ait->second[(size_t)idx], rhs, st.op.substr(0, 1));
+                ait->second[(size_t)idx] = rhs;
+            } else {
+                GlslVal rhs;
+                if (!glsl_eval_expr(*st.expr, env, rhs)) return false;
+                if (st.op != "=") {
+                    auto it = env.vars.find(st.name);
+                    GlslVal old = it == env.vars.end() ? GlslVal() : it->second;
+                    rhs = glsl_binary(old, rhs, st.op.substr(0, 1));
+                }
+                env.vars[st.name] = rhs;
             }
-            env.vars[st.name] = rhs;
+        } else if (st.kind == GlslStmt::For) {
+            std::vector<GlslStmtP> one;
+            if (st.init) {
+                one.assign(1, st.init);
+                if (!glsl_eval_stmts(one, env, returned, ret)) return false;
+                if (returned) return true;
+            }
+            int guard = 0;
+            while (guard++ < 1024) {
+                if (st.expr) {
+                    GlslVal c;
+                    if (!glsl_eval_expr(*st.expr, env, c)) return false;
+                    if (!glsl_truthy(c)) break;
+                }
+                if (!glsl_eval_stmts(st.a, env, returned, ret)) return false;
+                if (returned) return true;
+                if (st.step) {
+                    one.assign(1, st.step);
+                    if (!glsl_eval_stmts(one, env, returned, ret)) return false;
+                    if (returned) return true;
+                }
+            }
         } else if (st.kind == GlslStmt::If) {
             GlslVal c;
             if (!glsl_eval_expr(*st.expr, env, c)) return false;
@@ -7286,6 +7535,29 @@ static bool glsl_eval_expr(const GlslExpr &e, GlslEvalEnv &env, GlslVal &out) {
         out = glsl_swizzle(b, e.s, ok);
         return ok;
     }
+    case GlslExpr::Index: {
+        if (e.args.size() < 2 || e.args[0]->kind != GlslExpr::Ident) return false;
+        auto it = env.arrays.find(e.args[0]->s);
+        if (it == env.arrays.end()) return false;
+        GlslVal iv;
+        if (!glsl_eval_expr(*e.args[1], env, iv)) return false;
+        const int idx = (int)std::floor(iv.v[0]);
+        if (idx < 0 || idx >= (int)it->second.size()) return false;
+        out = it->second[(size_t)idx];
+        return true;
+    }
+    case GlslExpr::IncDec: {
+        if (e.args.empty() || e.args[0]->kind != GlslExpr::Ident) return false;
+        const std::string &nm = e.args[0]->s;
+        auto it = env.vars.find(nm);
+        GlslVal old = it == env.vars.end() ? GlslVal() : it->second;
+        const float delta = (e.s.size() >= 2 && e.s.compare(e.s.size() - 2, 2, "--") == 0) ? -1.0f : 1.0f;
+        GlslVal nv = old;
+        nv.v[0] = old.v[0] + delta;
+        env.vars[nm] = nv;
+        out = e.s.rfind("pre", 0) == 0 ? nv : old;
+        return true;
+    }
     case GlslExpr::Unary: {
         GlslVal a;
         if (!glsl_eval_expr(*e.args[0], env, a)) return false;
@@ -7316,6 +7588,13 @@ static bool glsl_eval_expr(const GlslExpr &e, GlslEvalEnv &env, GlslVal &out) {
         return true;
     }
     case GlslExpr::Call: {
+        if ((e.s == "float" || e.s == "int") && e.args.size() == 1) {
+            GlslVal a;
+            if (!glsl_eval_expr(*e.args[0], env, a)) return false;
+            const float x = glsl_comp(a, 0);
+            out = glsl_vnum(e.s == "int" ? (float)(int)x : x);
+            return true;
+        }
         if (e.s == "vec2" || e.s == "vec3" || e.s == "vec4") {
             std::vector<GlslVal> args;
             for (const auto &a : e.args) {
@@ -14761,6 +15040,49 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -273;
             }
         }
+        /* M3.4e GLSL-subset loops + local arrays + scalar casts in a custom shader pass. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-shaderloop";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "ignored") != nullptr || strstr(diag, "unsupported") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -277;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                    return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                           std::abs(at(x, y, 0) - B) <= tol;
+                };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -277;
+                }
+                /* center pixel (32,18): 3 in-bounds taps with weights 0.25/0.5/0.25 -> (204,102,51). */
+                if (!near3(32, 18, 204, 102, 51, 5)) {
+                    fb_win_scene_close(fx);
+                    return -278;
+                }
+                /* right-edge pixel (35,18): +spread tap leaves the layer -> 0.75 * c = (153,76,38). */
+                if (!near3(35, 18, 153, 76, 38, 6)) {
+                    fb_win_scene_close(fx);
+                    return -279;
+                }
+                /* background outside the layer stays clear. */
+                if (!near3(20, 18, 25, 51, 76, 4)) {
+                    fb_win_scene_close(fx);
+                    return -280;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -277;
+            }
+        }
         return 0;
     }
     return 0;
@@ -16853,6 +17175,61 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(es);
                 fb_win_scene_close(es);
+            }
+        }
+        /* M3.4e: shader loops + local arrays GPU vs CPU at 256x144. */
+        if (result == 0) {
+            const char *ldir = "tests/fixtures/we-shaderloop";
+            FbScene *ls = nullptr;
+            if (fb_win_scene_open((const uint8_t *)ldir, strlen(ldir), &ls, nullptr, 0) != 0 || !ls) {
+                result = -79;
+            } else {
+                if (fb_win_scene_gpu_prepare(ls, dev, ctx, nullptr, 0) != 0) {
+                    result = -79;
+                } else {
+                    fb_win_scene_set_time(ls, 0.0);
+                    if (fb_win_scene_gpu_draw(ls, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -80;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mA = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mA);
+                        if (FAILED(hr) || !mA.pData) {
+                            result = -80;
+                        } else {
+                            if (fb_win_scene_compose(ls, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -81;
+                            } else {
+                                size_t badA = 0;
+                                int mdA = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mA.pData), mA.RowPitch,
+                                                    cpu.data(), W, H, &badA, &mdA)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-shaderloop: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badA, W * H, mdA);
+                                    result = -82;
+                                } else {
+                                    /* pixels: center world (32,18)->(128,72) = (204,102,51);
+                                     * right-edge world (35,18)->(140,72) = (153,76,38). */
+                                    const uint8_t *gr =
+                                        reinterpret_cast<const uint8_t *>(mA.pData) + (size_t)72 * mA.RowPitch;
+                                    const uint8_t *crr = cpu.data() + (size_t)72 * (size_t)W * 4;
+                                    auto close_to = [](int v, int e) { return v >= e - 8 && v <= e + 8; };
+                                    auto ok = [&](int px, int R, int G, int B) {
+                                        return close_to(gr[px * 4 + 0], R) && close_to(gr[px * 4 + 1], G) &&
+                                               close_to(gr[px * 4 + 2], B) && close_to(crr[px * 4 + 2], R) &&
+                                               close_to(crr[px * 4 + 1], G) && close_to(crr[px * 4 + 0], B);
+                                    };
+                                    if (!ok(128, 204, 102, 51) || !ok(140, 153, 76, 38)) result = -83;
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(ls);
+                fb_win_scene_close(ls);
             }
         }
     } while (0);

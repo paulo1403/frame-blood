@@ -295,6 +295,9 @@ deferred (`docs/linux-status.md`).
   (push/pop/shift/reverse/indexOf/join/slice/map/filter/forEach), string methods
   (split/case/trim/substring/substr/slice/charAt/indexOf/replace/startsWith/endsWith),
   JSON.stringify/parse with nested objects; fixture we-es (-273..-276) + GPU compare (-74..-78).
+- **M3.4e shader loops + local arrays + casts (DONE, 0.55.0)**: for loops (init/cond/step),
+  local float/vecN arrays with indexed read/write, float()/int() casts; HLSL emitter + CPU
+  reference; fixture we-shaderloop (-277..-280) and GPU compare (-79..-83).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

@@ -111,6 +111,8 @@
  *     duration, delay, easing, onComplete/onCancelled and a stop handle.
  *   - M3.3j ES library: array methods (push/pop/map/filter/forEach/...), string methods
  *     (split/toUpperCase/substring/...), JSON.stringify/parse with plain objects.
+ *   - M3.4e shader loops/arrays: for loops, local fixed-size arrays, indexed reads/writes
+ *     and float()/int() scalar casts in the custom shader subset (HLSL + CPU reference).
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes

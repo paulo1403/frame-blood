@@ -210,6 +210,12 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 56: M3.4e shader loops + local arrays + casts (0.55.0)
+
+- [x] GLSL AST/parser/HLSL emitter/CPU evaluator for for loops, local arrays, indexed assignment, ++/--/compound steps, float()/int() casts.
+- [x] Fixture tools/make_shaderloop_fixture.ps1 + tests/fixtures/we-shaderloop selftest -277..-280; GPU-vs-CPU selftest -79..-83.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smokes; docs+version 0.55.0; commit+push+CI.
+
 ### Task 55: M3.3j SceneScript ES library (0.54.0)
 
 - [x] Array/string methods with lvalue writeback; JSON.stringify/parse (objects/arrays); strict JSON conversion for storage.
