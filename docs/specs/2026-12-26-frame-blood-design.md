@@ -75,7 +75,7 @@ Every invocation must exit zero; otherwise the error names the program and its s
 - **Linux X11 live host (`c/linux_desktop.cpp`, Linux only)**:
   - One override-redirect window per XRandR monitor (`XRRGetMonitors`, fallback single root-size monitor), `_NET_WM_WINDOW_TYPE_DESKTOP`, lowered; image cover-scaled bilinearly into `XImage` pixels packed from the visual's RGB masks, put into a `Pixmap` set as window background (repaints on Expose).
   - FFI: `fb_linux_desktop_create/count/present/pump/destroy`; Blood wrappers in `linux_host.blood` (namespace `frame_blood.linux_host`, service `Desktop`, `@target(os: "linux")`).
-  - X11 sessions only; Wayland is not supported yet. Playlist/multi-monitor loop in `main.blood` is shared shape with Windows (`live_host_linux`).
+  - X11 sessions only; Wayland is not supported yet. **Status: PAUSED** until real-session testing on Arch Linux (Ryoku); handoff and resume checklist in `docs/linux-status.md`. Playlist/multi-monitor loop in `main.blood` is shared shape with Windows (`live_host_linux`).
   - CI: Ubuntu installs `libx11-dev libxrandr-dev xvfb`; build links `X11` + `Xrandr`; Xvfb smoke test runs `live tests/fixtures/tiny.png` for 3s and expects timeout 124.
 - **Linux**: `apply` remains M0 (gsettings/plasma/swaybg/feh). Wayland live host planned later (layer-shell / compositor-specific).
 

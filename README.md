@@ -27,7 +27,7 @@ frame-blood live <image|folder> [--every SECONDS] [--shuffle]
   - KDE Plasma: `plasma-apply-wallpaperimage`
   - Sway: `swaybg`
   - X11 fallback: `feh --bg-fill`
-  - `live` (X11 sessions only): one override-redirect `_NET_WM_WINDOW_TYPE_DESKTOP` window per XRandR monitor, rendered with Xlib + `stb_image`; playlists and per-monitor rotation work the same as on Windows. Wayland sessions are not supported yet (`apply` falls back to the commands above).
+  - `live` (X11 sessions only): one override-redirect `_NET_WM_WINDOW_TYPE_DESKTOP` window per XRandR monitor, rendered with Xlib + `stb_image`; playlists and per-monitor rotation work the same as on Windows. **Status: paused** until testing on the Arch Linux (Ryoku) machine — see [docs/linux-status.md](docs/linux-status.md) for the handoff/resume checklist. Wayland sessions are not supported yet (`apply` falls back to the commands above).
 
 ## Build & test
 
@@ -48,7 +48,7 @@ CI runs check, VM tests and native builds on `ubuntu-latest` and `windows-latest
 
 - **M0 (done)**: CLI + static wallpaper on Windows & Linux, with tests.
 - **M1 (done, Windows)**: host window behind desktop icons (`frame-blood live <image>`) rendering a static image; DirectComposition path for Win11 24H2+/25H2. Linux live window still pending.
-- **M2 (in progress)**: done — playlists (`live <folder> --every N [--shuffle]`, `playlist.blood`), multi-monitor (one host window + swapchain per monitor, per-monitor cover fit, different image per monitor in rotation), Linux X11 live host (XRandR per-monitor desktop windows, CI build + Xvfb smoke test). Pending — animated/video wallpapers (mpv render API / Media Foundation / GStreamer), Wayland live host, pause on fullscreen/battery, config file.
+- **M2 (in progress)**: done — playlists (`live <folder> --every N [--shuffle]`, `playlist.blood`), multi-monitor (one host window + swapchain per monitor, per-monitor cover fit, different image per monitor in rotation), Linux X11 live host (XRandR per-monitor desktop windows, CI build + Xvfb smoke test; **paused** until verified on Arch/Ryoku, see `docs/linux-status.md`). Pending — animated/video wallpapers (mpv render API / Media Foundation / GStreamer), Wayland live host, pause on fullscreen/battery, config file.
 - **M3**: Wallpaper Engine scene compatibility, Live2D, web wallpapers (long term; only if Blood and the project grow enough).
 
 ## License
