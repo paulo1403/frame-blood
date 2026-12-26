@@ -270,8 +270,13 @@ deferred (`docs/linux-status.md`).
 - **M3.3g ES module imports WEMath/WEColor/WEVector (DONE, 0.47.0)**: import * as alias
   from built-in modules, module functions/constants, export let top-level; fixture we-modules
   (-240..-244); WEMath import in we-input hover GPU-vs-CPU compare.
-- **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
-  user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
+- **M3.4a custom shader subset (DONE, 0.48.0)**: clean-room GLSL-subset parser -> HLSL
+  emitter (D3DCompile pixel shader, cbuffer uniforms, texture2D) + CPU reference evaluator
+  for project-local effect `passes[].shader`; fixture we-glslfx (-245..-248) and GPU-vs-CPU
+  compare (-49..-53).
+- **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
+  dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
+  very large; current custom shader subset supports simple fragment post-effects only);
   SceneScript (embedded QuickJS; full JS/closure semantics, user/local module imports,
   scene-global scripts, engine.animate); puppet `.mdl`
   skinning; 3D models/lighting; audio reactivity (WASAPI loopback + FFT); MP4-in-TEX textures;

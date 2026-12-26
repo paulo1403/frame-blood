@@ -1,0 +1,1 @@
+{ "name": "fxone", "passes": [ { "shader": "shaders/fxone.frag", "blending": "normal" } ] }

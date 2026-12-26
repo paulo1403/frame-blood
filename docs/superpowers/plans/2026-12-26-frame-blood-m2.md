@@ -210,6 +210,13 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 49: M3.4a clean-room custom shader pass (0.48.0)
+
+- [x] GLSL-subset front-end (tokenizer/parser/AST), HLSL emitter, CPU reference evaluator; EffectKind::CustomShader detection/parse/uniforms.
+- [x] CPU compose path + GPU custom pixel shader (D3DCompile, cb_shader, custom_ps) in blur-target pipeline.
+- [x] Fixture tools/make_glslfx_fixture.ps1 + tests/fixtures/we-glslfx selftest -245..-248; GPU-vs-CPU selftest -49..-53.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smokes; docs+version 0.48.0; commit+push+CI.
+
 ### Task 48: M3.3g SceneScript modules WEMath/WEColor/WEVector (0.47.0)
 
 - [x] import parsing/binding, export var top-level, WEMath/WEColor/WEVector functions and constants.

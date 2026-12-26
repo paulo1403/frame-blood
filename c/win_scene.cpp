@@ -1845,7 +1845,7 @@ struct PropScript {
  * Built-in stock effect names recognised by path (effects/<kind>/effect.json) or by the
  * project-local effect definition/material text. Parameters are read from every pass's
  * constantshadervalues with the editor's ui_editor_properties_* uniforms. */
-enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20 };
+enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21 };
 
 constexpr double kBlurPxPerScale = 8.0;
 constexpr int kMaxBlurRadiusPx = 64;
@@ -1864,6 +1864,7 @@ struct ColorPost {
     double threshold = 0.5;
 };
 
+struct ShaderFx;
 struct LayerEffect {
     EffectKind kind = EffectKind::Tint;
     double r = 1.0, g = 1.0, b = 1.0;       /* Tint: color multiplier */
@@ -1900,6 +1901,8 @@ struct LayerEffect {
     double pixel_x = 1.0, pixel_y = 1.0;   /* Pixelate: block size = round(scale * 8) pixels */
     /* M3.3a chromatic aberration */
     double chroma_strength = 0.0;          /* radial R/B shift factor (0..0.5 of pixel distance) */
+    /* M3.4a clean-room custom post-effect shader (GLSL subset translated to HLSL + CPU eval) */
+    std::shared_ptr<ShaderFx> shader;
     /* M3.2b timelines on effect parameters (c0..) sampled at the scene clock */
     Timeline anim_color, anim_alpha, anim_brightness, anim_speed, anim_repeat, anim_blur;
     /* M3.2t timelines/scripts for the color effects */
@@ -5743,6 +5746,963 @@ static bool fb_load_json_vfs(const Vfs &vfs, const std::string &rel, Json &out) 
     return out.type == Json::Obj;
 }
 
+/* ---- M3.4a clean-room GLSL-subset front-end: AST -> HLSL emitter + CPU reference evaluator ----
+ * Subset: uniform sampler2D/float/vec2/vec3/vec4, varying vec2, void main(); statements:
+ * typed declarations, = and compound assignments, if/else, return; expressions: literals,
+ * identifiers, swizzles, constructors vec2/3/4, texture2D, arithmetic/comparisons/logical,
+ * ternary, and functions mix/clamp/dot/length/sin/cos/fract/floor/abs/min/max/pow/sqrt/
+ * smoothstep/step. Values are float N-vectors; scalars broadcast. No loops/arrays/matrices. */
+struct GlslTok {
+    enum Kind { Num, Id, Sym, End } kind = End;
+    double num = 0.0;
+    std::string s;
+};
+struct GlslExpr;
+struct GlslStmt;
+using GlslExprP = std::shared_ptr<GlslExpr>;
+using GlslStmtP = std::shared_ptr<GlslStmt>;
+struct GlslExpr {
+    enum Kind { Num, Ident, Call, Member, Unary, Binary, Ternary } kind = Num;
+    double num = 0.0;
+    std::string s;
+    std::vector<GlslExprP> args;
+};
+struct GlslStmt {
+    enum Kind { Decl, Assign, If, Return, Block } kind = Block;
+    std::string type, name, op;
+    GlslExprP expr;
+    std::vector<GlslStmtP> a, b;
+};
+struct GlslUniformDecl {
+    std::string type, name;
+    int comps = 1;
+};
+struct GlslProgram {
+    bool has_sampler = false;
+    std::string sampler_name;
+    std::vector<GlslUniformDecl> uniforms;
+    std::vector<std::pair<std::string, std::string>> varyings; /* (type, name) */
+    std::vector<GlslStmtP> body;
+};
+struct ShaderUniform {
+    std::string name;
+    int comps = 1;
+    float val[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+};
+struct ShaderFx {
+    bool valid = false;
+    std::string hlsl;
+    std::string sampler_name;
+    std::vector<ShaderUniform> uniforms;
+    std::shared_ptr<GlslProgram> prog;
+};
+
+static int glsl_type_comps(const std::string &t) {
+    if (t == "float" || t == "int" || t == "bool") return 1;
+    if (t == "vec2") return 2;
+    if (t == "vec3") return 3;
+    if (t == "vec4") return 4;
+    return -1;
+}
+static std::string glsl_hlsl_type(const std::string &t) {
+    if (t == "vec2") return "float2";
+    if (t == "vec3") return "float3";
+    if (t == "vec4") return "float4";
+    return t;
+}
+
+static bool glsl_tokenize(const std::string &src, std::vector<GlslTok> &out, std::string &err) {
+    size_t i = 0, n = src.size();
+    while (i < n) {
+        unsigned char c = (unsigned char)src[i];
+        if (std::isspace(c)) {
+            i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < n && src[i + 1] == '/') {
+            while (i < n && src[i] != '\n') i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < n && src[i + 1] == '*') {
+            size_t e = src.find("*/", i + 2);
+            if (e == std::string::npos) {
+                err = "unterminated comment";
+                return false;
+            }
+            i = e + 2;
+            continue;
+        }
+        if (c == '#') {
+            while (i < n && src[i] != '\n') i++;
+            continue;
+        }
+        if (std::isdigit(c) || (c == '.' && i + 1 < n && std::isdigit((unsigned char)src[i + 1]))) {
+            const char *st = src.c_str() + i;
+            char *en = nullptr;
+            double v = std::strtod(st, &en);
+            if (en == st) {
+                err = "bad number";
+                return false;
+            }
+            GlslTok t;
+            t.kind = GlslTok::Num;
+            t.num = v;
+            out.push_back(t);
+            i = (size_t)(en - src.c_str());
+            continue;
+        }
+        if (std::isalpha(c) || c == '_') {
+            size_t st = i++;
+            while (i < n && (std::isalnum((unsigned char)src[i]) || src[i] == '_')) i++;
+            GlslTok t;
+            t.kind = GlslTok::Id;
+            t.s = src.substr(st, i - st);
+            out.push_back(t);
+            continue;
+        }
+        static const char *two[] = {"<=", ">=", "==", "!=", "&&", "||", "+=", "-=", "*=", "/=", nullptr};
+        bool matched = false;
+        for (int k = 0; two[k]; k++) {
+            if (src.compare(i, 2, two[k]) == 0) {
+                GlslTok t;
+                t.kind = GlslTok::Sym;
+                t.s = two[k];
+                out.push_back(t);
+                i += 2;
+                matched = true;
+                break;
+            }
+        }
+        if (matched) continue;
+        static const std::string singles = "+-*/(){}[],;.=<>!?:";
+        if (singles.find((char)c) != std::string::npos) {
+            GlslTok t;
+            t.kind = GlslTok::Sym;
+            t.s = std::string(1, (char)c);
+            out.push_back(t);
+            i++;
+            continue;
+        }
+        err = std::string("unexpected character '") + (char)c + "'";
+        return false;
+    }
+    GlslTok e;
+    e.kind = GlslTok::End;
+    out.push_back(e);
+    return true;
+}
+
+struct GlslParser {
+    const std::vector<GlslTok> *toks = nullptr;
+    size_t pos = 0;
+    std::string err;
+    const GlslTok &cur() const { return (*toks)[std::min(pos, toks->size() - 1)]; }
+    const GlslTok &pk(size_t k) const { return (*toks)[std::min(pos + k, toks->size() - 1)]; }
+    bool is_sym(const char *s) const { return cur().kind == GlslTok::Sym && cur().s == s; }
+    bool is_id(const char *s) const { return cur().kind == GlslTok::Id && cur().s == s; }
+    bool eat(const char *s) {
+        if (is_sym(s)) {
+            pos++;
+            return true;
+        }
+        return false;
+    }
+    bool expect(const char *s) {
+        if (eat(s)) return true;
+        err = std::string("expected '") + s + "'";
+        return false;
+    }
+    GlslExprP mk(GlslExpr::Kind k) {
+        auto e = std::make_shared<GlslExpr>();
+        e->kind = k;
+        return e;
+    }
+    GlslExprP parse_primary() {
+        if (cur().kind == GlslTok::Num) {
+            auto e = mk(GlslExpr::Num);
+            e->num = cur().num;
+            pos++;
+            return e;
+        }
+        if (cur().kind == GlslTok::Id) {
+            std::string name = cur().s;
+            pos++;
+            if (eat("(")) {
+                auto e = mk(GlslExpr::Call);
+                e->s = name;
+                if (!eat(")")) {
+                    while (err.empty()) {
+                        e->args.push_back(parse_ternary());
+                        if (!err.empty()) return e;
+                        if (eat(",")) continue;
+                        if (expect(")")) break;
+                        return e;
+                    }
+                }
+                return e;
+            }
+            auto e = mk(GlslExpr::Ident);
+            e->s = name;
+            return e;
+        }
+        if (eat("(")) {
+            auto e = parse_ternary();
+            expect(")");
+            return e;
+        }
+        err = "unexpected token in shader expression";
+        return mk(GlslExpr::Num);
+    }
+    GlslExprP parse_postfix() {
+        auto e = parse_primary();
+        while (err.empty() && eat(".")) {
+            if (cur().kind != GlslTok::Id) {
+                err = "expected swizzle after '.'";
+                return e;
+            }
+            auto m = mk(GlslExpr::Member);
+            m->s = cur().s;
+            pos++;
+            m->args.push_back(e);
+            e = m;
+        }
+        return e;
+    }
+    GlslExprP parse_unary() {
+        if (is_sym("-") || is_sym("!")) {
+            auto e = mk(GlslExpr::Unary);
+            e->s = cur().s;
+            pos++;
+            e->args.push_back(parse_unary());
+            return e;
+        }
+        return parse_postfix();
+    }
+    GlslExprP parse_mul() {
+        auto e = parse_unary();
+        while (err.empty() && (is_sym("*") || is_sym("/"))) {
+            auto b = mk(GlslExpr::Binary);
+            b->s = cur().s;
+            pos++;
+            b->args.push_back(e);
+            b->args.push_back(parse_unary());
+            e = b;
+        }
+        return e;
+    }
+    GlslExprP parse_add() {
+        auto e = parse_mul();
+        while (err.empty() && (is_sym("+") || is_sym("-"))) {
+            auto b = mk(GlslExpr::Binary);
+            b->s = cur().s;
+            pos++;
+            b->args.push_back(e);
+            b->args.push_back(parse_mul());
+            e = b;
+        }
+        return e;
+    }
+    GlslExprP parse_rel() {
+        auto e = parse_add();
+        while (err.empty() && (is_sym("<") || is_sym(">") || is_sym("<=") || is_sym(">="))) {
+            auto b = mk(GlslExpr::Binary);
+            b->s = cur().s;
+            pos++;
+            b->args.push_back(e);
+            b->args.push_back(parse_add());
+            e = b;
+        }
+        return e;
+    }
+    GlslExprP parse_eq() {
+        auto e = parse_rel();
+        while (err.empty() && (is_sym("==") || is_sym("!="))) {
+            auto b = mk(GlslExpr::Binary);
+            b->s = cur().s;
+            pos++;
+            b->args.push_back(e);
+            b->args.push_back(parse_rel());
+            e = b;
+        }
+        return e;
+    }
+    GlslExprP parse_and() {
+        auto e = parse_eq();
+        while (err.empty() && is_sym("&&")) {
+            auto b = mk(GlslExpr::Binary);
+            b->s = "&&";
+            pos++;
+            b->args.push_back(e);
+            b->args.push_back(parse_eq());
+            e = b;
+        }
+        return e;
+    }
+    GlslExprP parse_or() {
+        auto e = parse_and();
+        while (err.empty() && is_sym("||")) {
+            auto b = mk(GlslExpr::Binary);
+            b->s = "||";
+            pos++;
+            b->args.push_back(e);
+            b->args.push_back(parse_and());
+            e = b;
+        }
+        return e;
+    }
+    GlslExprP parse_ternary() {
+        auto e = parse_or();
+        if (err.empty() && eat("?")) {
+            auto t = mk(GlslExpr::Ternary);
+            t->args.push_back(e);
+            t->args.push_back(parse_ternary());
+            if (!expect(":")) return t;
+            t->args.push_back(parse_ternary());
+            return t;
+        }
+        return e;
+    }
+    std::vector<GlslStmtP> parse_block() {
+        std::vector<GlslStmtP> out;
+        if (!expect("{")) return out;
+        while (err.empty() && !is_sym("}") && cur().kind != GlslTok::End) {
+            auto st = parse_stmt();
+            if (st) out.push_back(st);
+            if (!err.empty()) return out;
+        }
+        expect("}");
+        return out;
+    }
+    GlslStmtP parse_stmt() {
+        if (is_sym("{")) {
+            auto b = std::make_shared<GlslStmt>();
+            b->kind = GlslStmt::Block;
+            b->a = parse_block();
+            return b;
+        }
+        if (is_id("if")) {
+            pos++;
+            auto st = std::make_shared<GlslStmt>();
+            st->kind = GlslStmt::If;
+            if (!expect("(")) return st;
+            st->expr = parse_ternary();
+            if (!expect(")")) return st;
+            st->a.push_back(parse_stmt());
+            if (is_id("else")) {
+                pos++;
+                st->b.push_back(parse_stmt());
+            }
+            return st;
+        }
+        if (is_id("return")) {
+            pos++;
+            auto st = std::make_shared<GlslStmt>();
+            st->kind = GlslStmt::Return;
+            if (!is_sym(";")) st->expr = parse_ternary();
+            expect(";");
+            return st;
+        }
+        if (cur().kind == GlslTok::Id && pk(1).kind == GlslTok::Id && glsl_type_comps(cur().s) >= 0) {
+            auto st = std::make_shared<GlslStmt>();
+            st->kind = GlslStmt::Decl;
+            st->type = cur().s;
+            st->name = pk(1).s;
+            pos += 2;
+            if (eat("=")) {
+                st->expr = parse_ternary();
+            }
+            if (!expect(";")) return st;
+            return st;
+        }
+        if (cur().kind == GlslTok::Id && pk(1).kind == GlslTok::Sym &&
+            (pk(1).s == "=" || pk(1).s == "+=" || pk(1).s == "-=" || pk(1).s == "*=" || pk(1).s == "/=")) {
+            auto st = std::make_shared<GlslStmt>();
+            st->kind = GlslStmt::Assign;
+            st->name = cur().s;
+            st->op = pk(1).s;
+            pos += 2;
+            st->expr = parse_ternary();
+            if (!expect(";")) return st;
+            return st;
+        }
+        err = "unsupported statement in shader";
+        return nullptr;
+    }
+};
+
+static bool glsl_parse(const std::string &src, GlslProgram &prog, std::string &err) {
+    std::vector<GlslTok> toks;
+    if (!glsl_tokenize(src, toks, err)) return false;
+    GlslParser p;
+    p.toks = &toks;
+    while (p.err.empty() && p.cur().kind != GlslTok::End) {
+        if (p.eat(";")) continue;
+        if (p.is_id("precision")) {
+            while (!p.is_sym(";") && p.cur().kind != GlslTok::End) p.pos++;
+            p.eat(";");
+            continue;
+        }
+        if (p.is_id("uniform")) {
+            p.pos++;
+            if (p.cur().kind != GlslTok::Id) {
+                err = "expected uniform type";
+                return false;
+            }
+            const std::string type = p.cur().s;
+            p.pos++;
+            if (p.cur().kind != GlslTok::Id) {
+                err = "expected uniform name";
+                return false;
+            }
+            const std::string name = p.cur().s;
+            p.pos++;
+            if (type == "sampler2D") {
+                prog.has_sampler = true;
+                prog.sampler_name = name;
+            } else {
+                const int comps = glsl_type_comps(type);
+                if (comps < 0 || comps == 1 && (type == "int" || type == "bool")) {
+                    if (comps < 0) {
+                        err = "unsupported uniform type '" + type + "'";
+                        return false;
+                    }
+                }
+                GlslUniformDecl u;
+                u.type = type;
+                u.name = name;
+                u.comps = comps;
+                prog.uniforms.push_back(u);
+            }
+            if (!p.expect(";")) break;
+            continue;
+        }
+        if (p.is_id("varying")) {
+            p.pos++;
+            const std::string type = p.cur().kind == GlslTok::Id ? p.cur().s : std::string();
+            p.pos++;
+            if (type != "vec2" || p.cur().kind != GlslTok::Id) {
+                err = "only 'varying vec2 <name>;' is supported";
+                return false;
+            }
+            prog.varyings.push_back({type, p.cur().s});
+            p.pos++;
+            if (!p.expect(";")) break;
+            continue;
+        }
+        if (p.is_id("void")) {
+            p.pos++;
+            if (!p.is_id("main")) {
+                err = "expected main()";
+                return false;
+            }
+            p.pos++;
+            if (!p.expect("(") || !p.expect(")")) break;
+            prog.body = p.parse_block();
+            if (!p.err.empty()) {
+                err = p.err;
+                return false;
+            }
+            continue;
+        }
+        err = "unsupported top-level shader token '" + p.cur().s + "'";
+        return false;
+    }
+    if (!p.err.empty()) {
+        err = p.err;
+        return false;
+    }
+    return true;
+}
+
+static void glsl_emit_expr(const GlslExpr &e, std::string &out) {
+    switch (e.kind) {
+    case GlslExpr::Num: {
+        char b[48];
+        snprintf(b, sizeof(b), "%.9g", e.num);
+        out += b;
+        if (!strchr(b, '.') && !strchr(b, 'e') && !strchr(b, 'E')) out += ".0";
+        break;
+    }
+    case GlslExpr::Ident: out += (e.s == "gl_FragColor" ? "fb_out" : e.s); break;
+    case GlslExpr::Member:
+        glsl_emit_expr(*e.args[0], out);
+        out += '.';
+        out += e.s;
+        break;
+    case GlslExpr::Unary:
+        out += e.s;
+        out += '(';
+        glsl_emit_expr(*e.args[0], out);
+        out += ')';
+        break;
+    case GlslExpr::Binary:
+        out += '(';
+        glsl_emit_expr(*e.args[0], out);
+        out += ' ';
+        out += e.s;
+        out += ' ';
+        glsl_emit_expr(*e.args[1], out);
+        out += ')';
+        break;
+    case GlslExpr::Ternary:
+        out += '(';
+        glsl_emit_expr(*e.args[0], out);
+        out += " ? ";
+        glsl_emit_expr(*e.args[1], out);
+        out += " : ";
+        glsl_emit_expr(*e.args[2], out);
+        out += ')';
+        break;
+    case GlslExpr::Call: {
+        if (e.s == "texture2D" && e.args.size() >= 2 && e.args[0]->kind == GlslExpr::Ident) {
+            out += e.args[0]->s;
+            out += ".Sample(smp0, ";
+            glsl_emit_expr(*e.args[1], out);
+            out += ')';
+            break;
+        }
+        if ((e.s == "vec2" || e.s == "vec3" || e.s == "vec4") && e.args.size() == 1) {
+            /* GLSL vecN(scalar) splat: HLSL vector constructors reject a single scalar, but a
+             * vector cast replicates it (and is identity for vecN(vecN)). */
+            const char *ht = e.s == "vec2" ? "float2" : e.s == "vec3" ? "float3" : "float4";
+            out += "((";
+            out += ht;
+            out += ")(";
+            glsl_emit_expr(*e.args[0], out);
+            out += "))";
+            break;
+        }
+        std::string name = e.s;
+        if (name == "vec2") name = "float2";
+        else if (name == "vec3") name = "float3";
+        else if (name == "vec4") name = "float4";
+        else if (name == "mix") name = "lerp";
+        else if (name == "fract") name = "frac";
+        out += name;
+        out += '(';
+        for (size_t i = 0; i < e.args.size(); i++) {
+            if (i) out += ", ";
+            glsl_emit_expr(*e.args[i], out);
+        }
+        out += ')';
+        break;
+    }
+    }
+}
+
+static void glsl_emit_stmt(const GlslStmt &st, std::string &out, const std::string &ind) {
+    switch (st.kind) {
+    case GlslStmt::Decl:
+        out += ind + glsl_hlsl_type(st.type) + " " + st.name;
+        if (st.expr) {
+            out += " = ";
+            glsl_emit_expr(*st.expr, out);
+        }
+        out += ";\n";
+        break;
+    case GlslStmt::Assign:
+        out += ind + (st.name == "gl_FragColor" ? "fb_out" : st.name) + " " + st.op + " ";
+        glsl_emit_expr(*st.expr, out);
+        out += ";\n";
+        break;
+    case GlslStmt::Return:
+        out += ind + "return ";
+        if (st.expr) glsl_emit_expr(*st.expr, out);
+        else out += "fb_out";
+        out += ";\n";
+        break;
+    case GlslStmt::If: {
+        out += ind + "if (";
+        glsl_emit_expr(*st.expr, out);
+        out += ") {\n";
+        for (const auto &s : st.a) glsl_emit_stmt(*s, out, ind + "    ");
+        out += ind + "}";
+        if (!st.b.empty()) {
+            out += " else {\n";
+            for (const auto &s : st.b) glsl_emit_stmt(*s, out, ind + "    ");
+            out += ind + "}";
+        }
+        out += "\n";
+        break;
+    }
+    case GlslStmt::Block:
+        out += ind + "{\n";
+        for (const auto &s : st.a) glsl_emit_stmt(*s, out, ind + "    ");
+        out += ind + "}\n";
+        break;
+    }
+}
+
+static bool glsl_compile_shaderfx(const std::string &src, ShaderFx &fx, std::string &err) {
+    GlslProgram prog;
+    if (!glsl_parse(src, prog, err)) return false;
+    if (!prog.has_sampler) {
+        err = "missing uniform sampler2D";
+        return false;
+    }
+    if (prog.body.empty()) {
+        err = "missing void main()";
+        return false;
+    }
+    ShaderFx out;
+    out.sampler_name = prog.sampler_name;
+    for (const auto &u : prog.uniforms) {
+        ShaderUniform su;
+        su.name = u.name;
+        su.comps = u.comps;
+        out.uniforms.push_back(su);
+    }
+    std::string h;
+    h += "cbuffer ShaderParams : register(b0) {\n";
+    for (size_t i = 0; i < out.uniforms.size(); i++) h += "    float4 shu" + std::to_string(i) + ";\n";
+    h += "};\n";
+    h += "Texture2D " + out.sampler_name + " : register(t0);\n";
+    h += "SamplerState smp0 : register(s0);\n";
+    h += "struct PSIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 col : COLOR0; };\n";
+    h += "float4 main(PSIn i) : SV_Target {\n";
+    for (const auto &v : prog.varyings) h += "    float2 " + v.second + " = i.uv;\n";
+    for (size_t i = 0; i < out.uniforms.size(); i++) {
+        const ShaderUniform &u = out.uniforms[i];
+        const char *sw = u.comps == 1 ? ".x" : u.comps == 2 ? ".xy" : u.comps == 3 ? ".xyz" : "";
+        const std::string type = u.comps == 1 ? "float" : u.comps == 2 ? "float2" : u.comps == 3 ? "float3" : "float4";
+        h += "    " + type + " " + u.name + " = shu" + std::to_string(i) + sw + ";\n";
+    }
+    h += "    float4 fb_out = float4(0.0, 0.0, 0.0, 0.0);\n";
+    for (const auto &st : prog.body) glsl_emit_stmt(*st, h, "    ");
+    h += "    return fb_out;\n}\n";
+    out.hlsl = h;
+    out.prog = std::make_shared<GlslProgram>(std::move(prog));
+    out.valid = true;
+    fx = std::move(out);
+    return true;
+}
+
+/* ---- CPU reference evaluator ---- */
+struct GlslVal {
+    float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    int n = 1;
+};
+static GlslVal glsl_vnum(float x) {
+    GlslVal r;
+    r.v[0] = x;
+    r.n = 1;
+    return r;
+}
+static float glsl_comp(const GlslVal &a, int i) { return a.n == 1 ? a.v[0] : a.v[i < a.n ? i : a.n - 1]; }
+static bool glsl_truthy(const GlslVal &a) { return a.v[0] != 0.0f; }
+static GlslVal glsl_binary(const GlslVal &a, const GlslVal &b, const std::string &op) {
+    if (op == "&&") return glsl_vnum((glsl_truthy(a) && glsl_truthy(b)) ? 1.0f : 0.0f);
+    if (op == "||") return glsl_vnum((glsl_truthy(a) || glsl_truthy(b)) ? 1.0f : 0.0f);
+    if (op == "==") return glsl_vnum(a.v[0] == b.v[0] ? 1.0f : 0.0f);
+    if (op == "!=") return glsl_vnum(a.v[0] != b.v[0] ? 1.0f : 0.0f);
+    if (op == "<") return glsl_vnum(a.v[0] < b.v[0] ? 1.0f : 0.0f);
+    if (op == ">") return glsl_vnum(a.v[0] > b.v[0] ? 1.0f : 0.0f);
+    if (op == "<=") return glsl_vnum(a.v[0] <= b.v[0] ? 1.0f : 0.0f);
+    if (op == ">=") return glsl_vnum(a.v[0] >= b.v[0] ? 1.0f : 0.0f);
+    GlslVal r;
+    r.n = std::max(a.n, b.n);
+    for (int i = 0; i < r.n; i++) {
+        const float x = glsl_comp(a, i), y = glsl_comp(b, i);
+        if (op == "+") r.v[i] = x + y;
+        else if (op == "-") r.v[i] = x - y;
+        else if (op == "*") r.v[i] = x * y;
+        else if (op == "/") r.v[i] = y != 0.0f ? x / y : 0.0f;
+        else r.v[i] = 0.0f;
+    }
+    return r;
+}
+static GlslVal glsl_swizzle(const GlslVal &a, const std::string &sw, bool &ok) {
+    GlslVal r;
+    r.n = (int)sw.size();
+    ok = r.n >= 1 && r.n <= 4;
+    for (size_t i = 0; i < sw.size() && i < 4; i++) {
+        int idx = -1;
+        switch (sw[i]) {
+        case 'x': case 'r': idx = 0; break;
+        case 'y': case 'g': idx = 1; break;
+        case 'z': case 'b': idx = 2; break;
+        case 'w': case 'a': idx = 3; break;
+        default: ok = false; idx = 0; break;
+        }
+        if (idx < 0 || idx >= a.n) ok = false;
+        r.v[i] = idx >= 0 && idx < a.n ? a.v[idx] : 0.0f;
+    }
+    return r;
+}
+static GlslVal glsl_construct(int n, const std::vector<GlslVal> &args) {
+    GlslVal r;
+    r.n = n;
+    if (args.size() == 1 && args[0].n == 1) {
+        for (int i = 0; i < n; i++) r.v[i] = args[0].v[0];
+        return r;
+    }
+    int k = 0;
+    for (const GlslVal &a : args)
+        for (int i = 0; i < a.n && k < n; i++) r.v[k++] = a.v[i];
+    for (int i = k; i < n; i++) r.v[i] = k > 0 ? r.v[k - 1] : 0.0f;
+    return r;
+}
+struct GlslEvalEnv {
+    std::map<std::string, GlslVal> vars;
+    const float *tex = nullptr;
+    int w = 0, h = 0;
+};
+static GlslVal glsl_sample_tex(const float *tex, int w, int h, float u, float v) {
+    GlslVal r;
+    r.n = 4;
+    if (!tex || w <= 0 || h <= 0) return r;
+    const float x = std::clamp(u * (float)w - 0.5f, 0.0f, (float)(w - 1));
+    const float y = std::clamp(v * (float)h - 0.5f, 0.0f, (float)(h - 1));
+    const int x0 = (int)std::floor(x), y0 = (int)std::floor(y);
+    const int x1 = std::min(x0 + 1, w - 1), y1 = std::min(y0 + 1, h - 1);
+    const float fx = x - (float)x0, fy = y - (float)y0;
+    for (int c = 0; c < 4; c++) {
+        const float a = tex[((size_t)y0 * w + x0) * 4 + c] * (1 - fx) + tex[((size_t)y0 * w + x1) * 4 + c] * fx;
+        const float b = tex[((size_t)y1 * w + x0) * 4 + c] * (1 - fx) + tex[((size_t)y1 * w + x1) * 4 + c] * fx;
+        r.v[c] = a * (1 - fy) + b * fy;
+    }
+    return r;
+}
+static bool glsl_eval_expr(const GlslExpr &e, GlslEvalEnv &env, GlslVal &out);
+static bool glsl_eval_stmts(const std::vector<GlslStmtP> &stmts, GlslEvalEnv &env, bool &returned, GlslVal &ret) {
+    for (const auto &sp : stmts) {
+        const GlslStmt &st = *sp;
+        if (st.kind == GlslStmt::Decl) {
+            GlslVal v;
+            if (st.expr) {
+                if (!glsl_eval_expr(*st.expr, env, v)) return false;
+            }
+            const int n = glsl_type_comps(st.type);
+            if (n > 0 && v.n != n) {
+                v = glsl_construct(n, {v});
+            }
+            env.vars[st.name] = v;
+        } else if (st.kind == GlslStmt::Assign) {
+            GlslVal rhs;
+            if (!glsl_eval_expr(*st.expr, env, rhs)) return false;
+            if (st.op != "=") {
+                auto it = env.vars.find(st.name);
+                GlslVal old = it == env.vars.end() ? GlslVal() : it->second;
+                rhs = glsl_binary(old, rhs, st.op.substr(0, 1));
+            }
+            env.vars[st.name] = rhs;
+        } else if (st.kind == GlslStmt::If) {
+            GlslVal c;
+            if (!glsl_eval_expr(*st.expr, env, c)) return false;
+            if (glsl_truthy(c)) {
+                if (!glsl_eval_stmts(st.a, env, returned, ret)) return false;
+            } else if (!st.b.empty()) {
+                if (!glsl_eval_stmts(st.b, env, returned, ret)) return false;
+            }
+        } else if (st.kind == GlslStmt::Return) {
+            if (st.expr) {
+                if (!glsl_eval_expr(*st.expr, env, ret)) return false;
+            } else {
+                auto it = env.vars.find("gl_FragColor");
+                ret = it != env.vars.end() ? it->second : GlslVal();
+            }
+            returned = true;
+            return true;
+        } else if (st.kind == GlslStmt::Block) {
+            if (!glsl_eval_stmts(st.a, env, returned, ret)) return false;
+        }
+        if (returned) return true;
+    }
+    return true;
+}
+static bool glsl_eval_expr(const GlslExpr &e, GlslEvalEnv &env, GlslVal &out) {
+    switch (e.kind) {
+    case GlslExpr::Num: out = glsl_vnum((float)e.num); return true;
+    case GlslExpr::Ident: {
+        auto it = env.vars.find(e.s);
+        if (it == env.vars.end()) return false;
+        out = it->second;
+        return true;
+    }
+    case GlslExpr::Member: {
+        GlslVal b;
+        if (!glsl_eval_expr(*e.args[0], env, b)) return false;
+        bool ok = false;
+        out = glsl_swizzle(b, e.s, ok);
+        return ok;
+    }
+    case GlslExpr::Unary: {
+        GlslVal a;
+        if (!glsl_eval_expr(*e.args[0], env, a)) return false;
+        if (e.s == "!") {
+            out = glsl_vnum(glsl_truthy(a) ? 0.0f : 1.0f);
+        } else {
+            out = a;
+            for (int i = 0; i < out.n; i++) out.v[i] = -out.v[i];
+        }
+        return true;
+    }
+    case GlslExpr::Binary: {
+        GlslVal a, b;
+        if (!glsl_eval_expr(*e.args[0], env, a) || !glsl_eval_expr(*e.args[1], env, b)) return false;
+        out = glsl_binary(a, b, e.s);
+        return true;
+    }
+    case GlslExpr::Ternary: {
+        GlslVal c, a, b;
+        if (!glsl_eval_expr(*e.args[0], env, c)) return false;
+        if (glsl_truthy(c)) {
+            if (!glsl_eval_expr(*e.args[1], env, a)) return false;
+            out = a;
+        } else {
+            if (!glsl_eval_expr(*e.args[2], env, b)) return false;
+            out = b;
+        }
+        return true;
+    }
+    case GlslExpr::Call: {
+        if (e.s == "vec2" || e.s == "vec3" || e.s == "vec4") {
+            std::vector<GlslVal> args;
+            for (const auto &a : e.args) {
+                GlslVal v;
+                if (!glsl_eval_expr(*a, env, v)) return false;
+                args.push_back(v);
+            }
+            out = glsl_construct(e.s == "vec2" ? 2 : e.s == "vec3" ? 3 : 4, args);
+            return true;
+        }
+        if (e.s == "texture2D") {
+            if (e.args.size() < 2) return false;
+            GlslVal uv;
+            if (!glsl_eval_expr(*e.args[1], env, uv)) return false;
+            out = glsl_sample_tex(env.tex, env.w, env.h, uv.v[0], uv.n > 1 ? uv.v[1] : 0.0f);
+            return true;
+        }
+        std::vector<GlslVal> a;
+        for (const auto &arg : e.args) {
+            GlslVal v;
+            if (!glsl_eval_expr(*arg, env, v)) return false;
+            a.push_back(v);
+        }
+        auto unary = [&](float (*fn)(float)) -> bool {
+            if (a.empty()) return false;
+            out = a[0];
+            for (int i = 0; i < out.n; i++) out.v[i] = fn(out.v[i]);
+            return true;
+        };
+        if (e.s == "abs") return unary([](float x) { return std::fabs(x); });
+        if (e.s == "floor") return unary([](float x) { return std::floor(x); });
+        if (e.s == "fract") return unary([](float x) { return x - std::floor(x); });
+        if (e.s == "sin") return unary([](float x) { return std::sin(x); });
+        if (e.s == "cos") return unary([](float x) { return std::cos(x); });
+        if (e.s == "sqrt") return unary([](float x) { return x > 0.0f ? std::sqrt(x) : 0.0f; });
+        if (e.s == "length" && a.size() >= 1) {
+            float s = 0.0f;
+            for (int i = 0; i < a[0].n; i++) s += a[0].v[i] * a[0].v[i];
+            out = glsl_vnum(std::sqrt(s));
+            return true;
+        }
+        if (e.s == "dot" && a.size() >= 2) {
+            const int n = std::min(a[0].n, a[1].n);
+            float s = 0.0f;
+            for (int i = 0; i < n; i++) s += a[0].v[i] * a[1].v[i];
+            out = glsl_vnum(s);
+            return true;
+        }
+        if (e.s == "mix" && a.size() >= 3) {
+            out.n = std::max(a[0].n, std::max(a[1].n, a[2].n));
+            for (int i = 0; i < out.n; i++) {
+                const float x = glsl_comp(a[0], i), y = glsl_comp(a[1], i), t = glsl_comp(a[2], i);
+                out.v[i] = x + (y - x) * t;
+            }
+            return true;
+        }
+        if (e.s == "clamp" && a.size() >= 3) {
+            out.n = std::max(a[0].n, std::max(a[1].n, a[2].n));
+            for (int i = 0; i < out.n; i++)
+                out.v[i] = std::clamp(glsl_comp(a[0], i), glsl_comp(a[1], i), glsl_comp(a[2], i));
+            return true;
+        }
+        if ((e.s == "min" || e.s == "max") && a.size() >= 2) {
+            out.n = std::max(a[0].n, a[1].n);
+            for (int i = 0; i < out.n; i++) {
+                const float x = glsl_comp(a[0], i), y = glsl_comp(a[1], i);
+                out.v[i] = e.s == "min" ? std::min(x, y) : std::max(x, y);
+            }
+            return true;
+        }
+        if ((e.s == "pow" || e.s == "step" || e.s == "smoothstep") && e.args.size() >= 1) {
+            if (e.s == "pow" && a.size() >= 2) {
+                out.n = std::max(a[0].n, a[1].n);
+                for (int i = 0; i < out.n; i++) out.v[i] = std::pow(glsl_comp(a[0], i), glsl_comp(a[1], i));
+                return true;
+            }
+            if (e.s == "step" && a.size() >= 2) {
+                out.n = std::max(a[0].n, a[1].n);
+                for (int i = 0; i < out.n; i++) out.v[i] = glsl_comp(a[1], i) < glsl_comp(a[0], i) ? 0.0f : 1.0f;
+                return true;
+            }
+            if (e.s == "smoothstep" && a.size() >= 3) {
+                out.n = std::max(a[0].n, std::max(a[1].n, a[2].n));
+                for (int i = 0; i < out.n; i++) {
+                    const float x = glsl_comp(a[0], i), y = glsl_comp(a[1], i), z = glsl_comp(a[2], i);
+                    float t;
+                    if (std::fabs(y - x) < 1e-8f) t = z >= y ? 1.0f : 0.0f;
+                    else t = std::clamp((z - x) / (y - x), 0.0f, 1.0f);
+                    out.v[i] = t * t * (3.0f - 2.0f * t);
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+    }
+    return false;
+}
+
+/* Applies the CPU reference evaluator pixel-by-pixel (UV = pixel centre, clamp-to-edge bilinear
+ * source sampling, RGBA output clamped to [0,1] like the UNORM GPU target). */
+static void fb_shaderfx_apply_cpu(const float *src, float *dst, int w, int h, const ShaderFx &fx,
+                                  const std::vector<ShaderUniform> *uniform_values = nullptr) {
+    if (!fx.valid || !fx.prog || w <= 0 || h <= 0) {
+        memcpy(dst, src, (size_t)w * (size_t)h * 4 * sizeof(float));
+        return;
+    }
+    const std::vector<ShaderUniform> &uvals = uniform_values ? *uniform_values : fx.uniforms;
+    GlslEvalEnv env;
+    env.tex = src;
+    env.w = w;
+    env.h = h;
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            env.vars.clear();
+            for (size_t ui = 0; ui < uvals.size(); ui++) {
+                const ShaderUniform &u = uvals[ui];
+                GlslVal v;
+                v.n = std::max(1, std::min(4, u.comps));
+                for (int c = 0; c < 4; c++) v.v[c] = u.val[c];
+                env.vars[u.name] = v;
+            }
+            const float pu = ((float)x + 0.5f) / (float)w, pv = ((float)y + 0.5f) / (float)h;
+            for (const auto &vr : fx.prog->varyings) {
+                GlslVal uv;
+                uv.n = 2;
+                uv.v[0] = pu;
+                uv.v[1] = pv;
+                env.vars[vr.second] = uv;
+            }
+            GlslVal outval;
+            outval.n = 4;
+            env.vars["gl_FragColor"] = outval;
+            bool returned = false;
+            GlslVal ret;
+            if (!glsl_eval_stmts(fx.prog->body, env, returned, ret)) {
+                /* unsupported construct at runtime: leave the source pixel unchanged */
+                for (int c = 0; c < 4; c++) dst[((size_t)y * (size_t)w + (size_t)x) * 4 + c] = src[((size_t)y * (size_t)w + (size_t)x) * 4 + c];
+                continue;
+            }
+            if (!returned && env.vars.count("gl_FragColor")) outval = env.vars["gl_FragColor"];
+            float *d = dst + ((size_t)y * (size_t)w + (size_t)x) * 4;
+            for (int c = 0; c < 4; c++) d[c] = std::clamp(glsl_comp(outval, c), 0.0f, 1.0f);
+        }
+    }
+}
+
 static int fb_detect_effect_kind(const std::string &file, const Vfs &vfs) {
     int k = fb_effect_kind_token(file);
     if (k >= 0) return k;
@@ -5768,6 +6728,14 @@ static int fb_detect_effect_kind(const std::string &file, const Vfs &vfs) {
                         k = fb_effect_kind_token(mat);
                         if (k >= 0) return k;
                     }
+            }
+            std::string sh;
+            if (p.get("shader") && fb_json_str(p.get("shader"), sh) && !sh.empty()) {
+                std::string ls;
+                for (char ch : sh) ls.push_back((char)std::tolower((unsigned char)ch));
+                if ((ls.size() >= 5 && ls.compare(ls.size() - 5, 5, ".frag") == 0) ||
+                    (ls.size() >= 5 && ls.compare(ls.size() - 5, 5, ".glsl") == 0))
+                    return (int)EffectKind::CustomShader;
             }
         }
     }
@@ -6005,6 +6973,74 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, const std::st
             double s = get_num("ui_editor_properties_strength", -1.0);
             if (s < 0.0) s = get_num("ui_editor_properties_amount", 0.2);
             le.chroma_strength = std::clamp(std::isfinite(s) ? s : 0.2, 0.0, 0.5);
+            break;
+        }
+        case EffectKind::CustomShader: {
+            /* M3.4a: project-local GLSL-subset fragment shader from passes[].shader. */
+            std::string shader_rel;
+            if (def_passes && def_passes->type == Json::Arr) {
+                for (const Json &p : def_passes->a) {
+                    if (p.type != Json::Obj) continue;
+                    if (p.get("shader") && fb_json_str(p.get("shader"), shader_rel) && !shader_rel.empty()) break;
+                    shader_rel.clear();
+                }
+            }
+            if (shader_rel.empty()) {
+                diag.add("%s: custom shader effect has no passes[].shader; effect ignored", label.c_str());
+                break;
+            }
+            std::string effdir;
+            size_t sl = file.find_last_of('/');
+            if (sl != std::string::npos) effdir = file.substr(0, sl);
+            std::vector<std::string> cands;
+            auto addc = [&](const std::string &s) {
+                if (!s.empty() && std::find(cands.begin(), cands.end(), s) == cands.end()) cands.push_back(s);
+            };
+            addc(shader_rel);
+            if (!effdir.empty()) addc(effdir + "/" + shader_rel);
+            addc("shaders/" + shader_rel);
+            std::string src, got_path;
+            for (const auto &c : cands) {
+                std::vector<uint8_t> bytes;
+                std::string rerr;
+                if (fb_vfs_read(vfs, c, bytes, rerr)) {
+                    src.assign(bytes.begin(), bytes.end());
+                    got_path = c;
+                    break;
+                }
+            }
+            if (src.empty()) {
+                diag.add("%s: custom shader '%s' not found; effect ignored", label.c_str(), shader_rel.c_str());
+                break;
+            }
+            auto fx = std::make_shared<ShaderFx>();
+            std::string serr;
+            if (!glsl_compile_shaderfx(src, *fx, serr)) {
+                diag.add("%s: custom shader '%s' ignored (%s)", label.c_str(), got_path.c_str(), serr.c_str());
+                break;
+            }
+            for (ShaderUniform &u : fx->uniforms) {
+                const std::string alt = "ui_editor_properties_" + u.name;
+                const char *keys[2] = {u.name.c_str(), alt.c_str()};
+                bool got = false;
+                for (int pass_sel = 0; pass_sel < 2 && !got; pass_sel++) {
+                    const Json *ps = pass_sel == 0 ? inst_passes : def_passes;
+                    for (int ki = 0; ki < 2 && !got; ki++) {
+                        double v[4] = {0.0, 0.0, 0.0, 0.0};
+                        if (fb_passes_const_vec(ps, keys[ki], v, u.comps)) {
+                            for (int k = 0; k < u.comps && k < 4; k++) u.val[k] = (float)v[k];
+                            got = true;
+                        } else {
+                            double s = 0.0;
+                            if (u.comps == 1 && fb_passes_const_num(ps, keys[ki], s)) {
+                                u.val[0] = (float)s;
+                                got = true;
+                            }
+                        }
+                    }
+                }
+            }
+            le.shader = fx;
             break;
         }
         }
@@ -8249,6 +9285,7 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                 has_blur = true;
             if (ef.kind == EffectKind::Pixelate && (ef.pixel_x > 1e-9 || ef.pixel_y > 1e-9)) has_blur = true;
             if (ef.kind == EffectKind::ChromaticAberration && ef.chroma_strength > 1e-9) has_blur = true;
+            if (ef.kind == EffectKind::CustomShader && ef.shader && ef.shader->valid) has_blur = true;
             auto animating = [](const Timeline &tl) { return tl.any() && !tl.paused; };
             if (animating(ef.anim_color) || animating(ef.anim_alpha) || animating(ef.anim_brightness) ||
                 animating(ef.anim_speed) || animating(ef.anim_repeat) || animating(ef.anim_blur) ||
@@ -8482,6 +9519,9 @@ struct LayerLook {
     /* M3.3a chromatic aberration: radial RGB channel split */
     bool chroma = false;
     double chroma_strength = 0.0;
+    /* M3.4a custom shader pass */
+    bool shader = false;
+    std::shared_ptr<ShaderFx> shader_fx;
 };
 
 static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook &lk) {
@@ -8850,6 +9890,13 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
         case EffectKind::ChromaticAberration: {
             lk.chroma = ef.chroma_strength > 0.0;
             lk.chroma_strength = std::clamp(ef.chroma_strength, 0.0, 0.5);
+            break;
+        }
+        case EffectKind::CustomShader: {
+            if (ef.shader && ef.shader->valid) {
+                lk.shader = true;
+                lk.shader_fx = ef.shader;
+            }
             break;
         }
         }
@@ -9531,7 +10578,8 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
         }
         const bool do_px = look.pixelate && (look.pixel_bx > 1 || look.pixel_by > 1);
         const bool do_chroma = look.chroma && look.chroma_strength > 0.0;
-        if (brx == 0 && bry == 0 && bdir == 0 && !look.glow && !do_px && !do_chroma) {
+        const bool do_shader = look.shader && look.shader_fx && look.shader_fx->valid;
+        if (brx == 0 && bry == 0 && bdir == 0 && !look.glow && !do_px && !do_chroma && !do_shader) {
             raster_layer(L, canvas.data(), look);
             continue;
         }
@@ -9553,6 +10601,9 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
             result = sc.blur_b.data();
         } else if (do_chroma) {
             fb_chroma(sc.blur_a.data(), sc.blur_b.data(), ow, oh, look.chroma_strength);
+            result = sc.blur_b.data();
+        } else if (do_shader) {
+            fb_shaderfx_apply_cpu(sc.blur_a.data(), sc.blur_b.data(), ow, oh, *look.shader_fx);
             result = sc.blur_b.data();
         } else if (bdir > 0) {
             fb_dir_blur(sc.blur_a.data(), sc.blur_b.data(), ow, oh, bdx, bdy, bdir);
@@ -12513,6 +13564,50 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -240;
             }
         }
+        /* M3.4a clean-room custom GLSL-subset post-effect shaders (translated to HLSL on GPU,
+         * interpreted by the CPU reference evaluator for the CPU compositor). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-glslfx";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "ignored") != nullptr || strstr(diag, "unsupported") != nullptr) {
+                    fprintf(stderr, "we-glslfx diag: %s\n", diag);
+                    fb_win_scene_close(fx);
+                    return -245;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -245;
+                }
+                /* one @ (16,18): mix/luma/u_Tint/u_Amount -> ~(146,155,111). */
+                if (at(16, 18, 2) < 142 || at(16, 18, 2) > 150 || at(16, 18, 1) < 151 || at(16, 18, 1) > 159 ||
+                    at(16, 18, 0) < 107 || at(16, 18, 0) > 115) {
+                    fb_win_scene_close(fx);
+                    return -246;
+                }
+                /* two @ (44,18): vec2/length/clamp/if + u_Strength vignette -> ~(104,58,23). */
+                if (at(44, 18, 2) < 100 || at(44, 18, 2) > 108 || at(44, 18, 1) < 54 || at(44, 18, 1) > 62 ||
+                    at(44, 18, 0) < 19 || at(44, 18, 0) > 28) {
+                    fb_win_scene_close(fx);
+                    return -247;
+                }
+                /* background outside both layers stays clear (0.1,0.2,0.3) = (25,51,76). */
+                if (at(30, 18, 2) < 21 || at(30, 18, 2) > 29 || at(30, 18, 1) < 47 || at(30, 18, 1) > 55 ||
+                    at(30, 18, 0) < 72 || at(30, 18, 0) > 80) {
+                    fb_win_scene_close(fx);
+                    return -248;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -245;
+            }
+        }
         return 0;
     }
     return 0;
@@ -12538,6 +13633,8 @@ struct FbGpu {
     ID3D11BlendState *blend_none = nullptr; /* blur passes write their result directly */
     ID3D11Buffer *cb_blur = nullptr;        /* float2 dir; int radius; float pad */
     ID3D11Buffer *cb_color = nullptr;       /* M3.2t 3x4 color transform rows (64 bytes) */
+    ID3D11Buffer *cb_shader = nullptr;      /* M3.4a custom shader uniforms (16 float4 slots = 256 bytes) */
+    std::map<const ShaderFx *, ID3D11PixelShader *> custom_ps; /* M3.4a compiled custom shaders */
     /* Lazily created full-size ping-pong targets for blur layers (recreated on size change). */
     ID3D11Texture2D *blur_a = nullptr, *blur_b = nullptr;
     ID3D11RenderTargetView *blur_rtv_a = nullptr, *blur_rtv_b = nullptr;
@@ -12667,6 +13764,10 @@ static void fb_gpu_destroy(FbGpu *g) {
     fb_gpu_blur_release(g);
     if (g->cb_blur) g->cb_blur->Release();
     if (g->cb_color) g->cb_color->Release();
+    if (g->cb_shader) g->cb_shader->Release();
+    for (auto &kv : g->custom_ps)
+        if (kv.second) kv.second->Release();
+    g->custom_ps.clear();
     if (g->ps_blur) g->ps_blur->Release();
     if (g->ps_pixelate) g->ps_pixelate->Release();
     if (g->ps_chroma) g->ps_chroma->Release();
@@ -13017,6 +14118,18 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
         }
         {
             D3D11_BUFFER_DESC cbd = {};
+            cbd.ByteWidth = 256;
+            cbd.Usage = D3D11_USAGE_DYNAMIC;
+            cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+            cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            hr = dev->CreateBuffer(&cbd, nullptr, &g->cb_shader);
+            if (FAILED(hr) || !g->cb_shader) {
+                d.add("CreateBuffer (shader constants) failed (0x%08lx)", (unsigned long)hr);
+                return fail(-3);
+            }
+        }
+        {
+            D3D11_BUFFER_DESC cbd = {};
             cbd.ByteWidth = 64;
             cbd.Usage = D3D11_USAGE_DYNAMIC;
             cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
@@ -13098,6 +14211,13 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
                     }
                     if (ef.kind == EffectKind::ChromaticAberration) {
                         if (ef.chroma_strength > 0.0) {
+                            blur_quads++;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (ef.kind == EffectKind::CustomShader) {
+                        if (ef.shader && ef.shader->valid) {
                             blur_quads++;
                             break;
                         }
@@ -13233,6 +14353,8 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         int px_bx = 1, px_by = 1;
         bool chroma = false; /* M3.3a radial chromatic aberration pass */
         float chroma_strength = 0.0f;
+        bool shader = false; /* M3.4a custom GLSL-subset post-effect shader */
+        std::shared_ptr<ShaderFx> sfx;
     };
     try {
         fb_scene_set_view(*scene, (double)out_w, (double)out_h);
@@ -13555,11 +14677,13 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
             }
             const bool do_px = look.pixelate && (look.pixel_bx > 1 || look.pixel_by > 1);
             const bool do_chroma = look.chroma && look.chroma_strength > 0.0;
+            const bool do_shader = look.shader && look.shader_fx && look.shader_fx->valid;
             items.push_back({cursor, srv, point, look.has_scroll, 0,
-                             dir_blur || brx > 0 || bry > 0 || look.glow || do_px || do_chroma, brx, bry, 0, look.xf,
-                             look.post, dir_blur, dir_x, dir_y, dir_r, look.glow, (float)look.glow_intensity,
-                             look.glow_bright_pass, (float)look.glow_threshold, do_px, look.pixel_bx, look.pixel_by,
-                             do_chroma, (float)look.chroma_strength});
+                             dir_blur || brx > 0 || bry > 0 || look.glow || do_px || do_chroma || do_shader, brx,
+                             bry, 0, look.xf, look.post, dir_blur, dir_x, dir_y, dir_r, look.glow,
+                             (float)look.glow_intensity, look.glow_bright_pass, (float)look.glow_threshold, do_px,
+                             look.pixel_bx, look.pixel_by, do_chroma, (float)look.chroma_strength, do_shader,
+                             look.shader_fx});
             cursor += 6;
         }
         /* M3.2d: one fullscreen composite quad per blur layer (white, UV 0..1 top-left). */
@@ -13690,6 +14814,46 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                     ctx->Draw(6, it.comp);
                     ID3D11ShaderResourceView *ns_ch = nullptr;
                     ctx->PSSetShaderResources(0, 1, &ns_ch);
+                    src_a = false;
+                } else if (it.shader && it.sfx) {
+                    /* M3.4a: custom GLSL-subset shader compiled from translated HLSL. */
+                    ID3D11PixelShader *cps = nullptr;
+                    auto itps = g->custom_ps.find(it.sfx.get());
+                    if (itps == g->custom_ps.end()) {
+                        ID3DBlob *cpsb = nullptr, *cerrb = nullptr;
+                        HRESULT chr = D3DCompile(it.sfx->hlsl.data(), it.sfx->hlsl.size(), "fb_scene_custom_ps",
+                                                 nullptr, nullptr, "main", "ps_4_0", 0, 0, &cpsb, &cerrb);
+                        if (FAILED(chr) || !cpsb) {
+                            fprintf(stderr, "custom shader D3DCompile failed: %.400s\n",
+                                    (cerrb && cerrb->GetBufferPointer()) ? (const char *)cerrb->GetBufferPointer()
+                                                                          : "(no message)");
+                            if (cerrb) cerrb->Release();
+                            return -6;
+                        }
+                        if (cerrb) cerrb->Release();
+                        hr = g->device->CreatePixelShader(cpsb->GetBufferPointer(), cpsb->GetBufferSize(), nullptr, &cps);
+                        cpsb->Release();
+                        if (FAILED(hr) || !cps) return -6;
+                        g->custom_ps[it.sfx.get()] = cps;
+                    } else {
+                        cps = itps->second;
+                    }
+                    ctx->PSSetShader(cps, nullptr, 0);
+                    D3D11_MAPPED_SUBRESOURCE scm = {};
+                    if (FAILED(ctx->Map(g->cb_shader, 0, D3D11_MAP_WRITE_DISCARD, 0, &scm)) || !scm.pData) return -5;
+                    memset(scm.pData, 0, 256);
+                    float *ud = reinterpret_cast<float *>(scm.pData);
+                    for (size_t ui = 0; ui < it.sfx->uniforms.size() && ui < 16; ui++)
+                        for (int c = 0; c < 4; c++) ud[ui * 4 + (size_t)c] = it.sfx->uniforms[ui].val[c];
+                    ctx->Unmap(g->cb_shader, 0);
+                    ctx->PSSetConstantBuffers(0, 1, &g->cb_shader);
+                    ctx->PSSetSamplers(0, 1, &clamp_s);
+                    ctx->OMSetRenderTargets(1, &g->blur_rtv_b, nullptr);
+                    ID3D11ShaderResourceView *ssrv_a = g->blur_srv_a;
+                    ctx->PSSetShaderResources(0, 1, &ssrv_a);
+                    ctx->Draw(6, it.comp);
+                    ID3D11ShaderResourceView *ns_sh = nullptr;
+                    ctx->PSSetShaderResources(0, 1, &ns_sh);
                     src_a = false;
                 } else {
                     ctx->PSSetShader(g->ps_blur, nullptr, 0);
@@ -14070,6 +15234,64 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(in_scene);
                 fb_win_scene_close(in_scene);
+            }
+        }
+        /* M3.4a: custom GLSL-subset shader effects GPU (translated HLSL compiled by D3DCompile)
+         * vs CPU reference evaluator at 256x144. */
+        if (result == 0) {
+            const char *gdir = "tests/fixtures/we-glslfx";
+            FbScene *gs = nullptr;
+            if (fb_win_scene_open((const uint8_t *)gdir, strlen(gdir), &gs, nullptr, 0) != 0 || !gs) {
+                result = -49;
+            } else {
+                if (fb_win_scene_gpu_prepare(gs, dev, ctx, nullptr, 0) != 0) {
+                    result = -49;
+                } else {
+                    fb_win_scene_set_time(gs, 0.0);
+                    if (fb_win_scene_gpu_draw(gs, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -50;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE m4 = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &m4);
+                        if (FAILED(hr) || !m4.pData) {
+                            result = -50;
+                        } else {
+                            if (fb_win_scene_compose(gs, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -51;
+                            } else {
+                                size_t bad4 = 0;
+                                int md4 = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(m4.pData), m4.RowPitch,
+                                                    cpu.data(), W, H, &bad4, &md4)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-glslfx: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            bad4, W * H, md4);
+                                    result = -52;
+                                } else {
+                                    /* layer one at world (16,18) -> pixel (64,72): GPU RGBA vs CPU BGRA,
+                                     * expected ~(146,155,111). */
+                                    const uint8_t *gr =
+                                        reinterpret_cast<const uint8_t *>(m4.pData) + (size_t)72 * m4.RowPitch;
+                                    const uint8_t *crr = cpu.data() + (size_t)72 * (size_t)W * 4;
+                                    auto close_to = [](int v, int e) { return v >= e - 6 && v <= e + 6; };
+                                    if (!close_to(gr[64 * 4 + 0], 146) || !close_to(gr[64 * 4 + 1], 155) ||
+                                        !close_to(gr[64 * 4 + 2], 111) || !close_to(crr[64 * 4 + 2], 146) ||
+                                        !close_to(crr[64 * 4 + 1], 155) || !close_to(crr[64 * 4 + 0], 111)) {
+                                        fprintf(stderr, "gpu_selftest glslfx pixel: gpu=(%d,%d,%d) cpu=(%d,%d,%d)\n",
+                                                gr[64 * 4 + 0], gr[64 * 4 + 1], gr[64 * 4 + 2], crr[64 * 4 + 2],
+                                                crr[64 * 4 + 1], crr[64 * 4 + 0]);
+                                        result = -53;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(gs);
+                fb_win_scene_close(gs);
             }
         }
     } while (0);

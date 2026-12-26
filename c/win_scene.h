@@ -95,6 +95,10 @@
  *   - M3.3g modules: `import * as X from 'WEMath'|'WEColor'|'WEVector'` built-in modules
  *     (smoothStep/mix/deg2rad/rad2deg, rgb2hsv/hsv2rgb/normalizeColor/expandColor,
  *     angleVector2/vectorAngle2) and top-level `export let/const/var`.
+ *   - M3.4a custom shader subset: project-local effect `passes[].shader` (GLSL subset:
+ *     uniforms/varying/sampler2D, swizzles, vecN, texture2D, math funcs, if/else) parsed to
+ *     an AST, emitted as HLSL and compiled with D3DCompile on GPU, evaluated by a CPU
+ *     reference interpreter for the CPU compositor.
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes
