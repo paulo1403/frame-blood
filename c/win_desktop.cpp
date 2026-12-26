@@ -80,6 +80,8 @@ typedef struct FbDesktop {
     int tray_added;
     int pending_action; /* 0 none, 1 toggle-pause, 2 next, 3 quit */
     int user_paused;
+    /* single-instance guard (named mutex held for the life of the host) */
+    HANDLE instance_mutex;
 } FbDesktop;
 
 static const wchar_t *FB_CLASS = L"FrameBloodHost";
@@ -126,6 +128,8 @@ static int fb_fullscreen_app_active(void) {
 }
 
 static int fb_video_should_pause(void) {
+    /* Lock screen / secure desktop: no foreground window exists, so pause video. */
+    if (!GetForegroundWindow()) return 1;
     return fb_on_battery() || fb_fullscreen_app_active();
 }
 
@@ -595,9 +599,30 @@ static void fb_tray_destroy(FbDesktop *d) {
 
 /* ---------------- public C entry points ---------------- */
 
+/* One frame-blood host per session. Returns the owned mutex or NULL (message printed). */
+static HANDLE fb_acquire_instance_mutex(void) {
+    HANDLE m = CreateMutexW(NULL, TRUE, L"Local\\FrameBloodInstance");
+    if (!m) {
+        fprintf(stderr, "frame-blood: could not create the single-instance mutex\n");
+        return NULL;
+    }
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(m);
+        fprintf(stderr, "frame-blood: another frame-blood instance is already running\n");
+        return NULL;
+    }
+    return m;
+}
+
 extern "C" uint64_t fb_win_desktop_create(void) {
+    HANDLE instance = fb_acquire_instance_mutex();
+    if (!instance) return 0;
+
     HWND progman = FindWindowW(L"Progman", NULL);
-    if (!progman) return 0;
+    if (!progman) {
+        CloseHandle(instance);
+        return 0;
+    }
 
     /* Ask Explorer to (re)build the wallpaper layer (both known parameter forms). */
     DWORD_PTR ignored = 0;
@@ -617,13 +642,18 @@ extern "C" uint64_t fb_win_desktop_create(void) {
         wc.lpszClassName = FB_CLASS;
         wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
         if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+            CloseHandle(instance);
             return 0;
         }
         fb_registered = 1;
     }
 
     FbDesktop *d = (FbDesktop *)calloc(1, sizeof(FbDesktop));
-    if (!d) return 0;
+    if (!d) {
+        CloseHandle(instance);
+        return 0;
+    }
+    d->instance_mutex = instance;
     d->raised = raised;
     d->parent = raised ? progman : fb_find_classic_parent(progman);
     d->insert_after = defview;
@@ -640,6 +670,7 @@ extern "C" uint64_t fb_win_desktop_create(void) {
         FbMonitor *m = fb_create_monitor(d, &ml.rect[i]);
         if (!m) {
             for (int j = 0; j < d->count; j++) fb_free_monitor(d->mon[j]);
+            CloseHandle(d->instance_mutex);
             free(d);
             return 0;
         }
@@ -974,5 +1005,63 @@ extern "C" void fb_win_desktop_destroy(uint64_t handle) {
     if (!d) return;
     fb_tray_destroy(d);
     for (int i = 0; i < d->count; i++) fb_free_monitor(d->mon[i]);
+    if (d->instance_mutex) {
+        ReleaseMutex(d->instance_mutex);
+        CloseHandle(d->instance_mutex);
+    }
     free(d);
+}
+
+/* ---------------- autostart (HKCU Run key) ---------------- */
+
+static const wchar_t *FB_RUN_KEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static const wchar_t *FB_RUN_VALUE = L"frame-blood";
+
+/* 0 on success, Win32 error (or -1) otherwise. Value data is the quoted exe path. */
+extern "C" int32_t fb_win_autostart_on(void) {
+    wchar_t exe[1024];
+    DWORD n = GetModuleFileNameW(NULL, exe, (DWORD)(sizeof(exe) / sizeof(exe[0])));
+    if (n == 0 || n >= (DWORD)(sizeof(exe) / sizeof(exe[0]))) return -1;
+    wchar_t quoted[1032];
+    if (swprintf(quoted, sizeof(quoted) / sizeof(quoted[0]), L"\"%s\"", exe) < 0) return -1;
+    HKEY key;
+    LONG rc = RegCreateKeyExW(HKEY_CURRENT_USER, FB_RUN_KEY, 0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL);
+    if (rc != ERROR_SUCCESS) return (int32_t)rc;
+    DWORD bytes = (DWORD)((wcslen(quoted) + 1) * sizeof(wchar_t));
+    rc = RegSetValueExW(key, FB_RUN_VALUE, 0, REG_SZ, (const BYTE *)quoted, bytes);
+    RegCloseKey(key);
+    return rc == ERROR_SUCCESS ? 0 : (int32_t)rc;
+}
+
+/* 0 on success (missing value counts as success), Win32 error otherwise. */
+extern "C" int32_t fb_win_autostart_off(void) {
+    HKEY key;
+    LONG rc = RegOpenKeyExW(HKEY_CURRENT_USER, FB_RUN_KEY, 0, KEY_SET_VALUE, &key);
+    if (rc == ERROR_FILE_NOT_FOUND) return 0;
+    if (rc != ERROR_SUCCESS) return (int32_t)rc;
+    rc = RegDeleteValueW(key, FB_RUN_VALUE);
+    RegCloseKey(key);
+    if (rc == ERROR_FILE_NOT_FOUND) return 0;
+    return rc == ERROR_SUCCESS ? 0 : (int32_t)rc;
+}
+
+/* 0 = not set, <0 = error, >0 = UTF-8 bytes written into buf (value data, quoted path). */
+extern "C" int32_t fb_win_autostart_query(uint8_t *buf, size_t cap) {
+    HKEY key;
+    LONG rc = RegOpenKeyExW(HKEY_CURRENT_USER, FB_RUN_KEY, 0, KEY_QUERY_VALUE, &key);
+    if (rc == ERROR_FILE_NOT_FOUND) return 0;
+    if (rc != ERROR_SUCCESS) return -1;
+    wchar_t val[1024];
+    DWORD type = 0;
+    DWORD bytes = (DWORD)sizeof(val);
+    rc = RegQueryValueExW(key, FB_RUN_VALUE, NULL, &type, (BYTE *)val, &bytes);
+    RegCloseKey(key);
+    if (rc == ERROR_FILE_NOT_FOUND) return 0;
+    if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) return -1;
+    int len = (int)(bytes / sizeof(wchar_t));
+    if (len > 0 && val[len - 1] == 0) len--;
+    if (len <= 0) return 0;
+    int need = WideCharToMultiByte(CP_UTF8, 0, val, len, (char *)buf, (int)cap, NULL, NULL);
+    if (need <= 0 || (size_t)need > cap) return -1;
+    return need;
 }
