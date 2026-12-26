@@ -105,6 +105,8 @@
  *     sampler2D) and may bind up to 3 extra textures via passes[].textures.
  *   - M3.3h SceneScript objects: object literals, member read/write (reference semantics),
  *     new Vec2/Vec3/Vec4 constructors and object return values for vec properties.
+ *   - M3.4d MP4 video textures: material texture entries ending in .mp4 are decoded with
+ *     win_video.cpp (Media Foundation) and stepped by the scene clock (looping).
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes

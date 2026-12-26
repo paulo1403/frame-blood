@@ -210,6 +210,12 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 53: M3.4d MP4 video textures (0.52.0)
+
+- [x] .mp4 texture loading via win_video.cpp, frame selection/loop wrap, CPU sampling, GPU UpdateSubresource per frame, dynamic flag, decoder cleanup.
+- [x] Fixture tools/make_video_fixture.ps1 + tests/fixtures/we-video (generated H.264 sample) selftest -261..-266; GPU-vs-CPU selftest -64..-68.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smokes; docs+version 0.52.0; commit+push+CI.
+
 ### Task 52: M3.3h SceneScript objects + Vec2/Vec3/Vec4 (0.51.0)
 
 - [x] ScriptValue::Obj object literals, member read/write/compound, new Vec2/3/4 + call forms, object return conversion, WEColor/WEVector object args.

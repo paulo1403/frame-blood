@@ -284,6 +284,10 @@ deferred (`docs/linux-status.md`).
   read/write/compound, new Vec2/Vec3/Vec4 and call forms, object return conversion,
   Vec/object args for WEColor/WEVector; fixture we-objects (-256..-260) and hover script in
   we-input GPU compare.
+- **M3.4d MP4 video textures (DONE, 0.52.0)**: `.mp4` material textures decoded via
+  win_video.cpp (Media Foundation), scene-clock frame selection + loop wrap, CPU RGBA
+  sampling + GPU UpdateSubresource per frame; fixture we-video (-261..-266) and GPU compare
+  (-64..-68).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

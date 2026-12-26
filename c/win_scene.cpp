@@ -4,6 +4,7 @@
  * See win_scene.h for the exported API and coordinate/format notes.
  */
 #include "win_scene.h"
+#include "win_video.h"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -724,6 +725,22 @@ struct Texture {
     std::vector<uint8_t> rgba;    /* image 0 (kept as the primary still image) */
     std::vector<TexImage> extra;  /* images 1..n-1 (animated textures) */
     std::vector<TexFrame> frames; /* TEXS frame table; empty for still textures */
+    /* M3.4d: MP4 video texture decoded with win_video.cpp (Media Foundation); frames are
+     * selected by the scene playback clock and loop at the discovered duration. */
+    bool is_video = false;
+    std::string video_path;
+    FbVideo *video = nullptr;
+    bool video_opened = false;
+    bool video_failed = false;
+    bool video_eof = false;
+    bool video_have_next = false;
+    bool video_have_frame = false;
+    double video_fps = 10.0;
+    double video_next_pts = 0.0;   /* ms of the prefetched frame */
+    double video_cur_pts = 0.0;    /* ms of the frame currently in rgba */
+    double video_duration = 0.0;   /* ms; discovered when the stream reaches EOF */
+    std::vector<uint8_t> video_bgra;
+    uint64_t video_frame_id = 0;   /* bumped each decoded frame (GPU re-upload key) */
 
     int image_count() const { return 1 + (int)extra.size(); }
     bool valid_image(int idx) const {
@@ -5408,6 +5425,86 @@ static void fb_cursor_events(FbScene &sc, double now) {
     sc.cursor_have_prev = true;
 }
 
+/* M3.4d: advances an MP4 video texture to the frame matching scene time `time_s` (seconds).
+ * Frames are prefetched sequentially; when the stream reaches EOF the loop duration is known
+ * (last pts + 1/fps) and later times wrap with fmod and restart the decoder. */
+static bool fb_video_tex_update(Texture &tex, double time_s) {
+    if (!tex.is_video) return true;
+    if (tex.video_failed || !tex.video || !tex.video_opened || tex.w <= 0 || tex.h <= 0) return false;
+    double target = std::isfinite(time_s) ? time_s * 1000.0 : 0.0;
+    if (target < 0.0) target = 0.0;
+    if (tex.video_duration > 0.0) target = std::fmod(target, tex.video_duration);
+    if (tex.video_have_frame && target + 1e-6 < tex.video_cur_pts) {
+        fb_video_restart(tex.video);
+        tex.video_have_next = false;
+        tex.video_eof = false;
+        tex.video_have_frame = false;
+        tex.video_cur_pts = 0.0;
+    }
+    if (!tex.video_have_next && !tex.video_eof) {
+        double pts = 0.0;
+        int r = fb_video_next_pts_ms(tex.video, &pts);
+        if (r == 0) {
+            tex.video_have_next = true;
+            tex.video_next_pts = pts;
+        } else if (r == 1) {
+            tex.video_eof = true;
+        } else {
+            tex.video_failed = true;
+            return false;
+        }
+    }
+    int guard = 0;
+    while (tex.video_have_next && tex.video_next_pts <= target + 1e-6 && guard++ < 2000) {
+        const size_t n = (size_t)tex.w * (size_t)tex.h;
+        if (tex.video_bgra.size() != n * 4) tex.video_bgra.assign(n * 4, 0);
+        int r = fb_video_read_frame(tex.video, tex.video_bgra.data());
+        if (r != 0) {
+            tex.video_failed = true;
+            return false;
+        }
+        tex.video_cur_pts = tex.video_next_pts;
+        tex.video_have_frame = true;
+        if (tex.rgba.size() != n * 4) tex.rgba.assign(n * 4, 0);
+        const uint8_t *s = tex.video_bgra.data();
+        uint8_t *d = tex.rgba.data();
+        for (size_t i = 0; i < n; i++) {
+            d[i * 4 + 0] = s[i * 4 + 2];
+            d[i * 4 + 1] = s[i * 4 + 1];
+            d[i * 4 + 2] = s[i * 4 + 0];
+            d[i * 4 + 3] = 255;
+        }
+        tex.video_frame_id++;
+        double pts = 0.0;
+        int nr = fb_video_next_pts_ms(tex.video, &pts);
+        if (nr == 0) {
+            tex.video_have_next = true;
+            tex.video_next_pts = pts;
+        } else if (nr == 1) {
+            tex.video_have_next = false;
+            tex.video_eof = true;
+            const double fps = tex.video_fps > 0.0 ? tex.video_fps : 10.0;
+            tex.video_duration = tex.video_cur_pts + 1000.0 / fps;
+            if (tex.video_duration > 0.0 && target >= tex.video_duration - 1e-6) {
+                target = std::fmod(target, tex.video_duration);
+                fb_video_restart(tex.video);
+                tex.video_eof = false;
+                tex.video_have_frame = false;
+                tex.video_have_next = false;
+                double rpts = 0.0;
+                if (fb_video_next_pts_ms(tex.video, &rpts) == 0) {
+                    tex.video_have_next = true;
+                    tex.video_next_pts = rpts;
+                }
+            }
+        } else {
+            tex.video_failed = true;
+            return false;
+        }
+    }
+    return tex.video_have_frame;
+}
+
 static std::shared_ptr<Texture> fb_load_texture(TexCache &cache, const std::string &raw,
                                                 const std::string &material_path, std::string &err) {
     std::vector<std::string> cands;
@@ -5431,6 +5528,47 @@ static std::shared_ptr<Texture> fb_load_texture(TexCache &cache, const std::stri
         if (bit != cache.bad.end()) {
             err = bit->second;
             continue;
+        }
+        /* M3.4d: MP4 video texture (loose project files only; decoded by Media Foundation). */
+        if (c.size() >= 4 && c.compare(c.size() - 4, 4, ".mp4") == 0) {
+            if (!cache.vfs || cache.vfs->from_pkg) {
+                cache.bad[c] = "video texture '" + c + "' requires loose project files";
+                err = cache.bad[c];
+                continue;
+            }
+            const std::string full = fb_join_path(cache.vfs->root, c);
+            if (!fb_path_is_file(fb_u8path(full))) continue;
+            Texture t;
+            t.is_video = true;
+            t.video_path = full;
+            if (fb_video_open(&t.video, full.c_str(), 0) != 0 || !t.video) {
+                cache.bad[c] = "video texture '" + c + "' failed to open";
+                err = cache.bad[c];
+                continue;
+            }
+            t.w = fb_video_width(t.video);
+            t.h = fb_video_height(t.video);
+            t.video_fps = fb_video_fps(t.video);
+            if (t.w <= 0 || t.h <= 0 || t.w > (int)kMaxDimension || t.h > (int)kMaxDimension) {
+                fb_video_close(t.video);
+                t.video = nullptr;
+                cache.bad[c] = "video texture '" + c + "' has invalid dimensions";
+                err = cache.bad[c];
+                continue;
+            }
+            t.rgba.assign((size_t)t.w * (size_t)t.h * 4, 0);
+            t.video_bgra.assign((size_t)t.w * (size_t)t.h * 4, 0);
+            double pts = 0.0;
+            if (fb_video_next_pts_ms(t.video, &pts) == 0) {
+                t.video_have_next = true;
+                t.video_next_pts = pts;
+            } else {
+                t.video_eof = true;
+            }
+            t.video_opened = true;
+            auto sp = std::make_shared<Texture>(std::move(t));
+            cache.ok[c] = sp;
+            return sp;
         }
         std::vector<uint8_t> bytes;
         std::string rerr;
@@ -9529,6 +9667,10 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             }
         }
         if (L.sprite || has_playing || has_scroll || fx_playing) sc.dynamic = true;
+        if (L.kind == LayerKind::Image && L.tex && L.tex->is_video) {
+            sc.animated = true;
+            sc.dynamic = true;
+        }
         if (has_blur) sc.has_blur = true;
     }
     sc.eval_layers.clear();
@@ -10810,6 +10952,7 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
     };
 
     for (const Layer &L : layers_now) {
+        if (L.kind == LayerKind::Image && L.tex && L.tex->is_video) fb_video_tex_update(*L.tex, sc.anim_time);
         if (L.skip) continue;
         if (L.w <= 0 || L.h <= 0) continue;
         LayerLook look;
@@ -11177,6 +11320,13 @@ extern "C" void fb_win_scene_close(FbScene *scene) {
     if (!scene) return;
     fb_audio_stop(scene);
     fb_win_scene_gpu_release(scene);
+    /* M3.4d: close any MP4 video texture decoders held by image layers. */
+    for (Layer &L : scene->layers) {
+        if (L.tex && L.tex->is_video && L.tex->video) {
+            fb_video_close(L.tex->video);
+            L.tex->video = nullptr;
+        }
+    }
     delete scene;
 }
 
@@ -13999,6 +14149,43 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -256;
             }
         }
+        /* M3.4d MP4 video texture: Media Foundation frames selected by the scene clock. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-video";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "ignored") != nullptr || strstr(diag, "unsupported") != nullptr ||
+                    !fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -261;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto frame_at = [&](double t, int R, int G, int B, int code) -> int {
+                    fb_win_scene_set_time(fx, t);
+                    if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) return -261;
+                    /* pixel (32,18): world (32,18) inside the 16x16 layer; tolerance for H.264. */
+                    if (std::abs(at(32, 18, 2) - R) > 12 || std::abs(at(32, 18, 1) - G) > 12 ||
+                        std::abs(at(32, 18, 0) - B) > 12)
+                        return code;
+                    return 0;
+                };
+                int rc = 0;
+                /* frames at 100 ms: 0-2 red, 3-5 green, 6-8 blue, 9-11 yellow; 1200 ms loop. */
+                if (rc == 0) rc = frame_at(0.05, 255, 0, 2, -262);
+                if (rc == 0) rc = frame_at(0.35, 2, 254, 3, -263);
+                if (rc == 0) rc = frame_at(0.65, 0, 0, 255, -264);
+                if (rc == 0) rc = frame_at(0.95, 255, 254, 5, -265);
+                if (rc == 0) rc = frame_at(1.25, 255, 0, 2, -266); /* wraps to frame 0 (red) */
+                fb_win_scene_close(fx);
+                if (rc != 0) return rc;
+            } else {
+                return -261;
+            }
+        }
         return 0;
     }
     return 0;
@@ -14040,6 +14227,8 @@ struct FbGpu {
     ID3D11Buffer *vb = nullptr;
     UINT vb_verts = 0;
     std::map<std::pair<const Texture *, int>, ID3D11ShaderResourceView *> srvs;
+    std::map<std::pair<const Texture *, int>, ID3D11Texture2D *> srv_tex; /* M3.4d video textures */
+    std::map<const Texture *, uint64_t> video_uploaded;                  /* last uploaded frame id */
     bool prepared = false;
 };
 
@@ -14166,6 +14355,10 @@ static void fb_gpu_destroy(FbGpu *g) {
     if (g->vb) g->vb->Release();
     for (auto &kv : g->srvs)
         if (kv.second) kv.second->Release();
+    for (auto &kv : g->srv_tex)
+        if (kv.second) kv.second->Release();
+    g->srv_tex.clear();
+    g->video_uploaded.clear();
     if (g->white_srv) g->white_srv->Release();
     if (g->sampler_point_wrap) g->sampler_point_wrap->Release();
     if (g->sampler_linear_wrap) g->sampler_linear_wrap->Release();
@@ -14227,6 +14420,46 @@ static bool fb_gpu_upload_texture(ID3D11Device *dev, const uint8_t *rgba, int w,
         return false;
     }
     *out_srv = srv;
+    return true;
+}
+
+/* M3.4d: creates a DEFAULT-usage RGBA8 video texture (UpdateSubresource per decoded frame). */
+static bool fb_gpu_upload_video_texture(ID3D11Device *dev, const uint8_t *rgba, int w, int h,
+                                        ID3D11ShaderResourceView **out_srv, ID3D11Texture2D **out_tex,
+                                        const char *what, Diag &diag) {
+    if (!dev || !rgba || !out_srv || !out_tex || w <= 0 || h <= 0) return false;
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = (UINT)w;
+    td.Height = (UINT)h;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init = {};
+    init.pSysMem = rgba;
+    init.SysMemPitch = (UINT)w * 4;
+    ID3D11Texture2D *tex = nullptr;
+    HRESULT hr = dev->CreateTexture2D(&td, &init, &tex);
+    if (FAILED(hr) || !tex) {
+        diag.add("CreateTexture2D (video) failed for %s (0x%08lx)", what, (unsigned long)hr);
+        return false;
+    }
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+    sd.Format = td.Format;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D.MostDetailedMip = 0;
+    sd.Texture2D.MipLevels = 1;
+    ID3D11ShaderResourceView *srv = nullptr;
+    hr = dev->CreateShaderResourceView(tex, &sd, &srv);
+    if (FAILED(hr) || !srv) {
+        tex->Release();
+        diag.add("CreateShaderResourceView (video) failed for %s (0x%08lx)", what, (unsigned long)hr);
+        return false;
+    }
+    *out_srv = srv;
+    *out_tex = tex;
     return true;
 }
 
@@ -14668,9 +14901,17 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
                 auto key = std::make_pair(t, img);
                 if (g->srvs.find(key) != g->srvs.end()) continue;
                 ID3D11ShaderResourceView *srv = nullptr;
-                if (!fb_gpu_upload_texture(dev, t->image_rgba(img), t->image_w(img), t->image_h(img), &srv,
-                                           L.label.c_str(), d))
+                if (t->is_video && img == 0) {
+                    ID3D11Texture2D *vtex = nullptr;
+                    if (!fb_gpu_upload_video_texture(dev, t->image_rgba(0), t->image_w(0), t->image_h(0), &srv,
+                                                     &vtex, L.label.c_str(), d))
+                        return fail(-4);
+                    g->srv_tex[key] = vtex;
+                    g->video_uploaded[t] = 0;
+                } else if (!fb_gpu_upload_texture(dev, t->image_rgba(img), t->image_w(img), t->image_h(img), &srv,
+                                                  L.label.c_str(), d)) {
                     return fail(-4);
+                }
                 g->srvs[key] = srv;
             }
         }
@@ -15008,6 +15249,18 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                             sp_ay = fr.ay;
                             sp_bx = fr.bx;
                             sp_by = fr.by;
+                        }
+                    }
+                }
+                if (t->is_video) {
+                    Texture *mt = const_cast<Texture *>(t);
+                    fb_video_tex_update(*mt, scene->anim_time);
+                    auto tit = g->srv_tex.find(std::make_pair(t, img_idx));
+                    if (tit != g->srv_tex.end() && tit->second) {
+                        uint64_t &up = g->video_uploaded[t];
+                        if (up != mt->video_frame_id) {
+                            ctx->UpdateSubresource(tit->second, 0, nullptr, mt->rgba.data(), (UINT)mt->w * 4, 0);
+                            up = mt->video_frame_id;
                         }
                     }
                 }
@@ -15844,6 +16097,66 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(cs);
                 fb_win_scene_close(cs);
+            }
+        }
+        /* M3.4d: MP4 video texture GPU (UpdateSubresource per decoded frame) vs CPU at 256x144. */
+        if (result == 0) {
+            const char *vdir = "tests/fixtures/we-video";
+            FbScene *vs = nullptr;
+            if (fb_win_scene_open((const uint8_t *)vdir, strlen(vdir), &vs, nullptr, 0) != 0 || !vs) {
+                result = -64;
+            } else {
+                if (fb_win_scene_gpu_prepare(vs, dev, ctx, nullptr, 0) != 0) {
+                    result = -64;
+                } else {
+                    const double vtime[5] = {0.05, 0.35, 0.65, 0.95, 1.25};
+                    const int vexp[5][3] = {{255, 0, 2}, {2, 254, 3}, {0, 0, 255}, {255, 254, 5}, {255, 0, 2}};
+                    for (int k = 0; k < 5 && result == 0; k++) {
+                        fb_win_scene_set_time(vs, vtime[k]);
+                        if (fb_win_scene_gpu_draw(vs, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                            result = -65;
+                            break;
+                        }
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE m7 = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &m7);
+                        if (FAILED(hr) || !m7.pData) {
+                            result = -65;
+                            break;
+                        }
+                        if (fb_win_scene_compose(vs, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                            result = -66;
+                        } else {
+                            size_t bad7 = 0;
+                            int md7 = 0;
+                            if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(m7.pData), m7.RowPitch, cpu.data(),
+                                                W, H, &bad7, &md7)) {
+                                fprintf(stderr,
+                                        "fb_win_scene_gpu_selftest: we-video t=%.2f: %zu/%d pixels exceed tolerance "
+                                        "(max diff %d)\n",
+                                        vtime[k], bad7, W * H, md7);
+                                result = -67;
+                            } else {
+                                /* layer world (32,18) -> pixel (128,72); GPU staging RGBA, CPU BGRA. */
+                                const uint8_t *gr =
+                                    reinterpret_cast<const uint8_t *>(m7.pData) + (size_t)72 * m7.RowPitch;
+                                const uint8_t *crr = cpu.data() + (size_t)72 * (size_t)W * 4;
+                                auto close_to = [](int v, int e) { return v >= e - 14 && v <= e + 14; };
+                                if (!close_to(gr[128 * 4 + 0], vexp[k][0]) || !close_to(gr[128 * 4 + 1], vexp[k][1]) ||
+                                    !close_to(gr[128 * 4 + 2], vexp[k][2]) || !close_to(crr[128 * 4 + 2], vexp[k][0]) ||
+                                    !close_to(crr[128 * 4 + 1], vexp[k][1]) || !close_to(crr[128 * 4 + 0], vexp[k][2])) {
+                                    fprintf(stderr, "gpu_selftest video t=%.2f: gpu=(%d,%d,%d) cpu=(%d,%d,%d)\n",
+                                            vtime[k], gr[128 * 4 + 0], gr[128 * 4 + 1], gr[128 * 4 + 2],
+                                            crr[128 * 4 + 2], crr[128 * 4 + 1], crr[128 * 4 + 0]);
+                                    result = -68;
+                                }
+                            }
+                        }
+                        ctx->Unmap(staging, 0);
+                    }
+                }
+                fb_win_scene_gpu_release(vs);
+                fb_win_scene_close(vs);
             }
         }
     } while (0);
