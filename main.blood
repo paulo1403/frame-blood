@@ -100,7 +100,7 @@ fn live_host_windows(paths: Vec<str>, every_secs: u64) -> u8 needs { std.sys.Std
             let video = frame_blood.playlist.is_video_name(paths[pi])
             if video { any_video = true }
             let rc = if video {
-                frame_blood.win.video_open(host, m.to_u32(), paths[pi])
+                frame_blood.win.video_open(host, m.to_u32(), paths[pi], 0)
             } else {
                 frame_blood.win.live_present(host, m.to_u32(), paths[pi])
             }
@@ -227,7 +227,7 @@ fn run_live(raw_path: str, every_secs: u64, shuffle: bool) -> u8 needs { std.sys
     }
 }
 
-fn run_video(raw_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, frame_blood.win.Desktop } {
+fn run_video(raw_path: str, volume: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, frame_blood.win.Desktop } {
     if std.os.target() is .Windows {
         let exists = std.sys.Fs.exists(raw_path) ?? false
         if !exists {
@@ -243,7 +243,7 @@ fn run_video(raw_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, frame_blood
         let monitors = frame_blood.win.live_count(host)
         let m: u64 = 0
         while m < monitors {
-            let rc = frame_blood.win.video_open(host, m.to_u32(), path)
+            let rc = frame_blood.win.video_open(host, m.to_u32(), path, volume)
             if rc != 0 {
                 std.sys.Stdio.eprintln("frame-blood: could not open video '$path' on monitor ${m + 1} (error $rc)")
                 frame_blood.win.live_destroy(host)
@@ -267,7 +267,8 @@ fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs
         .Doctor => doctor()
         .Apply { path } => apply_wallpaper(path)
         .Live { path, every_secs, shuffle } => run_live(path, every_secs, shuffle)
-        .Video { path } => run_video(path)
+        .Video { path, volume } => run_video(path, volume)
+
         .Unknown { arg } => {
             std.sys.Stdio.eprintln("frame-blood: unknown command or missing argument: $arg")
             let _ = write_line(frame_blood.cli.help_text())

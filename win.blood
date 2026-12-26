@@ -22,7 +22,7 @@ pub extern service Desktop {
     @target(os: "windows")
     fn fb_win_desktop_pump(handle: u64, timeout_ms: u32) -> i32 = "fb_win_desktop_pump";
     @target(os: "windows")
-    fn fb_win_desktop_video_open(handle: u64, monitor: u32, path: [u8]) -> i32 = "fb_win_desktop_video_open";
+    fn fb_win_desktop_video_open(handle: u64, monitor: u32, path: [u8], volume: u32) -> i32 = "fb_win_desktop_video_open";
     @target(os: "windows")
     fn fb_win_desktop_tick(handle: u64, timeout_ms: u32) -> i32 = "fb_win_desktop_tick";
     @target(os: "windows")
@@ -65,8 +65,9 @@ pub fn live_pump(handle: u64, timeout_ms: u32) -> i32 needs { frame_blood.win.De
 }
 
 /// Opens a video file with Media Foundation on `monitor` (0-based, loops on EOF). Returns 0 on success.
-pub fn video_open(handle: u64, monitor: u32, path: str) -> i32 needs { frame_blood.win.Desktop } {
-    if std.os.target() is .Windows { Desktop.fb_win_desktop_video_open(handle, monitor, path) } else { -1 }
+/// `volume` 0-100 (0 = muted, no audio client is created).
+pub fn video_open(handle: u64, monitor: u32, path: str, volume: u64) -> i32 needs { frame_blood.win.Desktop } {
+    if std.os.target() is .Windows { Desktop.fb_win_desktop_video_open(handle, monitor, path, volume.to_u32()) } else { -1 }
 }
 
 /// One event-loop + video-present step. Returns 0 when the host should exit, 1 otherwise.

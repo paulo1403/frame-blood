@@ -9,7 +9,7 @@ pub enum Command {
     Doctor
     Apply { path: str }
     Live { path: str, every_secs: u64, shuffle: bool }
-    Video { path: str }
+    Video { path: str, volume: u64 }
     Unknown { arg: str }
 }
 
@@ -20,7 +20,24 @@ pub fn parse(args: Vec<str>) -> Command {
     if first == "--version" || first == "-V" || first == "version" { return .Version }
     if first == "doctor" { return .Doctor }
     if first == "apply" && args.len() >= 2 { return .Apply { path: args[1].clone() } }
-    if first == "video" && args.len() >= 2 { return .Video { path: args[1].clone() } }
+    if first == "video" && args.len() >= 2 {
+        let path = args[1].clone()
+        let volume: u64 = 0
+        let i: u64 = 2
+        while i < args.len() {
+            let a = args[i]
+            if a == "--volume" {
+                if i + 1 >= args.len() { return .Unknown { arg: "--volume" } }
+                let vol = std.num.parse_u64(args[i + 1]) ?? 101
+                if vol > 100 { return .Unknown { arg: args[i + 1].clone() } }
+                volume = vol
+                i += 2
+            } else {
+                return .Unknown { arg: a.clone() }
+            }
+        }
+        return .Video { path: path, volume: volume }
+    }
     if first == "live" && args.len() >= 2 {
         let path = args[1].clone()
         let every: u64 = 0
@@ -51,7 +68,8 @@ pub fn version_text() -> str {
 }
 
 pub fn help_text() -> str {
-    "frame-blood 0.7.0 - experimental live wallpaper engine in Blood\n\nUsage:\n  frame-blood --help                    Show this help\n  frame-blood --version                 Show the version\n  frame-blood doctor                    Show the detected platform and backend\n  frame-blood apply <image>             Set a static wallpaper image\n  frame-blood live <image|video|folder> [--every SECONDS] [--shuffle]\n                                        Show behind desktop icons until Ctrl+C (Windows; Linux X11)\n  frame-blood video <file>              Play a looping video behind desktop icons (Windows, M2)\n\nM0: static images on Windows (SystemParametersInfoW) and Linux (GNOME, KDE, Sway, X11/feh).\nM1: live host window behind desktop icons on Windows.\nM2: mixed image+video playlists, multi-monitor, Linux X11 host, video wallpapers (Windows via Media Foundation), auto-pause (fullscreen/battery).\n"
+    "frame-blood 0.7.0 - experimental live wallpaper engine in Blood\n\nUsage:\n  frame-blood --help                    Show this help\n  frame-blood --version                 Show the version\n  frame-blood doctor                    Show the detected platform and backend\n  frame-blood apply <image>             Set a static wallpaper image\n  frame-blood live <image|video|folder> [--every SECONDS] [--shuffle]\n                                        Show behind desktop icons until Ctrl+C (Windows; Linux X11)\n  frame-blood video <file> [--volume 0-100]
+                                        Play a looping video behind desktop icons, muted by default (Windows, M2)\n\nM0: static images on Windows (SystemParametersInfoW) and Linux (GNOME, KDE, Sway, X11/feh).\nM1: live host window behind desktop icons on Windows.\nM2: mixed image+video playlists, multi-monitor, Linux X11 host, video wallpapers (Windows via Media Foundation), auto-pause (fullscreen/battery).\n"
 }
 
 test "no arguments shows help" {
@@ -73,7 +91,20 @@ test "apply without path is unknown" {
 }
 
 test "video takes the file path" {
-    assert parse(["video", "clip.mp4"]) is .Video { path: "clip.mp4" }
+    assert parse(["video", "clip.mp4"]) is .Video { path: "clip.mp4", volume: 0 }
+}
+
+test "video parses --volume" {
+    assert parse(["video", "clip.mp4", "--volume", "50"]) is .Video { path: "clip.mp4", volume: 50 }
+    assert parse(["video", "clip.mp4", "--volume", "0"]) is .Video { path: "clip.mp4", volume: 0 }
+    assert parse(["video", "clip.mp4", "--volume", "100"]) is .Video { path: "clip.mp4", volume: 100 }
+}
+
+test "video rejects bad --volume" {
+    assert parse(["video", "clip.mp4", "--volume"]) is .Unknown { arg: "--volume" }
+    assert parse(["video", "clip.mp4", "--volume", "abc"]) is .Unknown { arg: "abc" }
+    assert parse(["video", "clip.mp4", "--volume", "101"]) is .Unknown { arg: "101" }
+    assert parse(["video", "clip.mp4", "--nope"]) is .Unknown { arg: "--nope" }
 }
 
 test "video without path is unknown" {
@@ -108,7 +139,7 @@ test "doctor is doctor" {
 test "help mentions apply, live, video and options" {
     assert help_text().contains("apply <image>")
     assert help_text().contains("live <image|video|folder>")
-    assert help_text().contains("video <file>")
+    assert help_text().contains("video <file> [--volume 0-100]")
     assert help_text().contains("--every")
     assert help_text().contains("--shuffle")
     assert help_text().contains("0.7.0")
