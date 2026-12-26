@@ -210,6 +210,13 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 36: M3.2u Invert, Vibrance, Levels (0.35.0)
+
+- [x] EffectKind/token/parse entries with timelines/scripts; ColorXf + vibrance in fb_xf_apply_d/fb_xf_premul; LayerLook.vibrance; fb_layer_look cases.
+- [x] GPU shader cpad.x vibrance + DrawItem.vib + set_color_cb(xf, vib); CPU call sites pass look.vibrance.
+- [x] Fixture tools/make_fx2_fixture.ps1 + tests/fixtures/we-fx2 selftest -168..-174; we-scene fx-color chain extended for GPU compare.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smoke; docs+version 0.35.0; commit+push+CI.
+
 ### Task 35: M3.2t native stock color effects (0.34.0)
 
 - [x] EffectKind/parse/token entries for hue/saturation/contrast/colorize with values, timelines and SceneScript bindings.

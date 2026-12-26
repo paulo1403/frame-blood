@@ -266,7 +266,10 @@ $sceneJson = @'
         { "file": "effects/saturation/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_saturation": 0.0 } } ] },
         { "file": "effects/contrast/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_contrast": 1.5 } } ] },
         { "file": "effects/hue/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_hue": 30.0 } } ] },
-        { "file": "effects/colorize/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_color": "1 0.6 0.2", "ui_editor_properties_strength": 0.5 } } ] }
+        { "file": "effects/colorize/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_color": "1 0.6 0.2", "ui_editor_properties_strength": 0.5 } } ] },
+        { "file": "effects/vibrance/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_vibrance": 0.6 } } ] },
+        { "file": "effects/levels/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_black": 0.1, "ui_editor_properties_white": 0.9 } } ] },
+        { "file": "effects/invert/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_amount": 0.25 } } ] }
       ] }
   ]
 }

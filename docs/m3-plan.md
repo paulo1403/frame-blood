@@ -224,6 +224,9 @@ deferred (`docs/linux-status.md`).
   entries, affine 3x4 color transform composed in effect order, timelines/scripts for their
   parameters, CPU (solid/image/particles/puppets) + GPU cbuffer b1 application; fixtures
   we-color (-158..-167) and we-scene fx-color chain (GPU compare).
+- **M3.2u more native effects Invert/Vibrance/Levels (DONE, 0.35.0)**: invert/levels affine
+  matrices, vibrance post-matrix scalar (CPU + GPU cpad.x), timelines/scripts for invert and
+  vibrance; fixture we-fx2 (-168..-174); we-scene fx-color chain extended (GPU compare).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
   user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
   SceneScript (embedded QuickJS; property scripts, mouse/time/audio input); puppet `.mdl`
