@@ -320,6 +320,9 @@ deferred (`docs/linux-status.md`).
 - **M3.4l vertex-stage shaders (DONE, 0.62.0)**: pass `vertexshader` (.vert/.glsl) ->
   attribute/gl_Position/varying, vs_4_0 compile, VS cbuffer b0, CPU affine quad reference;
   fixture we-shadervert (-300..-302) and GPU compare (-111..-114).
+- **M3.4m preprocessor conditionals + function-like macros (DONE, 0.63.0)**: #if/#ifdef/#ifndef/
+  #elif/#else/#endif, defined()/integer const-expr evaluator, #define F(x) macros, line continuation;
+  fixture we-shadercond (-303..-305) and GPU compare (-115..-117).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

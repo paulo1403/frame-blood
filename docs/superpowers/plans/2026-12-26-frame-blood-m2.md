@@ -210,6 +210,13 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 64: M3.4m shader preprocessor conditionals + function-like macros (0.63.0)
+
+- [x] Conditional stack (#if/#ifdef/#ifndef/#elif/#else/#endif), integer constant-expression evaluator with defined(), inactive branch skipping.
+- [x] Function-like macros #define F(a,b) body with arg splitting/expansion and token substitution; backslash line continuation.
+- [x] Fixture tools/make_shadercond_fixture.ps1 + tests/fixtures/we-shadercond selftest -303..-305; GPU-vs-CPU selftest -115..-117.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smokes; docs+version 0.63.0; commit+push+CI.
+
 ### Task 63: M3.4l vertex-stage custom shaders: attribute/gl_Position/varying + vs_4_0 compile (0.62.0)
 
 - [x] Parser vertex mode with attribute declarations; vertex HLSL emitter (VSIn/VSOut, uniforms, consts, helpers) compiled vs_4_0 with its own cbuffer b0.

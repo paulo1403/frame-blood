@@ -7056,11 +7056,49 @@ struct GlslParser {
     }
 };
 
-/* M3.4k: tiny GLSL preprocessor: object-like `#define NAME body` / `#undef NAME` macros and
- * dropping of other directive lines (#version/#extension/#ifdef/... without conditionals). */
-static std::string glsl_subst_macros(const std::string &line, const std::map<std::string, std::string> &macros,
+/* M3.4k/M3.4m: tiny GLSL preprocessor: object-like and function-like `#define` macros,
+ * `#undef`, and conditional compilation (#if/#ifdef/#ifndef/#elif/#else/#endif with integer
+ * constant expressions incl. defined()); other directive lines are dropped. */
+struct GlslMacro {
+    bool func = false;
+    std::vector<std::string> params;
+    std::string body;
+};
+static std::string glsl_subst_macros(const std::string &line, const std::map<std::string, GlslMacro> &macros,
+                                     int depth);
+
+static std::string glsl_subst_params(const std::string &body, const std::vector<std::string> &params,
+                                     const std::vector<std::string> &args) {
+    auto id0 = [](unsigned char c) { return std::isalpha(c) != 0 || c == '_'; };
+    auto idc = [](unsigned char c) { return std::isalnum(c) != 0 || c == '_'; };
+    std::string out;
+    size_t i = 0;
+    while (i < body.size()) {
+        const unsigned char c = (unsigned char)body[i];
+        if (id0(c)) {
+            size_t j = i + 1;
+            while (j < body.size() && idc((unsigned char)body[j])) j++;
+            const std::string id = body.substr(i, j - i);
+            bool done = false;
+            for (size_t k = 0; k < params.size(); k++) {
+                if (params[k] == id) {
+                    out += args[k];
+                    done = true;
+                    break;
+                }
+            }
+            if (!done) out += id;
+            i = j;
+        } else {
+            out += body[i++];
+        }
+    }
+    return out;
+}
+
+static std::string glsl_subst_macros(const std::string &line, const std::map<std::string, GlslMacro> &macros,
                                      int depth) {
-    if (macros.empty() || depth > 12) return line;
+    if (macros.empty() || depth > 16) return line;
     auto id0 = [](unsigned char c) { return std::isalpha(c) != 0 || c == '_'; };
     auto idc = [](unsigned char c) { return std::isalnum(c) != 0 || c == '_'; };
     std::string out;
@@ -7072,67 +7110,442 @@ static std::string glsl_subst_macros(const std::string &line, const std::map<std
             while (j < line.size() && idc((unsigned char)line[j])) j++;
             const std::string id = line.substr(i, j - i);
             auto it = macros.find(id);
-            if (it != macros.end()) out += glsl_subst_macros(it->second, macros, depth + 1);
-            else out += id;
-            i = j;
+            if (it == macros.end()) {
+                out += id;
+                i = j;
+                continue;
+            }
+            const GlslMacro &m = it->second;
+            if (!m.func) {
+                out += glsl_subst_macros(m.body, macros, depth + 1);
+                i = j;
+                continue;
+            }
+            /* Function-like macro: requires a '(' after optional spaces/tabs. */
+            size_t k = j;
+            while (k < line.size() && (line[k] == ' ' || line[k] == '\t')) k++;
+            if (k >= line.size() || line[k] != '(') {
+                out += id;
+                i = j;
+                continue;
+            }
+            int par = 0;
+            std::vector<std::string> args;
+            std::string cur;
+            size_t p = k + 1;
+            bool closed = false;
+            for (; p < line.size(); p++) {
+                const char ch = line[p];
+                if (ch == '(') {
+                    par++;
+                    cur += ch;
+                } else if (ch == ')') {
+                    if (par == 0) {
+                        args.push_back(cur);
+                        closed = true;
+                        break;
+                    }
+                    par--;
+                    cur += ch;
+                } else if (ch == ',' && par == 0) {
+                    args.push_back(cur);
+                    cur.clear();
+                } else {
+                    cur += ch;
+                }
+            }
+            if (!closed) {
+                out += id;
+                i = j;
+                continue;
+            }
+            if (m.params.empty() && args.size() == 1 && args[0].find_first_not_of(" \t") == std::string::npos)
+                args.clear();
+            if (args.size() != m.params.size()) {
+                out += id;
+                i = j;
+                continue;
+            }
+            for (std::string &a1 : args) {
+                size_t s = a1.find_first_not_of(" \t");
+                size_t e2 = a1.find_last_not_of(" \t");
+                a1 = (s == std::string::npos) ? std::string() : a1.substr(s, e2 - s + 1);
+                a1 = glsl_subst_macros(a1, macros, depth + 1);
+            }
+            const std::string exp = glsl_subst_params(m.body, m.params, args);
+            out += glsl_subst_macros(exp, macros, depth + 1);
+            i = p + 1;
         } else {
             out += line[i++];
         }
     }
     return out;
 }
-static std::string glsl_preprocess(const std::string &src) {
-    std::map<std::string, std::string> macros;
+
+/* Resolve `defined(NAME)` / `defined NAME` in a #if expression to 1/0 before macro expansion. */
+static std::string glsl_resolve_defined(const std::string &expr, const std::map<std::string, GlslMacro> &macros) {
+    auto id0 = [](unsigned char c) { return std::isalpha(c) != 0 || c == '_'; };
+    auto idc = [](unsigned char c) { return std::isalnum(c) != 0 || c == '_'; };
     std::string out;
     size_t i = 0;
-    const size_t n = src.size();
-    while (i <= n) {
-        size_t e = src.find('\n', i);
-        if (e == std::string::npos) e = n;
-        std::string line = src.substr(i, e - i);
-        i = e + 1;
-        size_t p = line.find_first_not_of(" \t\r");
-        if (p != std::string::npos && line[p] == '#') {
+    while (i < expr.size()) {
+        const unsigned char c = (unsigned char)expr[i];
+        if (id0(c)) {
+            size_t j = i + 1;
+            while (j < expr.size() && idc((unsigned char)expr[j])) j++;
+            const std::string id = expr.substr(i, j - i);
+            if (id == "defined") {
+                size_t k = j;
+                while (k < expr.size() && (expr[k] == ' ' || expr[k] == '\t')) k++;
+                bool paren = false;
+                if (k < expr.size() && expr[k] == '(') {
+                    paren = true;
+                    k++;
+                    while (k < expr.size() && (expr[k] == ' ' || expr[k] == '\t')) k++;
+                }
+                const size_t ns = k;
+                while (k < expr.size() && idc((unsigned char)expr[k])) k++;
+                const std::string name = expr.substr(ns, k - ns);
+                if (paren) {
+                    while (k < expr.size() && expr[k] != ')') k++;
+                    if (k < expr.size()) k++;
+                }
+                out += macros.count(name) ? " 1 " : " 0 ";
+                i = k;
+                continue;
+            }
+            out += id;
+            i = j;
+        } else {
+            out += expr[i++];
+        }
+    }
+    return out;
+}
+
+/* Small integer constant-expression evaluator for #if/#elif (C-like precedence, unknown
+ * identifiers evaluate to 0). */
+struct GlslPpExpr {
+    const std::string &s;
+    size_t i = 0;
+    bool ok = true;
+    explicit GlslPpExpr(const std::string &src) : s(src) {}
+    void ws() {
+        while (i < s.size() && std::isspace((unsigned char)s[i])) i++;
+    }
+    bool eat(const char *t) {
+        ws();
+        const size_t n = strlen(t);
+        if (s.compare(i, n, t) == 0) {
+            i += n;
+            return true;
+        }
+        return false;
+    }
+    bool eat1(char c, char not2 = 0) {
+        ws();
+        if (i < s.size() && s[i] == c && (not2 == 0 || i + 1 >= s.size() || s[i + 1] != not2)) {
+            i++;
+            return true;
+        }
+        return false;
+    }
+    long long parse_or() {
+        long long v = parse_and();
+        while (eat("||")) {
+            const long long r = parse_and();
+            v = (v != 0 || r != 0) ? 1 : 0;
+        }
+        return v;
+    }
+    long long parse_and() {
+        long long v = parse_bitor();
+        while (eat("&&")) {
+            const long long r = parse_bitor();
+            v = (v != 0 && r != 0) ? 1 : 0;
+        }
+        return v;
+    }
+    long long parse_bitor() {
+        long long v = parse_bitxor();
+        while (eat1('|', '|')) v |= parse_bitxor();
+        return v;
+    }
+    long long parse_bitxor() {
+        long long v = parse_bitand();
+        while (eat1('^')) v ^= parse_bitand();
+        return v;
+    }
+    long long parse_bitand() {
+        long long v = parse_eq();
+        while (eat1('&', '&')) v &= parse_eq();
+        return v;
+    }
+    long long parse_eq() {
+        long long v = parse_rel();
+        for (;;) {
+            if (eat("==")) v = (v == parse_rel()) ? 1 : 0;
+            else if (eat("!=")) v = (v != parse_rel()) ? 1 : 0;
+            else break;
+        }
+        return v;
+    }
+    long long parse_rel() {
+        long long v = parse_shift();
+        for (;;) {
+            if (eat("<=")) v = (v <= parse_shift()) ? 1 : 0;
+            else if (eat(">=")) v = (v >= parse_shift()) ? 1 : 0;
+            else if (eat1('<')) v = (v < parse_shift()) ? 1 : 0;
+            else if (eat1('>')) v = (v > parse_shift()) ? 1 : 0;
+            else break;
+        }
+        return v;
+    }
+    long long parse_shift() {
+        long long v = parse_add();
+        for (;;) {
+            if (eat("<<")) v = v << (parse_add() & 63);
+            else if (eat(">>")) v = v >> (parse_add() & 63);
+            else break;
+        }
+        return v;
+    }
+    long long parse_add() {
+        long long v = parse_mul();
+        for (;;) {
+            if (eat1('+')) v += parse_mul();
+            else if (eat1('-')) v -= parse_mul();
+            else break;
+        }
+        return v;
+    }
+    long long parse_mul() {
+        long long v = parse_unary();
+        for (;;) {
+            if (eat1('*')) v *= parse_unary();
+            else if (eat1('/')) {
+                const long long r = parse_unary();
+                v = r ? v / r : 0;
+            } else if (eat1('%')) {
+                const long long r = parse_unary();
+                v = r ? v % r : 0;
+            } else {
+                break;
+            }
+        }
+        return v;
+    }
+    long long parse_unary() {
+        if (eat1('!')) return parse_unary() == 0 ? 1 : 0;
+        if (eat1('~')) return ~parse_unary();
+        if (eat1('-')) return -parse_unary();
+        if (eat1('+')) return parse_unary();
+        return parse_primary();
+    }
+    long long parse_primary() {
+        ws();
+        if (i < s.size() && s[i] == '(') {
+            i++;
+            const long long v = parse_or();
+            eat(")");
+            return v;
+        }
+        if (i < s.size() && std::isdigit((unsigned char)s[i])) {
+            const char *start = s.c_str() + i;
+            char *end = nullptr;
+            const long long v = std::strtoll(start, &end, 0);
+            if (end && end != start) {
+                i = (size_t)(end - s.c_str());
+                return v;
+            }
+        }
+        if (i < s.size() && (std::isalpha((unsigned char)s[i]) || s[i] == '_')) {
+            while (i < s.size() && (std::isalnum((unsigned char)s[i]) || s[i] == '_')) i++;
+            return 0;
+        }
+        ok = false;
+        i = s.size();
+        return 0;
+    }
+};
+static long long glsl_eval_pp_cond(const std::string &expr, const std::map<std::string, GlslMacro> &macros) {
+    std::string r = glsl_resolve_defined(expr, macros);
+    r = glsl_subst_macros(r, macros, 0);
+    GlslPpExpr p(r);
+    const long long v = p.parse_or();
+    return p.ok ? v : 0;
+}
+
+static std::string glsl_preprocess(const std::string &src) {
+    std::map<std::string, GlslMacro> macros;
+    /* Join backslash-continued lines first. */
+    std::vector<std::string> lines;
+    {
+        std::string cur;
+        size_t i = 0;
+        while (i <= src.size()) {
+            size_t e = src.find('\n', i);
+            const bool at_end = e == std::string::npos;
+            if (at_end) e = src.size();
+            std::string line = src.substr(i, e - i);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            i = e + 1;
+            if (!line.empty() && line.back() == '\\') {
+                line.pop_back();
+                cur += line;
+                if (at_end) {
+                    lines.push_back(cur);
+                    cur.clear();
+                    break;
+                }
+                continue;
+            }
+            cur += line;
+            lines.push_back(cur);
+            cur.clear();
+            if (at_end) break;
+        }
+    }
+    struct PpCond {
+        bool parent = true;
+        bool active = true;
+        bool taken = false;
+    };
+    std::vector<PpCond> cond;
+    auto cur_active = [&]() { return cond.empty() ? true : cond.back().active; };
+    std::string out;
+    for (const std::string &raw : lines) {
+        const size_t p = raw.find_first_not_of(" \t\r");
+        if (p != std::string::npos && raw[p] == '#') {
             size_t q = p + 1;
-            while (q < line.size() && (line[q] == ' ' || line[q] == '\t')) q++;
-            size_t ns = q;
-            while (q < line.size() && (std::isalnum((unsigned char)line[q]) || line[q] == '_')) q++;
-            const std::string dir = line.substr(ns, q - ns);
-            std::string rest = line.substr(q);
+            while (q < raw.size() && (raw[q] == ' ' || raw[q] == '\t')) q++;
+            const size_t ns = q;
+            while (q < raw.size() && (std::isalnum((unsigned char)raw[q]) || raw[q] == '_')) q++;
+            const std::string dir = raw.substr(ns, q - ns);
+            std::string rest = raw.substr(q);
             const size_t c1 = rest.find("//");
             if (c1 != std::string::npos) rest.erase(c1);
             const size_t c2 = rest.find("/*");
             if (c2 != std::string::npos) rest.erase(c2);
+            auto first_ident = [&](const std::string &s) {
+                const size_t a = s.find_first_not_of(" \t\r");
+                size_t b = a;
+                if (a != std::string::npos)
+                    while (b < s.size() && (std::isalnum((unsigned char)s[b]) || s[b] == '_')) b++;
+                return a == std::string::npos ? std::string() : s.substr(a, b - a);
+            };
+            if (dir == "ifdef" || dir == "ifndef" || dir == "if") {
+                PpCond c;
+                c.parent = cur_active();
+                if (!c.parent) {
+                    c.active = false;
+                    c.taken = true;
+                } else if (dir == "if") {
+                    const bool v = glsl_eval_pp_cond(rest, macros) != 0;
+                    c.active = v;
+                    c.taken = v;
+                } else {
+                    const std::string name = first_ident(rest);
+                    bool v = macros.count(name) != 0;
+                    if (dir == "ifndef") v = !v;
+                    c.active = v;
+                    c.taken = v;
+                }
+                cond.push_back(c);
+                out += '\n';
+                continue;
+            }
+            if (dir == "elif") {
+                if (!cond.empty()) {
+                    PpCond &c = cond.back();
+                    if (!c.parent || c.taken) {
+                        c.active = false;
+                    } else {
+                        const bool v = glsl_eval_pp_cond(rest, macros) != 0;
+                        c.active = v;
+                        if (v) c.taken = true;
+                    }
+                }
+                out += '\n';
+                continue;
+            }
+            if (dir == "else") {
+                if (!cond.empty()) {
+                    PpCond &c = cond.back();
+                    c.active = c.parent && !c.taken;
+                    if (c.active) c.taken = true;
+                }
+                out += '\n';
+                continue;
+            }
+            if (dir == "endif") {
+                if (!cond.empty()) cond.pop_back();
+                out += '\n';
+                continue;
+            }
+            if (!cur_active()) {
+                out += '\n';
+                continue;
+            }
             if (dir == "define") {
-                size_t a = rest.find_first_not_of(" \t\r");
+                const size_t a = rest.find_first_not_of(" \t\r");
                 if (a != std::string::npos) {
                     size_t b = a;
                     while (b < rest.size() && (std::isalnum((unsigned char)rest[b]) || rest[b] == '_')) b++;
                     const std::string name = rest.substr(a, b - a);
-                    if (b < rest.size() && rest[b] == '(') {
-                        /* function-like macro: not supported, ignored */
-                    } else if (!name.empty()) {
-                        size_t bs = rest.find_first_not_of(" \t\r", b);
+                    if (!name.empty()) {
+                        GlslMacro m;
+                        if (b < rest.size() && rest[b] == '(') {
+                            /* function-like macro: immediately '(' with no whitespace */
+                            const size_t close = rest.find(')', b + 1);
+                            if (close == std::string::npos) {
+                                out += '\n';
+                                continue;
+                            }
+                            m.func = true;
+                            const std::string plist = rest.substr(b + 1, close - b - 1);
+                            size_t pi = 0;
+                            while (pi <= plist.size()) {
+                                const size_t ce = plist.find(',', pi);
+                                std::string pn =
+                                    plist.substr(pi, ce == std::string::npos ? std::string::npos : ce - pi);
+                                const size_t s = pn.find_first_not_of(" \t");
+                                const size_t e2 = pn.find_last_not_of(" \t");
+                                pn = s == std::string::npos ? std::string() : pn.substr(s, e2 - s + 1);
+                                if (!pn.empty()) m.params.push_back(pn);
+                                if (ce == std::string::npos) break;
+                                pi = ce + 1;
+                            }
+                            rest = rest.substr(close + 1);
+                        } else {
+                            rest = rest.substr(b);
+                        }
+                        const size_t bs = rest.find_first_not_of(" \t\r");
                         std::string body = bs == std::string::npos ? std::string() : rest.substr(bs);
-                        while (!body.empty() && (body.back() == ' ' || body.back() == '\t' || body.back() == '\r'))
+                        while (!body.empty() &&
+                               (body.back() == ' ' || body.back() == '\t' || body.back() == '\r'))
                             body.pop_back();
-                        macros[name] = body;
+                        m.body = body;
+                        macros[name] = m;
                     }
                 }
-            } else if (dir == "undef") {
-                size_t a = rest.find_first_not_of(" \t\r");
-                if (a != std::string::npos) {
-                    size_t b = a;
-                    while (b < rest.size() && (std::isalnum((unsigned char)rest[b]) || rest[b] == '_')) b++;
-                    macros.erase(rest.substr(a, b - a));
-                }
+                out += '\n';
+                continue;
+            }
+            if (dir == "undef") {
+                macros.erase(first_ident(rest));
+                out += '\n';
+                continue;
             }
             out += '\n';
             continue;
         }
-        out += glsl_subst_macros(line, macros, 0);
+        if (!cur_active()) {
+            out += '\n';
+            continue;
+        }
+        out += glsl_subst_macros(raw, macros, 0);
         out += '\n';
-        if (e == n) break;
     }
     return out;
 }
@@ -16492,6 +16905,43 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -300;
             }
         }
+        /* M3.4m preprocessor conditionals (#if/#ifdef/#ifndef/#elif/#else/#endif) + function-like macros. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-shadercond";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "ignored") != nullptr || strstr(diag, "unsupported") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -303;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                    return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                           std::abs(at(x, y, 0) - B) <= tol;
+                };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -303;
+                }
+                /* GAIN(0.5)+ADD(0.5,1.25)+extra()+u_Amount = 1+1.75+0.25+0.25 = 3.25 on the layer. */
+                if (!near3(32, 18, 83, 83, 41, 5)) {
+                    fb_win_scene_close(fx);
+                    return -304;
+                }
+                if (!near3(20, 18, 25, 51, 76, 4)) {
+                    fb_win_scene_close(fx);
+                    return -305;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -303;
+            }
+        }
         return 0;
     }
     return 0;
@@ -19117,6 +19567,65 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(vts);
                 fb_win_scene_close(vts);
+            }
+        }
+        /* M3.4m: preprocessor conditionals + function-like macros GPU vs CPU at 256x144. */
+        if (result == 0) {
+            const char *cndir = "tests/fixtures/we-shadercond";
+            FbScene *cns = nullptr;
+            if (fb_win_scene_open((const uint8_t *)cndir, strlen(cndir), &cns, nullptr, 0) != 0 || !cns) {
+                result = -115;
+            } else {
+                if (fb_win_scene_gpu_prepare(cns, dev, ctx, nullptr, 0) != 0) {
+                    result = -115;
+                } else {
+                    fb_win_scene_set_time(cns, 0.0);
+                    if (fb_win_scene_gpu_draw(cns, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -115;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mN = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mN);
+                        if (FAILED(hr) || !mN.pData) {
+                            result = -115;
+                        } else {
+                            if (fb_win_scene_compose(cns, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -115;
+                            } else {
+                                size_t badN = 0;
+                                int mdN = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mN.pData), mN.RowPitch,
+                                                    cpu.data(), W, H, &badN, &mdN)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-shadercond: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badN, W * H, mdN);
+                                    result = -116;
+                                } else {
+                                    /* layer centered at world (32,18) -> px 112..143, py 56..87; sample (128,72). */
+                                    const uint8_t *gr =
+                                        reinterpret_cast<const uint8_t *>(mN.pData) + (size_t)72 * mN.RowPitch;
+                                    const uint8_t *crr = cpu.data() + (size_t)72 * (size_t)W * 4;
+                                    auto close_to = [](int v, int e) { return v >= e - 8 && v <= e + 8; };
+                                    if (!close_to(gr[128 * 4 + 0], 83) || !close_to(gr[128 * 4 + 1], 83) ||
+                                        !close_to(gr[128 * 4 + 2], 41) || !close_to(crr[128 * 4 + 2], 83) ||
+                                        !close_to(crr[128 * 4 + 1], 83) || !close_to(crr[128 * 4 + 0], 41) ||
+                                        !close_to(gr[16 * 4 + 0], 25) || !close_to(gr[16 * 4 + 2], 76)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest shadercond pixel: gpu=(%d,%d,%d) cpu=(%d,%d,%d) bg=(%d,%d,%d)\n",
+                                                gr[128 * 4 + 0], gr[128 * 4 + 1], gr[128 * 4 + 2], crr[128 * 4 + 2],
+                                                crr[128 * 4 + 1], crr[128 * 4 + 0], gr[16 * 4 + 0], gr[16 * 4 + 1],
+                                                gr[16 * 4 + 2]);
+                                        result = -117;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(cns);
+                fb_win_scene_close(cns);
             }
         }
     } while (0);
