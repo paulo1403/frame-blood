@@ -71,6 +71,8 @@
  *     blur ping-pong targets (CPU bilinear taps + GPU ps_blur dir vector).
  *   - M3.2x glow: blurred copy added additively over the canvas followed by the sharp layer
  *     (scale/intensity constants; CPU blur+add and GPU blend_add composite).
+ *   - M3.2y bloom: bright-pass threshold (ColorPost bright_pass / GPU cpad.w mode 2) before
+ *     the blur, additive halo and sharp layer.
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes

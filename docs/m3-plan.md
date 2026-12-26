@@ -101,7 +101,7 @@ deferred (`docs/linux-status.md`).
   `particles/sparks.json` (additive, sphererandom, movement+alphafade+sizechange) and `fx-gpu`
   image layer (tint+opacity+scroll on checker); new loose `tests/fixtures/we-fx` +
   `tools/make_fx_fixture.ps1` (tint+opacity exact pixels, brightness, scroll toggle, blur halo,
-  hidden effect ignored, unsupported `bloom` diagnostic).
+  hidden effect ignored, unsupported `waves` diagnostic).
 - Verified: `fb_win_scene_selftest` rc=0 (effects/blur/scroll pixel checks, dust present & moving
   -72/-73, sparks present -74, we-fx -63..-71); `fb_win_scene_gpu_selftest` rc=0 (4 times x 2
   cursors with particles + effects; compare tolerance: <=1% pixels >4 LSB, <=0.1% edge pixels
@@ -236,6 +236,10 @@ deferred (`docs/linux-status.md`).
 - **M3.2x Glow (DONE, 0.38.0)**: blur + additive composite + sharp layer on top via existing
   ping-pong targets CPU/GPU (scale/intensity params); fixture we-glow (-186..-189) and
   we-scene fx-glow (GPU compare).
+- **M3.2y Bloom with bright-pass (DONE, 0.39.0)**: bloom token/params (threshold, scale,
+  intensity), ColorPost bright_pass stage (CPU + GPU cpad.w mode 2), blur + additive halo +
+  sharp layer; fixture we-bloom (-190..-194) and we-scene fx-bloom (GPU compare); we-fx
+  unsupported diagnostic now uses `waves`.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
   user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
   SceneScript (embedded QuickJS; property scripts, mouse/time/audio input); puppet `.mdl`

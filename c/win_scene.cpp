@@ -1804,7 +1804,7 @@ struct PropScript {
  * Built-in stock effect names recognised by path (effects/<kind>/effect.json) or by the
  * project-local effect definition/material text. Parameters are read from every pass's
  * constantshadervalues with the editor's ui_editor_properties_* uniforms. */
-enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17 };
+enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18 };
 
 constexpr double kBlurPxPerScale = 8.0;
 constexpr int kMaxBlurRadiusPx = 64;
@@ -1819,6 +1819,7 @@ struct ColorPost {
     double vibrance = 0.0; /* M3.2u: selective saturation boost (-1..4) */
     double posterize = 0.0; /* M3.2v: quantize levels 2..16 (0 = off) */
     bool threshold_on = false; /* M3.2v: hard luma threshold */
+    bool bright_pass = false; /* M3.2y bloom bright-pass: zero pixels with luma < threshold */
     double threshold = 0.5;
 };
 
@@ -1852,6 +1853,8 @@ struct LayerEffect {
     /* M3.2x glow (clean-room blur+additive approximation) */
     double glow_x = 1.0, glow_y = 1.0;     /* Glow: blur radius = scale * kBlurPxPerScale */
     double glow_intensity = 1.0;           /* Glow: additive intensity multiplier (0..8) */
+    /* M3.2y bloom */
+    double glow_threshold = 0.5;           /* Bloom: bright-pass luma threshold (0..1) */
     /* M3.2b timelines on effect parameters (c0..) sampled at the scene clock */
     Timeline anim_color, anim_alpha, anim_brightness, anim_speed, anim_repeat, anim_blur;
     /* M3.2t timelines/scripts for the color effects */
@@ -4521,6 +4524,7 @@ static int fb_effect_kind_token(const std::string &text) {
     if (l.find("posterize") != std::string::npos) return (int)EffectKind::Posterize;
     if (l.find("threshold") != std::string::npos) return (int)EffectKind::Threshold;
     if (l.find("glow") != std::string::npos) return (int)EffectKind::Glow;
+    if (l.find("bloom") != std::string::npos) return (int)EffectKind::Bloom;
     return -1;
 }
 
@@ -4826,6 +4830,18 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, const std::st
             double gi = get_num("ui_editor_properties_intensity", -1.0);
             if (gi < 0.0) gi = get_num("ui_editor_properties_strength", 1.0);
             le.glow_intensity = std::clamp(gi, 0.0, 8.0);
+            break;
+        }
+        case EffectKind::Bloom: {
+            double sc[2] = {1.0, 1.0};
+            get_vec("ui_editor_properties_scale", sc, 2);
+            le.glow_x = std::clamp(std::fabs(sc[0]), 0.0, 32.0);
+            le.glow_y = std::clamp(std::fabs(sc[1]), 0.0, 32.0);
+            double gi = get_num("ui_editor_properties_intensity", -1.0);
+            if (gi < 0.0) gi = get_num("ui_editor_properties_strength", 1.0);
+            le.glow_intensity = std::clamp(gi, 0.0, 8.0);
+            double th = get_num("ui_editor_properties_threshold", 0.5);
+            le.glow_threshold = std::clamp(std::isfinite(th) ? th : 0.5, 0.0, 1.0);
             break;
         }
         }
@@ -7053,6 +7069,8 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             if (ef.kind == EffectKind::DirectionalBlur && ef.dir_length > 1e-9) has_blur = true;
             if (ef.kind == EffectKind::Glow && (ef.glow_x > 1e-9 || ef.glow_y > 1e-9 || ef.glow_intensity > 1e-9))
                 has_blur = true;
+            if (ef.kind == EffectKind::Bloom && (ef.glow_x > 1e-9 || ef.glow_y > 1e-9 || ef.glow_intensity > 1e-9))
+                has_blur = true;
             auto animating = [](const Timeline &tl) { return tl.any() && !tl.paused; };
             if (animating(ef.anim_color) || animating(ef.anim_alpha) || animating(ef.anim_brightness) ||
                 animating(ef.anim_speed) || animating(ef.anim_repeat) || animating(ef.anim_blur) ||
@@ -7237,6 +7255,10 @@ static inline void fb_xf_apply_d(double &r, double &g, double &b, const ColorXf 
         const double l = fb_luma601(rr, gg, bb);
         const double v = l >= post.threshold ? 1.0 : 0.0;
         rr = gg = bb = v;
+    } else if (post.bright_pass) {
+        /* M3.2y bloom bright-pass: keep original color above the luma threshold, zero below. */
+        const double l = fb_luma601(rr, gg, bb);
+        if (l < post.threshold) rr = gg = bb = 0.0;
     }
     r = rr;
     g = gg;
@@ -7246,7 +7268,9 @@ static inline void fb_xf_apply_d(double &r, double &g, double &b, const ColorXf 
  * transform, clamp, premultiply). */
 static inline void fb_xf_premul(const ColorXf &xf, const ColorPost &post, double &r, double &g, double &b,
                                 double a) {
-    if ((xf.identity && post.vibrance == 0.0 && post.posterize < 2.0 && !post.threshold_on) || !(a > 1e-9)) return;
+    if ((xf.identity && post.vibrance == 0.0 && post.posterize < 2.0 && !post.threshold_on && !post.bright_pass) ||
+        !(a > 1e-9))
+        return;
     double sr = r / a, sg = g / a, sb = b / a;
     fb_xf_apply_d(sr, sg, sb, xf, post);
     r = sr * a;
@@ -7269,8 +7293,10 @@ struct LayerLook {
     bool blur_dir = false;
     double blur_dx = 0.0, blur_dy = 0.0;
     int blur_radius = 0;
-    /* M3.2x glow: blurred copy added over the canvas before the sharp layer */
+    /* M3.2x glow / M3.2y bloom: blurred copy added over the canvas before the sharp layer */
     bool glow = false;
+    bool glow_bright_pass = false; /* M3.2y bloom: bright-pass the layer before blurring */
+    double glow_threshold = 0.5;
     double glow_intensity = 1.0;
 };
 
@@ -7608,6 +7634,19 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
             lk.blur_dir = false;
             lk.blur_radius = 0;
             lk.glow = true;
+            lk.glow_bright_pass = false;
+            lk.glow_intensity = std::clamp(ef.glow_intensity, 0.0, 8.0);
+            lk.blur_x = std::clamp(ef.glow_x, 0.0, 32.0);
+            lk.blur_y = std::clamp(ef.glow_y, 0.0, 32.0);
+            lk.has_blur = true;
+            break;
+        }
+        case EffectKind::Bloom: {
+            lk.blur_dir = false;
+            lk.blur_radius = 0;
+            lk.glow = true;
+            lk.glow_bright_pass = true;
+            lk.glow_threshold = std::clamp(ef.glow_threshold, 0.0, 1.0);
             lk.glow_intensity = std::clamp(ef.glow_intensity, 0.0, 8.0);
             lk.blur_x = std::clamp(ef.glow_x, 0.0, 32.0);
             lk.blur_y = std::clamp(ef.glow_y, 0.0, 32.0);
@@ -8237,7 +8276,12 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
         if (sc.blur_a.size() != npix * 4) sc.blur_a.assign(npix * 4, 0.0f);
         if (sc.blur_b.size() != npix * 4) sc.blur_b.assign(npix * 4, 0.0f);
         std::fill(sc.blur_a.begin(), sc.blur_a.end(), 0.0f);
-        raster_layer(L, sc.blur_a.data(), look);
+        LayerLook blur_look = look;
+        if (look.glow && look.glow_bright_pass) {
+            blur_look.post.bright_pass = true;
+            blur_look.post.threshold = look.glow_threshold;
+        }
+        raster_layer(L, sc.blur_a.data(), blur_look);
         const float *result = nullptr;
         if (bdir > 0) {
             fb_dir_blur(sc.blur_a.data(), sc.blur_b.data(), ow, oh, bdx, bdy, bdir);
@@ -9048,7 +9092,7 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 auto at = [&](const std::vector<uint8_t> &img, int x, int y, int ch) {
                     return (int)img[((size_t)y * W + x) * 4 + ch];
                 };
-                if (strstr(diag, "1 unsupported effect(s) skipped (first: bloom)") == nullptr ||
+                if (strstr(diag, "1 unsupported effect(s) skipped (first: waves)") == nullptr ||
                     strstr(diag, "invert") != nullptr) {
                     fb_win_scene_close(fx);
                     return -63;
@@ -10582,6 +10626,58 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -186;
             }
         }
+        /* M3.2y Bloom: bright-pass threshold before blur, additive halo, sharp layer on top. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-bloom";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "ignored") != nullptr || strstr(diag, "unsupported") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -190;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -190;
+                }
+                /* bright square center (44,18): sharp white. */
+                if (at(44, 18, 2) < 250 || at(44, 18, 1) < 250 || at(44, 18, 0) < 250) {
+                    fb_win_scene_close(fx);
+                    return -191;
+                }
+                /* bright halo at (50,18): 6/17 horizontal * 8/17 vertical of white added over clear
+                 * (0.1,0.2,0.3) -> (68,93,119). */
+                {
+                    const int R = at(50, 18, 2), G = at(50, 18, 1), B = at(50, 18, 0);
+                    if (R < 60 || R > 76 || G < 85 || G > 101 || B < 111 || B > 127) {
+                        fb_win_scene_close(fx);
+                        return -192;
+                    }
+                }
+                /* dim square (luma 0.6 < threshold 0.7) is dropped by the bright pass: sharp gray
+                 * (153,153,153) at (16,18) but no halo: (22,18) stays clear. */
+                {
+                    const int R = at(16, 18, 2), G = at(16, 18, 1), B = at(16, 18, 0);
+                    if (std::abs(R - 153) > 4 || std::abs(G - 153) > 4 || std::abs(B - 153) > 4) {
+                        fb_win_scene_close(fx);
+                        return -193;
+                    }
+                }
+                if (at(22, 18, 2) > 40 || at(22, 18, 1) > 70 || at(22, 18, 0) > 100 ||
+                    at(56, 18, 2) > 40 || at(56, 18, 1) > 70 || at(56, 18, 0) > 100) {
+                    fb_win_scene_close(fx);
+                    return -194;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -190;
+            }
+        }
         return 0;
     }
     return 0;
@@ -10658,7 +10754,10 @@ const char kFbGpuPS[] =
     "        float pn = plevels - 1.0;\n"
     "        rgb = saturate(floor(rgb * pn + 0.5) / pn);\n"
     "    }\n"
-    "    if (cpad.w > 0.5) {\n"
+    "    if (cpad.w > 1.5) {\n"
+    "        float tl = dot(rgb, float3(0.299, 0.587, 0.114));\n"
+    "        if (tl < cpad.z) rgb = float3(0.0, 0.0, 0.0);\n"
+    "    } else if (cpad.w > 0.5) {\n"
     "        float tl = dot(rgb, float3(0.299, 0.587, 0.114));\n"
     "        rgb = tl >= cpad.z ? float3(1.0, 1.0, 1.0) : float3(0.0, 0.0, 0.0);\n"
     "    }\n"
@@ -11072,7 +11171,7 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
                         }
                         continue;
                     }
-                    if (ef.kind == EffectKind::Glow) {
+                    if (ef.kind == EffectKind::Glow || ef.kind == EffectKind::Bloom) {
                         if (ef.glow_intensity > 0.0) {
                             blur_quads++;
                             break;
@@ -11203,6 +11302,8 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         int dir_r = 0;
         bool glow = false; /* M3.2x additive blurred glow before the sharp layer */
         float glow_intensity = 1.0f;
+        bool bright_pass = false; /* M3.2y bloom: bright-pass applied on the blur-target pass */
+        float bright_threshold = 0.5f;
     };
     try {
         fb_build_eval(*scene);
@@ -11523,7 +11624,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
             }
             items.push_back({cursor, srv, point, look.has_scroll, 0, dir_blur || brx > 0 || bry > 0 || look.glow, brx,
                              bry, 0, look.xf, look.post, dir_blur, dir_x, dir_y, dir_r, look.glow,
-                             (float)look.glow_intensity});
+                             (float)look.glow_intensity, look.glow_bright_pass, (float)look.glow_threshold});
             cursor += 6;
         }
         /* M3.2d: one fullscreen composite quad per blur layer (white, UV 0..1 top-left). */
@@ -11585,7 +11686,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                                         (float)xf.m[1][0], (float)xf.m[1][1], (float)xf.m[1][2], (float)xf.m[1][3],
                                         (float)xf.m[2][0], (float)xf.m[2][1], (float)xf.m[2][2], (float)xf.m[2][3],
                                         (float)post.vibrance, (float)post.posterize, (float)post.threshold,
-                                        post.threshold_on ? 1.0f : 0.0f};
+                                        post.bright_pass ? 2.0f : (post.threshold_on ? 1.0f : 0.0f)};
                 memcpy(cm.pData, rows, sizeof(rows));
                 ctx->Unmap(g->cb_color, 0);
             }
@@ -11609,7 +11710,13 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 else smp0 = it.point ? g->sampler_point : g->sampler_linear;
                 ctx->PSSetSamplers(0, 1, &smp0);
                 ctx->PSSetShaderResources(0, 1, &it.srv);
-                set_color_cb(it.xf, it.post);
+                ColorPost first_post = it.post;
+                if (it.bright_pass) {
+                    first_post.bright_pass = true;
+                    first_post.threshold = (double)it.bright_threshold;
+                    first_post.threshold_on = false;
+                }
+                set_color_cb(it.xf, first_post);
                 ctx->Draw(6, it.start);
                 ID3D11ShaderResourceView *ns = nullptr;
                 ctx->PSSetShaderResources(0, 1, &ns);
