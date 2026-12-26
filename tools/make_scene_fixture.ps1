@@ -256,9 +256,10 @@ $sceneJson = @'
       "animationlayers": [
         { "animation": 1, "rate": 1.0, "blend": 1.0, "visible": true, "additive": false, "blendin": true, "blendtime": 0.25, "name": "wave" },
         { "animation": 2, "rate": 1.0, "visible": true, "additive": true, "name": "kick",
-          "blend": { "value": 0.5, "animation": { "options": { "fps": 10, "length": 20, "mode": "single" }, "c0": [ { "frame": 0, "value": 0.25, "front": { "enabled": false } }, { "frame": 20, "value": 0.5, "back": { "enabled": false } } ] } } }
+          "blend": { "value": 0.5, "animation": { "options": { "fps": 10, "length": 20, "mode": "single" }, "c0": [ { "frame": 0, "value": 0.25, "front": { "enabled": false } }, { "frame": 20, "value": 0.5, "back": { "enabled": false } } ] } } },
+        { "statemachine": "main", "rate": 1.0, "blend": 0.5, "visible": true, "additive": false, "name": "sm" }
       ],
-      "color": { "value": "1 1 1", "script": "export function update(value) { const a = thisLayer.getAnimationLayer(0); if (engine.runtime < 0.3) { a.pause(); a.setFrame(1); } else if (engine.runtime < 1.0) { a.play(); } else { a.setFrame(3); a.play(); } return value; }" } },
+      "color": { "value": "1 1 1", "script": "export function update(value) { const a = thisLayer.getAnimationLayer(0); if (engine.runtime < 0.3) { a.pause(); a.setFrame(1); } else if (engine.runtime < 1.0) { a.play(); } else { a.setFrame(3); a.play(); } const b = thisLayer.getAnimationLayer(2); if (engine.runtime < 0.4) { b.setBlendParameter(\"reach\", 0.75); } else { b.requestTarget(\"wave\"); } return value; }" } },
     { "id": 22, "name": "puppet-tip", "parent": 21, "attachment": "handtip", "solid": true, "origin": "0 0 0", "size": "2 2", "color": "1 1 0", "alpha": 1.0, "visible": true }
   ]
 }
@@ -550,7 +551,40 @@ function TwistMdl([string]$mat) {
     return $all
 }
 $twistMdl = TwistMdl "materials/twist.json"
-$twistModel = '{ "puppet": "models/twist.mdl", "width": 12, "height": 6 }'
+$twistModel = @'
+{
+  "puppet": "models/twist.mdl",
+  "width": 12,
+  "height": 6,
+  "statemachines": {
+    "main": {
+      "initial": "run",
+      "blendparameters": [ { "name": "reach", "min": 0.0, "max": 1.0, "default": 0.25 } ],
+      "blendanimations": {
+        "runblend": {
+          "parameter": "reach",
+          "samples": [
+            { "animation": 1, "threshold": 0.0 },
+            { "animation": 2, "threshold": 1.0 }
+          ]
+        }
+      },
+      "states": [
+        { "name": "run", "blend": "runblend", "loop": true, "rate": 1.0 },
+        { "name": "wave2", "animation": 1, "loop": false, "rate": 1.0 }
+      ],
+      "targets": [
+        { "name": "run", "entry": "run" },
+        { "name": "wave", "entry": "wave2" }
+      ],
+      "transitions": [
+        { "from": "run", "to": "wave2", "on": "wave", "blend": 0.25 },
+        { "from": "wave2", "to": "run", "on": "complete", "blend": 0.25 }
+      ]
+    }
+  }
+}
+'@
 $twistMat = '{ "passes": [ { "blending": "translucent", "shader": "genericimage2", "textures": ["materials/twist.tex"], "combos": {}, "constantshadervalues": {} } ] }'
 $tms = New-Object System.IO.MemoryStream
 Put $tms (Magic9 "TEXV0005"); Put $tms (Magic9 "TEXI0001")

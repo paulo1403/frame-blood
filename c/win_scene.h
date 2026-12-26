@@ -58,6 +58,9 @@
  *     timeline bindings evaluated per frame (stateless and script-controlled layers).
  *   - M3.2r channelmap submeshes: MDLV kind-2 overlay submeshes weighted by MDLA extra
  *     tracks, composited over the primary puppet on CPU and GPU.
+ *   - M3.2s state machines + blend parameters: clean-room model JSON statemachines,
+ *     request/completion transitions with crossfade, 1D blend animations, SceneScript
+ *     requestTarget/getState/getTarget/getAvailableTargetRequests/blend parameters.
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes

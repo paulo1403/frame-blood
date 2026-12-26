@@ -215,6 +215,11 @@ deferred (`docs/linux-status.md`).
   (blend_channel_count, material, rigid/weighted skinning, UV4 overlay UVs), channel textures
   loaded, MDLA extra tracks drive per-channel weight (layer/fade blending), CPU/GPU overlay
   compositing; fixtures we-channel (-145..-149) and we-scene twist.mdl overlay (GPU compare).
+- **M3.2s state machines + blend parameters (DONE, 0.33.0)**: clean-room model JSON
+  statemachines (states/targets/transitions/blendparameters/blendanimations), 1D blend
+  animations, transition crossfades, completion transitions, SceneScript requestTarget/
+  getState/getTarget/getAvailableTargetRequests/set/get/resetBlendParameter, .length.
+  Fixtures we-sm (-150..-157) and we-scene twist statemachine (GPU compare).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
   user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
   SceneScript (embedded QuickJS; property scripts, mouse/time/audio input); puppet `.mdl`

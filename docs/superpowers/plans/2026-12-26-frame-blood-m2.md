@@ -210,6 +210,13 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 34: M3.2s state machines + blend parameters (0.33.0)
+
+- [x] Model JSON statemachines parser/validator; scene animationlayers "statemachine" support; runtime + pose evaluation (1D blends, request/completion transitions, crossfade).
+- [x] SceneScript requestTarget/getState/getTarget/getAvailableTargetRequests/set/get/resetBlendParameter(s) + array/string .length.
+- [x] Fixture tools/make_sm_fixture.ps1 + tests/fixtures/we-sm selftest -150..-157; we-scene twist statemachine + script calls for GPU compare.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smoke; docs+version 0.33.0; commit+push+CI.
+
 ### Task 33: M3.2r channelmap submesh overlay (0.32.0)
 
 - [x] MDLV kind-2 decoding (material, blend_channel_count, rigid/weighted skinning, UV4); channel texture loading helper; PuppetPose ch_vx/ch_vy/ch_weight from extra tracks.

@@ -1156,6 +1156,50 @@ struct PuppetChannelMesh {
     std::vector<uint32_t> indices;
     std::shared_ptr<Texture> tex; /* overlay texture loaded from `material` at scene open */
 };
+/* M3.2s: clean-room puppet state machines / 1D blend animations (model JSON "statemachines"). */
+struct SmParameter {
+    std::string name;
+    double min = 0.0, max = 1.0, def = 0.0;
+};
+struct SmSample {
+    uint32_t animation = 0;
+    double threshold = 0.0;
+};
+struct SmBlendAnim {
+    std::string parameter;
+    std::vector<SmSample> samples;
+};
+struct SmState {
+    std::string name, blend; /* blend: name in SmDef::blends; otherwise animation clip id */
+    uint32_t animation = 0;
+    bool loop = true;
+    double rate = 1.0;
+};
+struct SmTransition {
+    std::string from, to, on; /* on == "complete" or a target name */
+    double blend = 0.0;
+};
+struct SmTarget {
+    std::string name, entry;
+};
+struct SmDef {
+    std::string name, initial;
+    std::vector<SmState> states;
+    std::vector<SmTransition> transitions;
+    std::vector<SmTarget> targets;
+    std::vector<SmParameter> params;
+    std::map<std::string, SmBlendAnim> blends;
+};
+struct StatemachineRuntime {
+    bool active = false;
+    std::string current, from_state, requested_target;
+    double state_time = 0.0, from_time = 0.0, last_t = 0.0;
+    bool transitioning = false;
+    double blend_elapsed = 0.0, blend_dur = 0.0;
+    std::map<std::string, double> params;
+};
+struct PuppetAnimRuntime;
+struct ScriptCtx;
 struct PuppetMesh {
     std::string material;          /* primary submesh material path from MDLV (may be empty) */
     std::vector<PuppetVertex> verts;
@@ -1164,6 +1208,7 @@ struct PuppetMesh {
     std::vector<MdlBone> bones;
     std::vector<MdlClip> clips;
     std::vector<MdlAttachment> attachments;
+    std::map<std::string, SmDef> state_machines; /* M3.2s clean-room state machines (model JSON) */
     int bone_count = 0;
     bool has_skin = false;
     bool has_animation_section = false;
@@ -1731,6 +1776,7 @@ struct PuppetAnimRuntime {
     bool visible = true;
     double fade_elapsed = 0.0; /* M3.2q: accumulated playback seconds for blendin/blendout */
     double fade_t = 0.0;       /* scene time at which fade_elapsed was last updated */
+    StatemachineRuntime sm;    /* M3.2s state machine runtime (state-machine layers) */
 };
 struct PuppetAnimLayer;
 /* M3.2l/m/p: runtime context for builtins (userProperties, thisLayer, thisScene, audio, anim layers). */
@@ -1921,6 +1967,7 @@ struct PuppetAnimLayer {
     /* M3.2q: automatic smooth blend-in / blend-out fades (seconds, measured in scene/playback time). */
     bool blendin = false, blendout = false;
     double blendtime = 0.5;
+    std::string statemachine; /* M3.2s: model state machine name (instead of a clip animation id) */
     std::string name;
 };
 
@@ -2034,6 +2081,209 @@ static int fb_anim_obj_index(const std::string &s) {
     return v;
 }
 
+/* ---- M3.2s: clean-room state machines + 1D blend animations (model JSON "statemachines") ---- */
+static const MdlClip *fb_sm_clip(const PuppetMesh &mesh, uint32_t id) {
+    for (const MdlClip &c : mesh.clips)
+        if (c.id == id) return &c;
+    return nullptr;
+}
+static const SmState *fb_sm_state(const SmDef &sm, const std::string &name) {
+    for (const SmState &s : sm.states)
+        if (s.name == name) return &s;
+    return nullptr;
+}
+static const SmParameter *fb_sm_param(const SmDef &sm, const std::string &name) {
+    for (const SmParameter &p : sm.params)
+        if (p.name == name) return &p;
+    return nullptr;
+}
+static const SmTransition *fb_sm_transition(const SmDef &sm, const std::string &from, const std::string &on) {
+    for (const SmTransition &tr : sm.transitions)
+        if (tr.from == from && tr.on == on) return &tr;
+    return nullptr;
+}
+static MdlKey fb_clip_key(const PuppetMesh &mesh, const MdlClip &clip, double f, size_t bi) {
+    MdlKey k;
+    if (bi < clip.bone_tracks.size() && !clip.bone_tracks[bi].empty()) {
+        const std::vector<MdlKey> &tr = clip.bone_tracks[bi];
+        const int f0 = (int)std::floor(f);
+        const double frac = f - (double)f0;
+        const size_t a = std::min((size_t)std::max(f0, 0), tr.size() - 1);
+        const size_t b = std::min(a + 1, tr.size() - 1);
+        for (int kk = 0; kk < 3; kk++) {
+            k.pos[kk] = (float)((1.0 - frac) * tr[a].pos[kk] + frac * tr[b].pos[kk]);
+            k.rot[kk] = (float)((1.0 - frac) * tr[a].rot[kk] + frac * tr[b].rot[kk]);
+            k.scale[kk] = (float)((1.0 - frac) * tr[a].scale[kk] + frac * tr[b].scale[kk]);
+        }
+    } else {
+        for (int kk = 0; kk < 3; kk++) {
+            k.pos[kk] = (float)mesh.bones[bi].base_pos[kk];
+            k.rot[kk] = (float)mesh.bones[bi].base_rot[kk];
+            k.scale[kk] = (float)mesh.bones[bi].base_scale[kk];
+        }
+    }
+    return k;
+}
+/* Samples a clip at state playback time (seconds): loop wraps over frame_count, else clamps. */
+static bool fb_sm_clip_pose(const PuppetMesh &mesh, const MdlClip &clip, double time_s, double rate, bool loop,
+                            std::vector<MdlKey> &keys) {
+    const double fc = (double)clip.frame_count;
+    double f = 0.0;
+    const double raw = time_s * rate * (double)clip.fps;
+    if (fc > 0.0) {
+        if (loop) {
+            f = std::fmod(raw, fc);
+            if (f < 0.0) f += fc;
+        } else {
+            f = std::clamp(raw, 0.0, fc);
+        }
+    }
+    keys.resize(mesh.bones.size());
+    for (size_t bi = 0; bi < mesh.bones.size(); bi++) keys[bi] = fb_clip_key(mesh, clip, f, bi);
+    return true;
+}
+static double fb_sm_state_duration(const PuppetMesh &mesh, const SmDef &sm, const SmState &st) {
+    double best = 0.0;
+    if (!st.blend.empty()) {
+        auto it = sm.blends.find(st.blend);
+        if (it == sm.blends.end()) return 0.0;
+        for (const SmSample &smp : it->second.samples) {
+            const MdlClip *c = fb_sm_clip(mesh, smp.animation);
+            if (c && c->fps > 0.0f) best = std::max(best, (double)c->frame_count / (double)c->fps);
+        }
+    } else if (const MdlClip *c = fb_sm_clip(mesh, st.animation)) {
+        if (c->fps > 0.0f) best = (double)c->frame_count / (double)c->fps;
+    }
+    return best;
+}
+/* State pose: plain clip or 1D blend animation weighted by a blend parameter between thresholds. */
+static bool fb_sm_eval_state(const PuppetMesh &mesh, const SmDef &sm, const SmState &st, double time_s, double rate,
+                             const std::map<std::string, double> &params, std::vector<MdlKey> &keys) {
+    if (st.blend.empty()) {
+        const MdlClip *clip = fb_sm_clip(mesh, st.animation);
+        if (!clip) return false;
+        return fb_sm_clip_pose(mesh, *clip, time_s, rate * st.rate, st.loop, keys);
+    }
+    auto bit = sm.blends.find(st.blend);
+    if (bit == sm.blends.end()) return false;
+    const SmBlendAnim &ba = bit->second;
+    if (ba.samples.empty()) return false;
+    double pv = 0.0;
+    const SmParameter *pd = fb_sm_param(sm, ba.parameter);
+    auto pit = params.find(ba.parameter);
+    if (pit != params.end()) pv = pit->second;
+    else if (pd) pv = pd->def;
+    if (pd) pv = std::clamp(pv, pd->min, pd->max);
+    std::vector<SmSample> ss = ba.samples;
+    std::sort(ss.begin(), ss.end(), [](const SmSample &a, const SmSample &b) { return a.threshold < b.threshold; });
+    auto pose_of = [&](const SmSample &s, std::vector<MdlKey> &k) -> bool {
+        const MdlClip *c = fb_sm_clip(mesh, s.animation);
+        return c && fb_sm_clip_pose(mesh, *c, time_s, rate * st.rate, st.loop, k);
+    };
+    if (pv <= ss.front().threshold) return pose_of(ss.front(), keys);
+    if (pv >= ss.back().threshold) return pose_of(ss.back(), keys);
+    size_t i = 0;
+    while (i + 1 < ss.size() && !(pv <= ss[i + 1].threshold)) i++;
+    if (i + 1 >= ss.size()) return pose_of(ss.back(), keys);
+    const double t0 = ss[i].threshold, t1 = ss[i + 1].threshold;
+    const double u = (t1 > t0) ? std::clamp((pv - t0) / (t1 - t0), 0.0, 1.0) : 0.0;
+    std::vector<MdlKey> ka, kb;
+    if (!pose_of(ss[i], ka) || !pose_of(ss[i + 1], kb)) return false;
+    keys = ka;
+    for (size_t bi = 0; bi < keys.size() && bi < kb.size(); bi++) {
+        for (int kk = 0; kk < 3; kk++) {
+            keys[bi].pos[kk] = (float)((1.0 - u) * ka[bi].pos[kk] + u * kb[bi].pos[kk]);
+            keys[bi].rot[kk] = (float)((1.0 - u) * ka[bi].rot[kk] + u * kb[bi].rot[kk]);
+            keys[bi].scale[kk] = (float)((1.0 - u) * ka[bi].scale[kk] + u * kb[bi].scale[kk]);
+        }
+    }
+    return true;
+}
+static void fb_sm_init(const PuppetMesh &mesh, const SmDef &sm, StatemachineRuntime &st, double t) {
+    st = StatemachineRuntime();
+    st.active = true;
+    st.last_t = t;
+    for (const SmParameter &p : sm.params) st.params[p.name] = p.def;
+    std::string entry;
+    for (const SmTarget &tg : sm.targets)
+        if (tg.name == sm.initial) {
+            entry = tg.entry;
+            break;
+        }
+    if (entry.empty() && !sm.targets.empty()) entry = sm.targets[0].entry;
+    if (entry.empty() && !sm.states.empty()) entry = sm.states[0].name;
+    st.current = entry;
+}
+/* Advances the state clock and follows a completion transition when a non-looping state ends. */
+static void fb_sm_advance(const PuppetMesh &mesh, const SmDef &sm, StatemachineRuntime &st, bool playing, double t) {
+    if (!st.active) fb_sm_init(mesh, sm, st, t);
+    double dt = t - st.last_t;
+    if (dt < 0.0) dt = 0.0;
+    st.last_t = t;
+    if (playing) {
+        st.state_time += dt;
+        if (st.transitioning) st.blend_elapsed += dt;
+    }
+    const SmState *cur = fb_sm_state(sm, st.current);
+    if (!cur) return;
+    if (!cur->loop && !st.transitioning) {
+        const double rate = cur->rate > 1e-9 ? cur->rate : 1.0;
+        const double dur = fb_sm_state_duration(mesh, sm, *cur) / rate;
+        if (st.state_time >= dur - 1e-9) {
+            if (const SmTransition *tr = fb_sm_transition(sm, st.current, "complete")) {
+                st.from_state = st.current;
+                st.from_time = st.state_time;
+                st.current = tr->to;
+                st.state_time = 0.0;
+                st.transitioning = tr->blend > 1e-9;
+                st.blend_elapsed = 0.0;
+                st.blend_dur = tr->blend;
+            }
+        }
+    }
+}
+/* Evaluates a state-machine animation layer into per-bone keyframes (transition crossfade included). */
+static bool fb_sm_eval_layer(const PuppetMesh &mesh, const PuppetAnimLayer &al, PuppetAnimRuntime &rt, double t,
+                             std::vector<MdlKey> &keys) {
+    auto it = mesh.state_machines.find(al.statemachine);
+    if (it == mesh.state_machines.end()) return false;
+    const SmDef &sm = it->second;
+    StatemachineRuntime &st = rt.sm;
+    fb_sm_advance(mesh, sm, st, rt.playing, t);
+    const SmState *cur = fb_sm_state(sm, st.current);
+    if (!cur) return false;
+    const double layer_rate = fb_anim_rate_at(al, &rt, t);
+    if (!fb_sm_eval_state(mesh, sm, *cur, st.state_time, layer_rate, st.params, keys)) return false;
+    if (st.transitioning && st.blend_dur > 0.0) {
+        const double u = std::clamp(st.blend_elapsed / st.blend_dur, 0.0, 1.0);
+        if (u >= 1.0) {
+            st.transitioning = false;
+        } else if (const SmState *from = fb_sm_state(sm, st.from_state)) {
+            std::vector<MdlKey> fk;
+            if (fb_sm_eval_state(mesh, sm, *from, st.from_time, layer_rate, st.params, fk) &&
+                fk.size() == keys.size()) {
+                for (size_t i = 0; i < keys.size(); i++) {
+                    for (int kk = 0; kk < 3; kk++) {
+                        keys[i].pos[kk] = (float)(fk[i].pos[kk] * (1.0 - u) + keys[i].pos[kk] * u);
+                        keys[i].rot[kk] = (float)(fk[i].rot[kk] * (1.0 - u) + keys[i].rot[kk] * u);
+                        keys[i].scale[kk] = (float)(fk[i].scale[kk] * (1.0 - u) + keys[i].scale[kk] * u);
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+/* Ensures the state machine runtime is initialized and advanced to `now` (script entry points). */
+static StatemachineRuntime *fb_sm_script_state(const PuppetMesh &mesh, const PuppetAnimLayer &al, PuppetAnimRuntime &rt,
+                                               double now) {
+    if (al.statemachine.empty()) return nullptr;
+    auto it = mesh.state_machines.find(al.statemachine);
+    if (it == mesh.state_machines.end()) return nullptr;
+    fb_sm_advance(mesh, it->second, rt.sm, rt.playing, now);
+    return &rt.sm;
+}
+
 /* Evaluates the layer's visible animation clips on top of the mesh's base (default) pose:
  * loop/mirror/single wrap, linear bone keyframe interpolation, override layers lerp the
  * current pose toward the keyframe, additive layers add (keyframe - base) * blend.
@@ -2080,36 +2330,34 @@ static std::shared_ptr<PuppetPose> fb_puppet_eval_pose(const PuppetMesh &mesh,
     }
     for (size_t li = 0; li < layers.size(); li++) {
         const PuppetAnimLayer &al = layers[li];
-        const PuppetAnimRuntime *rt = (runtime && li < runtime->size()) ? &(*runtime)[li] : nullptr;
+        PuppetAnimRuntime *rt =
+            (runtime && li < runtime->size()) ? const_cast<PuppetAnimRuntime *>(&(*runtime)[li]) : nullptr;
         if (!fb_anim_visible_at(al, rt)) continue;
-        const MdlClip *clip = fb_anim_clip(mesh, al);
-        if (!clip) continue;
-        const double rate = fb_anim_rate_at(al, rt, t);
         const double blend = fb_anim_blend_at(al, rt, t);
-        (void)rate; /* frame already incorporates rate */
         if (!std::isfinite(blend)) continue;
-        const double w = fb_anim_fade_weight(al, *clip, rt, t, blend);
-        if (w <= 0.0) continue;
-        const double f = fb_anim_layer_frame(mesh, al, rt, t);
-        const int f0 = (int)std::floor(f);
-        const double frac = f - (double)f0;        for (size_t bi = 0; bi < nb; bi++) {
-            MdlKey k;
-            if (bi < clip->bone_tracks.size() && !clip->bone_tracks[bi].empty()) {
-                const std::vector<MdlKey> &tr = clip->bone_tracks[bi];
-                const size_t a = std::min((size_t)std::max(f0, 0), tr.size() - 1);
-                const size_t b = std::min(a + 1, tr.size() - 1);
-                for (int kk = 0; kk < 3; kk++) {
-                    k.pos[kk] = (float)((1.0 - frac) * tr[a].pos[kk] + frac * tr[b].pos[kk]);
-                    k.rot[kk] = (float)((1.0 - frac) * tr[a].rot[kk] + frac * tr[b].rot[kk]);
-                    k.scale[kk] = (float)((1.0 - frac) * tr[a].scale[kk] + frac * tr[b].scale[kk]);
-                }
-            } else {
-                for (int kk = 0; kk < 3; kk++) {
-                    k.pos[kk] = (float)mesh.bones[bi].base_pos[kk];
-                    k.rot[kk] = (float)mesh.bones[bi].base_rot[kk];
-                    k.scale[kk] = (float)mesh.bones[bi].base_scale[kk];
-                }
-            }
+        std::vector<MdlKey> keys(nb);
+        const MdlClip *clip = nullptr;
+        double f = 0.0;
+        int f0 = 0;
+        double frac = 0.0;
+        double w = 0.0;
+        if (!al.statemachine.empty()) {
+            if (!rt) continue;
+            w = std::clamp(blend, 0.0, 1.0);
+            if (w <= 0.0) continue;
+            if (!fb_sm_eval_layer(mesh, al, *rt, t, keys)) continue;
+        } else {
+            clip = fb_anim_clip(mesh, al);
+            if (!clip) continue;
+            w = fb_anim_fade_weight(al, *clip, rt, t, blend);
+            if (w <= 0.0) continue;
+            f = fb_anim_layer_frame(mesh, al, rt, t);
+            f0 = (int)std::floor(f);
+            frac = f - (double)f0;
+            for (size_t bi = 0; bi < nb; bi++) keys[bi] = fb_clip_key(mesh, *clip, f, bi);
+        }
+        for (size_t bi = 0; bi < nb; bi++) {
+            const MdlKey &k = keys[bi];
             if (al.additive) {
                 for (int kk = 0; kk < 3; kk++) {
                     pos[bi][kk] += ((double)k.pos[kk] - mesh.bones[bi].base_pos[kk]) * w;
@@ -2125,20 +2373,21 @@ static std::shared_ptr<PuppetPose> fb_puppet_eval_pose(const PuppetMesh &mesh,
             }
         }
         /* M3.2r: blend-overlay channel weights from this clip's extra scalar tracks. */
-        for (size_t ci = 0; ci < nc; ci++) {
-            if (ci >= clip->extra_tracks.size()) continue;
-            const std::vector<float> &tr = clip->extra_tracks[ci];
-            if (tr.empty()) continue;
-            const size_t a = std::min((size_t)std::max(f0, 0), tr.size() - 1);
-            const size_t b = std::min(a + 1, tr.size() - 1);
-            const double val = (1.0 - frac) * (double)tr[a] + frac * (double)tr[b];
-            if (al.additive)
-                pose->ch_weight[ci] += val * w;
-            else
-                pose->ch_weight[ci] += (val - pose->ch_weight[ci]) * w;
+        if (clip) {
+            for (size_t ci = 0; ci < nc; ci++) {
+                if (ci >= clip->extra_tracks.size()) continue;
+                const std::vector<float> &tr = clip->extra_tracks[ci];
+                if (tr.empty()) continue;
+                const size_t a = std::min((size_t)std::max(f0, 0), tr.size() - 1);
+                const size_t b = std::min(a + 1, tr.size() - 1);
+                const double val = (1.0 - frac) * (double)tr[a] + frac * (double)tr[b];
+                if (al.additive)
+                    pose->ch_weight[ci] += val * w;
+                else
+                    pose->ch_weight[ci] += (val - pose->ch_weight[ci]) * w;
+            }
         }
-    }
-    std::vector<Mat4> loc(nb);
+    }    std::vector<Mat4> loc(nb);
     for (size_t bi = 0; bi < nb; bi++) loc[bi] = fb_m4_trs(pos[bi].data(), rot[bi].data(), scl[bi].data());
     std::vector<char> done(nb, 0);
     auto resolve = [&](auto &&self, int i, int depth) -> bool {
@@ -2857,6 +3106,87 @@ struct JsInterp {
             const PuppetMesh &mesh = *ctx->puppet;
             const PuppetAnimLayer &def = (*ctx->anim_defs)[(size_t)ani];
             PuppetAnimRuntime &rt = (*ctx->anims)[(size_t)ani];
+            if (!def.statemachine.empty()) {
+                auto sit = mesh.state_machines.find(def.statemachine);
+                if (sit == mesh.state_machines.end()) {
+                    fail("state machine missing");
+                    return ScriptValue();
+                }
+                const SmDef &sm = sit->second;
+                StatemachineRuntime *stp = fb_sm_script_state(mesh, def, rt, now);
+                if (!stp) return ScriptValue();
+                StatemachineRuntime &st = *stp;
+                if (fn == "requestTarget") {
+                    const std::string tname = args.empty() ? std::string() : to_str(args[0]);
+                    if (tname.empty()) return ScriptValue::boolean(false);
+                    bool tok = false;
+                    for (const SmTarget &tg : sm.targets)
+                        if (tg.name == tname) {
+                            tok = true;
+                            break;
+                        }
+                    if (!tok) return ScriptValue::boolean(false);
+                    const SmTransition *tr = fb_sm_transition(sm, st.current, tname);
+                    if (!tr) return ScriptValue::boolean(false);
+                    st.from_state = st.current;
+                    st.from_time = st.state_time;
+                    st.current = tr->to;
+                    st.state_time = 0.0;
+                    st.transitioning = tr->blend > 1e-9;
+                    st.blend_elapsed = 0.0;
+                    st.blend_dur = tr->blend;
+                    st.requested_target = tname;
+                    return ScriptValue::boolean(true);
+                }
+                if (fn == "getState") return ScriptValue::string(st.current);
+                if (fn == "getTarget") return ScriptValue::string(st.requested_target);
+                if (fn == "getAvailableTargetRequests") {
+                    std::vector<ScriptValue> out;
+                    for (const SmTransition &tr : sm.transitions) {
+                        if (tr.from != st.current || tr.on == "complete") continue;
+                        bool dup = false;
+                        for (const ScriptValue &sv : out)
+                            if (sv.s == tr.on) {
+                                dup = true;
+                                break;
+                            }
+                        if (!dup) out.push_back(ScriptValue::string(tr.on));
+                    }
+                    return ScriptValue::array(std::move(out));
+                }
+                if (fn == "setBlendParameter") {
+                    if (args.size() < 2) return ScriptValue::boolean(false);
+                    const std::string pname = to_str(args[0]);
+                    const SmParameter *pd = fb_sm_param(sm, pname);
+                    if (!pd) return ScriptValue::boolean(false);
+                    const double v = to_num(args[1]);
+                    if (!std::isfinite(v)) return ScriptValue::boolean(false);
+                    st.params[pname] = std::clamp(v, pd->min, pd->max);
+                    return ScriptValue::boolean(true);
+                }
+                if (fn == "getBlendParameter") {
+                    const std::string pname = args.empty() ? std::string() : to_str(args[0]);
+                    const SmParameter *pd = fb_sm_param(sm, pname);
+                    if (!pd) {
+                        fail("unknown blend parameter '" + pname + "'");
+                        return ScriptValue();
+                    }
+                    auto pit = st.params.find(pname);
+                    return ScriptValue::number(pit != st.params.end() ? pit->second : pd->def);
+                }
+                if (fn == "resetBlendParameter") {
+                    const std::string pname = args.empty() ? std::string() : to_str(args[0]);
+                    const SmParameter *pd = fb_sm_param(sm, pname);
+                    if (!pd) return ScriptValue::boolean(false);
+                    st.params[pname] = pd->def;
+                    return ScriptValue::boolean(true);
+                }
+                if (fn == "resetBlendParameters") {
+                    if (sm.params.empty()) return ScriptValue::boolean(false);
+                    for (const SmParameter &p : sm.params) st.params[p.name] = p.def;
+                    return ScriptValue::boolean(true);
+                }
+            }
             const MdlClip *clip = fb_anim_clip(mesh, def);
             const double fc = clip ? (double)clip->frame_count : 0.0;
             if (fn == "play") {
@@ -3122,6 +3452,14 @@ struct JsInterp {
                 }
                 std::string prop = cur().s;
                 pos++;
+                if (base.type == ScriptValue::Arr && prop == "length") {
+                    base = ScriptValue::number((double)base.arr.size());
+                    continue;
+                }
+                if (base.type == ScriptValue::Str && prop == "length") {
+                    base = ScriptValue::number((double)base.s.size());
+                    continue;
+                }
                 if (base.type != ScriptValue::Builtin) {
                     fail("property access on non-builtin");
                     break;
@@ -5562,6 +5900,178 @@ static bool fb_raster_text(const std::string &text, const std::string &font, dou
     return true;
 }
 
+/* M3.2s: parses model JSON "statemachines" (states/targets/transitions/blendparameters/
+ * blendanimations) into the puppet mesh, validating state/target/clip/parameter references. */
+static void fb_parse_statemachines(const Json *sms, const std::string &label, PuppetMesh &pm, Diag &diag) {
+    if (!sms || sms->type != Json::Obj) return;
+    for (const auto &kv : sms->o) {
+        const Json &sj = kv.second;
+        const std::string where = label + ": statemachine '" + kv.first + "'";
+        if (sj.type != Json::Obj) {
+            diag.add("%s skipped (not an object)", where.c_str());
+            continue;
+        }
+        SmDef sm;
+        sm.name = kv.first;
+        if (sj.get("initial")) fb_json_str(sj.get("initial"), sm.initial);
+        if (const Json *bps = sj.get("blendparameters"); bps && bps->type == Json::Arr) {
+            for (const Json &pj : bps->a) {
+                if (pj.type != Json::Obj) continue;
+                SmParameter p;
+                if (!pj.get("name") || !fb_json_str(pj.get("name"), p.name) || p.name.empty()) continue;
+                (void)fb_json_num(pj.get("min"), p.min);
+                (void)fb_json_num(pj.get("max"), p.max);
+                (void)fb_json_num(pj.get("default"), p.def);
+                if (!(p.max >= p.min)) std::swap(p.min, p.max);
+                if (!std::isfinite(p.min) || !std::isfinite(p.max) || !std::isfinite(p.def)) continue;
+                p.def = std::clamp(p.def, p.min, p.max);
+                sm.params.push_back(p);
+            }
+        }
+        if (const Json *bas = sj.get("blendanimations"); bas && bas->type == Json::Obj) {
+            for (const auto &bkv : bas->o) {
+                if (bkv.second.type != Json::Obj) continue;
+                SmBlendAnim ba;
+                fb_json_str(bkv.second.get("parameter"), ba.parameter);
+                if (const Json *smp = bkv.second.get("samples"); smp && smp->type == Json::Arr) {
+                    for (const Json &sj2 : smp->a) {
+                        if (sj2.type != Json::Obj) continue;
+                        SmSample s;
+                        double id = 0.0, th = 0.0;
+                        if (!sj2.get("animation") || !fb_json_num(sj2.get("animation"), id) || id < 0.0 ||
+                            id > 4294967295.0)
+                            continue;
+                        (void)fb_json_num(sj2.get("threshold"), th);
+                        if (!std::isfinite(th)) continue;
+                        s.animation = (uint32_t)std::llround(id);
+                        s.threshold = th;
+                        ba.samples.push_back(s);
+                    }
+                }
+                sm.blends[bkv.first] = std::move(ba);
+            }
+        }
+        if (const Json *sts = sj.get("states"); sts && sts->type == Json::Arr) {
+            for (const Json &obj : sts->a) {
+                if (obj.type != Json::Obj) continue;
+                SmState st;
+                if (!obj.get("name") || !fb_json_str(obj.get("name"), st.name) || st.name.empty()) continue;
+                if (obj.get("blend")) fb_json_str(obj.get("blend"), st.blend);
+                double n = 0.0;
+                if (obj.get("animation") && fb_json_num(obj.get("animation"), n) && n >= 0.0 &&
+                    n <= 4294967295.0)
+                    st.animation = (uint32_t)std::llround(n);
+                if (obj.get("loop")) {
+                    bool b = true;
+                    if (fb_json_bool(obj.get("loop"), b)) st.loop = b;
+                }
+                if (obj.get("rate")) {
+                    double r = 1.0;
+                    if (fb_json_num(obj.get("rate"), r) && std::isfinite(r) && r > 0.0) st.rate = r;
+                }
+                sm.states.push_back(st);
+            }
+        }
+        if (const Json *tgs = sj.get("targets"); tgs && tgs->type == Json::Arr) {
+            for (const Json &tj : tgs->a) {
+                if (tj.type != Json::Obj) continue;
+                SmTarget tg;
+                if (fb_json_str(tj.get("name"), tg.name) && fb_json_str(tj.get("entry"), tg.entry))
+                    sm.targets.push_back(tg);
+            }
+        }
+        if (const Json *trs = sj.get("transitions"); trs && trs->type == Json::Arr) {
+            for (const Json &tj : trs->a) {
+                if (tj.type != Json::Obj) continue;
+                SmTransition tr;
+                if (!fb_json_str(tj.get("from"), tr.from) || !fb_json_str(tj.get("to"), tr.to) ||
+                    !fb_json_str(tj.get("on"), tr.on))
+                    continue;
+                double b = 0.0;
+                if (fb_json_num(tj.get("blend"), b) && std::isfinite(b)) tr.blend = std::clamp(b, 0.0, 10.0);
+                sm.transitions.push_back(tr);
+            }
+        }
+        std::string why;
+        if (sm.states.empty()) {
+            why = "no states";
+        } else if (sm.targets.empty()) {
+            why = "no targets";
+        } else {
+            bool init_ok = false;
+            std::string init_entry;
+            for (const SmTarget &tg : sm.targets)
+                if (tg.name == sm.initial) {
+                    init_ok = true;
+                    init_entry = tg.entry;
+                }
+            if (!init_ok) why = "initial target '" + sm.initial + "' not found";
+            else if (!fb_sm_state(sm, init_entry)) why = "initial entry state '" + init_entry + "' not found";
+        }
+        if (why.empty()) {
+            for (const SmTarget &tg : sm.targets)
+                if (!fb_sm_state(sm, tg.entry)) {
+                    why = "target '" + tg.name + "' entry state not found";
+                    break;
+                }
+        }
+        if (why.empty()) {
+            for (const SmTransition &tr : sm.transitions) {
+                if (!fb_sm_state(sm, tr.from) || !fb_sm_state(sm, tr.to)) {
+                    why = "transition state not found";
+                    break;
+                }
+                if (tr.on != "complete") {
+                    bool tok = false;
+                    for (const SmTarget &tg : sm.targets)
+                        if (tg.name == tr.on) {
+                            tok = true;
+                            break;
+                        }
+                    if (!tok) {
+                        why = "transition target '" + tr.on + "' not found";
+                        break;
+                    }
+                }
+            }
+        }
+        if (why.empty()) {
+            for (const SmState &st : sm.states) {
+                if (!st.blend.empty()) {
+                    auto bit = sm.blends.find(st.blend);
+                    if (bit == sm.blends.end()) {
+                        why = "state '" + st.name + "' blend animation not found";
+                        break;
+                    }
+                    if (!fb_sm_param(sm, bit->second.parameter)) {
+                        why = "blend parameter '" + bit->second.parameter + "' not found";
+                        break;
+                    }
+                    if (bit->second.samples.empty()) {
+                        why = "blend animation has no samples";
+                        break;
+                    }
+                    for (const SmSample &smp : bit->second.samples) {
+                        if (!fb_sm_clip(pm, smp.animation)) {
+                            why = "blend sample clip missing";
+                            break;
+                        }
+                    }
+                    if (!why.empty()) break;
+                } else if (!fb_sm_clip(pm, st.animation)) {
+                    why = "state '" + st.name + "' clip missing";
+                    break;
+                }
+            }
+        }
+        if (!why.empty()) {
+            diag.add("%s skipped (%s)", where.c_str(), why.c_str());
+            continue;
+        }
+        pm.state_machines[sm.name] = std::move(sm);
+    }
+}
+
 /* Minimal material loader for puppet channel submeshes: pass 0 textures[0] -> texture. */
 static std::shared_ptr<Texture> fb_load_material_first_texture(const Vfs &vfs, TexCache &cache,
                                                                const std::string &mat_path, const std::string &label,
@@ -5916,6 +6426,7 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                             puppet_mesh.reset();
                             continue;
                         }
+                        fb_parse_statemachines(mj.get("statemachines"), label, *puppet_mesh, diag);
                         if (mmaterial.empty()) mmaterial = puppet_mesh->material;
                     }
                     if (mmaterial.empty()) {
@@ -6143,12 +6654,22 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                         }
                         PuppetAnimLayer pl;
                         double n = 0.0;
-                        if (!aj.get("animation") || !fb_json_num(aj.get("animation"), n) || n < 0.0 ||
-                            n > 4294967295.0) {
+                        std::string smname;
+                        if (aj.get("statemachine")) fb_json_str(aj.get("statemachine"), smname);
+                        if (!smname.empty()) {
+                            pl.statemachine = smname;
+                            if (L.puppet && L.puppet->state_machines.find(smname) == L.puppet->state_machines.end()) {
+                                diag.add("%s: animationlayers[%zu] references missing state machine '%s'; ignored",
+                                         label.c_str(), ai, smname.c_str());
+                                continue;
+                            }
+                        } else if (!aj.get("animation") || !fb_json_num(aj.get("animation"), n) || n < 0.0 ||
+                                   n > 4294967295.0) {
                             diag.add("%s: animationlayers[%zu] has no valid animation id; ignored", label.c_str(), ai);
                             continue;
+                        } else {
+                            pl.animation = (uint32_t)std::llround(n);
                         }
-                        pl.animation = (uint32_t)std::llround(n);
                         if (aj.get("name")) fb_json_str(aj.get("name"), pl.name);
                         if (aj.get("visible")) {
                             bool b = true;
@@ -6188,7 +6709,7 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                         parse_anim_field("blend", pl.blend, pl.blend_anim, pl.tl_blend);
                         if (!std::isfinite(pl.rate)) pl.rate = 1.0;
                         if (!std::isfinite(pl.blend)) pl.blend = 1.0;
-                        if (L.puppet) {
+                        if (L.puppet && pl.statemachine.empty()) {
                             bool found = false;
                             for (const MdlClip &c : L.puppet->clips)
                                 if (c.id == pl.animation) {
@@ -9146,6 +9667,117 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 fb_win_scene_close(fx);
             } else {
                 return -145;
+            }
+        }
+        /* M3.2s clean-room state machine + 1D blend parameter on a puppet animation layer. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-sm";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "statemachine") != nullptr || strstr(diag, "ignored") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -150;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto green = [&](int x, int y) { return at(x, y, 1) > 200 && at(x, y, 2) < 60 && at(x, y, 0) < 60; };
+                auto compose = [&](double t) {
+                    fb_win_scene_set_time(fx, t);
+                    return fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H);
+                };
+                auto hand_x = [&](double want, int code) {
+                    if (!fx->animated || fx->eval_layers.empty() || !fx->eval_layers[0].pose ||
+                        fx->eval_layers[0].pose->bone_world.size() < 2) {
+                        fb_win_scene_close(fx);
+                        return code;
+                    }
+                    const double got = fx->eval_layers[0].pose->bone_world[1].m[12];
+                    return std::fabs(got - want) <= 1e-3 ? 0 : code;
+                };
+                /* t=0: idle state via blend "idleblend", reach set to 0.5 by the script -> hand x = 6;
+                 * right half world 22..28 -> (25,16) green; left half (13,18) red; script self-checks pass. */
+                if (compose(0.0) != 0) {
+                    fb_win_scene_close(fx);
+                    return -150;
+                }
+                if (!green(25, 16) || !(at(13, 18, 2) > 220 && at(13, 18, 1) < 40)) {
+                    fb_win_scene_close(fx);
+                    return -151;
+                }
+                if (int rc = hand_x(6.0, -151)) {
+                    fb_win_scene_close(fx);
+                    return rc;
+                }
+                /* t=0.3: requestTarget("wave") -> transition idle->wave starts, u=0 -> still x=6. */
+                if (compose(0.3) != 0) {
+                    fb_win_scene_close(fx);
+                    return -150;
+                }
+                if (int rc = hand_x(6.0, -152)) {
+                    fb_win_scene_close(fx);
+                    return rc;
+                }
+                /* t=0.425: blend 0.25 s, elapsed 0.125 -> u=0.5 -> 6 + (9-6)*0.5 = 7.5. */
+                if (compose(0.425) != 0) {
+                    fb_win_scene_close(fx);
+                    return -150;
+                }
+                if (int rc = hand_x(7.5, -153)) {
+                    fb_win_scene_close(fx);
+                    return rc;
+                }
+                /* t=0.6: transition finished -> wave state x=9; right half world 25..31 -> (28,16) green,
+                 * (22,16) no longer green. */
+                if (compose(0.6) != 0) {
+                    fb_win_scene_close(fx);
+                    return -150;
+                }
+                if (!green(28, 16) || green(22, 16)) {
+                    fb_win_scene_close(fx);
+                    return -154;
+                }
+                if (int rc = hand_x(9.0, -154)) {
+                    fb_win_scene_close(fx);
+                    return rc;
+                }
+                /* t=1.0: wave (single clip, 1 s at fps 2) still running -> x=9; t=1.4: wave completed,
+                 * completion transition wave->idle begins (u=0) -> x=9. */
+                if (compose(1.0) != 0 || compose(1.4) != 0) {
+                    fb_win_scene_close(fx);
+                    return -150;
+                }
+                if (int rc = hand_x(9.0, -155)) {
+                    fb_win_scene_close(fx);
+                    return rc;
+                }
+                /* t=1.6: script reset "reach" to 0 -> idle x=3; blend u=0.8 -> 9*0.2 + 3*0.8 = 4.2. */
+                if (compose(1.6) != 0) {
+                    fb_win_scene_close(fx);
+                    return -150;
+                }
+                if (int rc = hand_x(4.2, -156)) {
+                    fb_win_scene_close(fx);
+                    return rc;
+                }
+                /* t=1.8: blend finished -> idle x=3; right half world 19..25 -> (20,16) green, (25,16) clear. */
+                if (compose(1.8) != 0) {
+                    fb_win_scene_close(fx);
+                    return -150;
+                }
+                if (!green(20, 16) || green(25, 16)) {
+                    fb_win_scene_close(fx);
+                    return -157;
+                }
+                if (int rc = hand_x(3.0, -157)) {
+                    fb_win_scene_close(fx);
+                    return rc;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -150;
             }
         }
         return 0;

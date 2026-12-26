@@ -1,0 +1,32 @@
+{
+  "puppet": "models/sm.mdl",
+  "width": 12,
+  "height": 6,
+  "statemachines": {
+    "main": {
+      "initial": "idle",
+      "blendparameters": [ { "name": "reach", "min": 0.0, "max": 1.0, "default": 0.0 } ],
+      "blendanimations": {
+        "idleblend": {
+          "parameter": "reach",
+          "samples": [
+            { "animation": 1, "threshold": 0.0 },
+            { "animation": 2, "threshold": 1.0 }
+          ]
+        }
+      },
+      "states": [
+        { "name": "idle", "blend": "idleblend", "loop": true, "rate": 1.0 },
+        { "name": "wave", "animation": 3, "loop": false, "rate": 1.0 }
+      ],
+      "targets": [
+        { "name": "idle", "entry": "idle" },
+        { "name": "wave", "entry": "wave" }
+      ],
+      "transitions": [
+        { "from": "idle", "to": "wave", "on": "wave", "blend": 0.25 },
+        { "from": "wave", "to": "idle", "on": "complete", "blend": 0.25 }
+      ]
+    }
+  }
+}
