@@ -210,6 +210,13 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 60: M3.4i mat3/mat4 matrix types + matrix uniforms (0.59.0)
+
+- [x] Generalize matrix storage/ops to N=2..4 on CPU and HLSL (constructors, products, unary minus, column index); helpers fb_mat3_*/fb_mat4_*/fb_col3/fb_col4.
+- [x] Matrix uniforms `uniform mat2/3/4`: JSON column-major flat array or column arrays, N cbuffer row slots, CPU seeding, GPU row packing.
+- [x] Fixture tools/make_shaderxform_fixture.ps1 + tests/fixtures/we-shaderxform selftest -291..-293; GPU-vs-CPU selftest -99..-102.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smokes; docs+version 0.59.0; commit+push+CI.
+
 ### Task 59: M3.4h mat2 matrix type in custom shaders (0.58.0)
 
 - [x] Parser/type tracking, CPU reference (constructors, mat*mat/mat*vec/vec*mat, unary minus, m[i]), HLSL emitter (mul, fb_col, fb_mat2_* helpers).

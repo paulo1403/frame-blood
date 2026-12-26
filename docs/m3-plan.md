@@ -307,6 +307,10 @@ deferred (`docs/linux-status.md`).
 - **M3.4h mat2 matrix type (DONE, 0.58.0)**: mat2 constructors (column-major), mat*mat,
   mat*vec, vec*mat, unary minus, m[i] column access via fb_col; fixture we-shadermat
   (-288..-290) and GPU compare (-94..-98).
+- **M3.4i mat3/mat4 + matrix uniforms (DONE, 0.59.0)**: matN constructors (1 scalar
+  diagonal, N columns, N*N column-major scalars), mat*mat/mat*vec/vec*mat, m[i] columns;
+  uniform mat2/3/4 loaded from column-major JSON arrays into N cbuffer row slots; fixture
+  we-shaderxform (-291..-293) and GPU compare (-99..-102).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

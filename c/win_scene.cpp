@@ -6504,6 +6504,7 @@ struct GlslStmt {
 struct GlslUniformDecl {
     std::string type, name;
     int comps = 1;
+    int rows = 1;       /* M3.4i: matrix uniforms (rows = cols = 2/3/4) */
     int array_size = 1; /* M3.4g: uniform arrays (e.g. float u_Kernel[3]) */
 };
 struct GlslProgram {
@@ -6516,7 +6517,8 @@ struct GlslProgram {
 struct ShaderUniform {
     std::string name;
     int comps = 1;
-    float val[4] = {0.0f, 0.0f, 0.0f, 0.0f}; /* static/base value; updated per frame in LayerLook */
+    int rows = 1; /* M3.4i: >1 for matrix uniforms (val = rows*cols row-major N*N) */
+    float val[16] = {}; /* static/base value; updated per frame in LayerLook */
     Timeline anim;   /* M3.4b optional timeline on the uniform value (c0..) */
     PropScript script; /* M3.4b optional SceneScript binding returning the value */
 };
@@ -6547,12 +6549,23 @@ static int glsl_type_comps(const std::string &t) {
     if (t == "vec4") return 4;
     return -1;
 }
-static bool glsl_is_type(const std::string &t) { return glsl_type_comps(t) >= 0 || t == "mat2"; }
+static int glsl_mat_dim(const std::string &t) {
+    if (t == "mat2") return 2;
+    if (t == "mat3") return 3;
+    if (t == "mat4") return 4;
+    return 0;
+}
+static bool glsl_is_type(const std::string &t) { return glsl_type_comps(t) >= 0 || glsl_mat_dim(t) > 0; }
+static std::string glsl_hlsl_vec_type(int n) {
+    return n <= 1 ? "float" : n == 2 ? "float2" : n == 3 ? "float3" : "float4";
+}
 static std::string glsl_hlsl_type(const std::string &t) {
     if (t == "vec2") return "float2";
     if (t == "vec3") return "float3";
     if (t == "vec4") return "float4";
     if (t == "mat2") return "float2x2";
+    if (t == "mat3") return "float3x3";
+    if (t == "mat4") return "float4x4";
     return t;
 }
 
@@ -7076,17 +7089,21 @@ static bool glsl_parse(const std::string &src, GlslProgram &prog, std::string &e
                 prog.sampler_index[name] = (int)prog.samplers.size();
                 prog.samplers.push_back(name);
             } else {
-                const int comps = glsl_type_comps(type);
-                if (comps < 0 || comps == 1 && (type == "int" || type == "bool")) {
-                    if (comps < 0) {
-                        err = "unsupported uniform type '" + type + "'";
-                        return false;
-                    }
+                const int md = glsl_mat_dim(type);
+                const int comps = md > 0 ? md : glsl_type_comps(type);
+                if (comps < 0) {
+                    err = "unsupported uniform type '" + type + "'";
+                    return false;
+                }
+                if (md > 0 && array_size > 1) {
+                    err = "matrix uniform arrays are not supported";
+                    return false;
                 }
                 GlslUniformDecl u;
                 u.type = type;
                 u.name = name;
                 u.comps = comps;
+                u.rows = md > 0 ? md : 1;
                 u.array_size = array_size;
                 prog.uniforms.push_back(u);
             }
@@ -7136,6 +7153,8 @@ static int glsl_infer_len(const std::string &t) {
     if (t == "vec3") return 3;
     if (t == "vec4") return 4;
     if (t == "mat2") return 2;
+    if (t == "mat3") return 3;
+    if (t == "mat4") return 4;
     return 1;
 }
 static std::string glsl_type_of(const GlslExpr &e, const GlslProgram *prog,
@@ -7157,7 +7176,8 @@ static std::string glsl_type_of(const GlslExpr &e, const GlslProgram *prog,
     }
     case GlslExpr::Index: {
         const std::string bt = glsl_type_of(*e.args[0], prog, tv);
-        if (bt == "mat2") return "vec2";
+        const int bm = glsl_mat_dim(bt);
+        if (bm) return bm == 2 ? "vec2" : bm == 3 ? "vec3" : "vec4";
         return bt;
     }
     case GlslExpr::Unary: return e.s == "!" ? "bool" : glsl_type_of(*e.args[0], prog, tv);
@@ -7169,12 +7189,13 @@ static std::string glsl_type_of(const GlslExpr &e, const GlslProgram *prog,
         if (e.s == "<" || e.s == ">" || e.s == "<=" || e.s == ">=" || e.s == "==" || e.s == "!=" ||
             e.s == "&&" || e.s == "||")
             return "bool";
+        const int lm = glsl_mat_dim(lt), rm = glsl_mat_dim(rt);
         if (e.s == "*") {
-            if (lt == "mat2" && rt == "mat2") return "mat2";
-            if (lt == "mat2" && glsl_infer_len(rt) == 2 && rt.compare(0, 3, "vec") == 0) return "vec2";
-            if (rt == "mat2" && glsl_infer_len(lt) == 2 && lt.compare(0, 3, "vec") == 0) return "vec2";
+            if (lm && rm) return lm == rm ? lt : "float";
+            if (lm && glsl_infer_len(rt) == lm && rt.compare(0, 3, "vec") == 0) return rt;
+            if (rm && glsl_infer_len(lt) == rm && lt.compare(0, 3, "vec") == 0) return lt;
         }
-        if (lt == "mat2" || rt == "mat2") return "mat2";
+        if (lm || rm) return lm ? lt : rt;
         const int n = std::max(glsl_infer_len(lt), glsl_infer_len(rt));
         return n == 1 ? "float" : n == 2 ? "vec2" : n == 3 ? "vec3" : "vec4";
     }
@@ -7182,7 +7203,7 @@ static std::string glsl_type_of(const GlslExpr &e, const GlslProgram *prog,
         if (e.s == "vec2") return "vec2";
         if (e.s == "vec3") return "vec3";
         if (e.s == "vec4") return "vec4";
-        if (e.s == "mat2") return "mat2";
+        if (glsl_mat_dim(e.s)) return e.s;
         if (e.s == "texture2D") return "vec4";
         if (e.s == "length" || e.s == "dot" || e.s == "distance" || e.s == "float" || e.s == "int" ||
             e.s == "acos" || e.s == "asin" || e.s == "exp" || e.s == "exp2" || e.s == "log" || e.s == "log2" ||
@@ -7212,10 +7233,12 @@ static void glsl_emit_expr(const GlslExpr &e, std::string &out, const GlslProgra
         break;
     }
     case GlslExpr::Ident: out += (e.s == "gl_FragColor" ? "fb_out" : e.s); break;
-    case GlslExpr::Index:
-        if (glsl_type_of(*e.args[0], prog, tv) == "mat2") {
-            /* M3.4h: GLSL m[i] is column i; HLSL m[i] is row i, so gather columns explicitly. */
-            out += "fb_col(";
+    case GlslExpr::Index: {
+        const std::string bt = glsl_type_of(*e.args[0], prog, tv);
+        const int bm = glsl_mat_dim(bt);
+        if (bm) {
+            /* M3.4i: GLSL m[i] is column i; HLSL m[i] is row i, so gather columns explicitly. */
+            out += bm == 2 ? "fb_col(" : bm == 3 ? "fb_col3(" : "fb_col4(";
             glsl_emit_expr(*e.args[0], out, prog, tv);
             out += ", ";
             glsl_emit_expr(*e.args[1], out, prog, tv);
@@ -7227,6 +7250,7 @@ static void glsl_emit_expr(const GlslExpr &e, std::string &out, const GlslProgra
         glsl_emit_expr(*e.args[1], out, prog, tv);
         out += ']';
         break;
+    }
     case GlslExpr::IncDec: {
         const std::string op = e.s.size() >= 2 ? e.s.substr(e.s.size() - 2) : std::string("++");
         const bool pre = e.s.rfind("pre", 0) == 0;
@@ -7249,7 +7273,7 @@ static void glsl_emit_expr(const GlslExpr &e, std::string &out, const GlslProgra
     case GlslExpr::Binary: {
         const std::string lt = glsl_type_of(*e.args[0], prog, tv);
         const std::string rt = glsl_type_of(*e.args[1], prog, tv);
-        if (e.s == "*" && (lt == "mat2" || rt == "mat2")) {
+        if (e.s == "*" && (glsl_mat_dim(lt) || glsl_mat_dim(rt))) {
             /* M3.4h: matrix products use HLSL mul() (same operand order as GLSL). */
             out += "mul(";
             glsl_emit_expr(*e.args[0], out, prog, tv);
@@ -7304,8 +7328,12 @@ static void glsl_emit_expr(const GlslExpr &e, std::string &out, const GlslProgra
             out += "))";
             break;
         }
-        if (e.s == "mat2" && (e.args.size() == 4 || e.args.size() == 2)) {
-            out += e.args.size() == 4 ? "fb_mat2_4(" : "fb_mat2_2(";
+        const int md = glsl_mat_dim(e.s);
+        if (md) {
+            /* M3.4i: matN(1 scalar)=diagonal, matN(N vecN)=columns, matN(N*N scalars)=column-major. */
+            const int nargs = (int)e.args.size();
+            const int suffix = nargs == 1 ? 1 : nargs == md ? md : md * md;
+            out += "fb_" + e.s + "_" + std::to_string(suffix) + "(";
             for (size_t i = 0; i < e.args.size(); i++) {
                 if (i) out += ", ";
                 glsl_emit_expr(*e.args[i], out, prog, tv);
@@ -7468,10 +7496,12 @@ static bool glsl_compile_shaderfx(const std::string &src, ShaderFx &fx, std::str
             ShaderUniform su;
             su.name = u.name;
             su.comps = u.comps;
+            su.rows = u.rows;
             out.uniforms.push_back(su);
         }
     }
-    int slots = (int)out.uniforms.size();
+    int slots = 0;
+    for (const ShaderUniform &su : out.uniforms) slots += su.rows;
     for (const ShaderArrayUniform &au : out.array_uniforms) slots += au.count;
     if (slots > 16) {
         err = "too many uniform slots (max 16)";
@@ -7492,13 +7522,31 @@ static bool glsl_compile_shaderfx(const std::string &src, ShaderFx &fx, std::str
     h += "float4 fb_mod(float4 x, float4 y) { return x - y * floor(x / y); }\n";
     h += "float2x2 fb_mat2_4(float a, float b, float c, float d) { float2x2 m; m[0] = float2(a, c); m[1] = float2(b, d); return m; }\n";
     h += "float2x2 fb_mat2_2(float2 c0, float2 c1) { float2x2 m; m[0] = float2(c0.x, c1.x); m[1] = float2(c0.y, c1.y); return m; }\n";
+    h += "float2x2 fb_mat2_1(float s) { float2x2 m; m[0] = float2(s, 0.0); m[1] = float2(0.0, s); return m; }\n";
     h += "float2 fb_col(float2x2 m, int i) { return i == 0 ? float2(m[0].x, m[1].x) : float2(m[0].y, m[1].y); }\n";
+    h += "float3x3 fb_mat3_9(float a, float b, float c, float d, float e, float f, float g, float h, float i) { float3x3 m; m[0] = float3(a, d, g); m[1] = float3(b, e, h); m[2] = float3(c, f, i); return m; }\n";
+    h += "float3x3 fb_mat3_3(float3 c0, float3 c1, float3 c2) { float3x3 m; m[0] = float3(c0.x, c1.x, c2.x); m[1] = float3(c0.y, c1.y, c2.y); m[2] = float3(c0.z, c1.z, c2.z); return m; }\n";
+    h += "float3x3 fb_mat3_1(float s) { float3x3 m; m[0] = float3(s, 0.0, 0.0); m[1] = float3(0.0, s, 0.0); m[2] = float3(0.0, 0.0, s); return m; }\n";
+    h += "float3 fb_col3(float3x3 m, int i) { return i == 0 ? float3(m[0].x, m[1].x, m[2].x) : i == 1 ? float3(m[0].y, m[1].y, m[2].y) : float3(m[0].z, m[1].z, m[2].z); }\n";
+    h += "float4x4 fb_mat4_16(float a0, float a1, float a2, float a3, float a4, float a5, float a6, float a7, float a8, float a9, float a10, float a11, float a12, float a13, float a14, float a15) { float4x4 m; m[0] = float4(a0, a4, a8, a12); m[1] = float4(a1, a5, a9, a13); m[2] = float4(a2, a6, a10, a14); m[3] = float4(a3, a7, a11, a15); return m; }\n";
+    h += "float4x4 fb_mat4_4(float4 c0, float4 c1, float4 c2, float4 c3) { float4x4 m; m[0] = float4(c0.x, c1.x, c2.x, c3.x); m[1] = float4(c0.y, c1.y, c2.y, c3.y); m[2] = float4(c0.z, c1.z, c2.z, c3.z); m[3] = float4(c0.w, c1.w, c2.w, c3.w); return m; }\n";
+    h += "float4x4 fb_mat4_1(float s) { float4x4 m; m[0] = float4(s, 0.0, 0.0, 0.0); m[1] = float4(0.0, s, 0.0, 0.0); m[2] = float4(0.0, 0.0, s, 0.0); m[3] = float4(0.0, 0.0, 0.0, s); return m; }\n";
+    h += "float4 fb_col4(float4x4 m, int i) { return i == 0 ? float4(m[0].x, m[1].x, m[2].x, m[3].x) : i == 1 ? float4(m[0].y, m[1].y, m[2].y, m[3].y) : i == 2 ? float4(m[0].z, m[1].z, m[2].z, m[3].z) : float4(m[0].w, m[1].w, m[2].w, m[3].w); }\n";
     h += "struct PSIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 col : COLOR0; };\n";
     h += "float4 main(PSIn i) : SV_Target {\n";
     for (const auto &v : prog.varyings) h += "    float2 " + v.second + " = i.uv;\n";
     int slot = 0;
     for (size_t i = 0; i < out.uniforms.size(); i++) {
         const ShaderUniform &u = out.uniforms[i];
+        if (u.rows > 1) {
+            /* M3.4i: matrix uniform; cbuffer row r occupies one float4 slot (row r of the matrix). */
+            h += "    " + glsl_hlsl_type("mat" + std::to_string(u.rows)) + " " + u.name + ";\n";
+            for (int r = 0; r < u.rows; r++) {
+                const std::string sw = u.rows == 2 ? ".xy" : u.rows == 3 ? ".xyz" : "";
+                h += "    " + u.name + "[" + std::to_string(r) + "] = shu" + std::to_string(slot++) + sw + ";\n";
+            }
+            continue;
+        }
         const char *sw = u.comps == 1 ? ".x" : u.comps == 2 ? ".xy" : u.comps == 3 ? ".xyz" : "";
         const std::string type = u.comps == 1 ? "float" : u.comps == 2 ? "float2" : u.comps == 3 ? "float3" : "float4";
         h += "    " + type + " " + u.name + " = shu" + std::to_string(slot++) + sw + ";\n";
@@ -7525,9 +7573,9 @@ static bool glsl_compile_shaderfx(const std::string &src, ShaderFx &fx, std::str
 
 /* ---- CPU reference evaluator ---- */
 struct GlslVal {
-    float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float v[16] = {};
     int n = 1;
-    int rows = 1; /* M3.4h: 2 for mat2 (n=2 columns, rows=2; v[0..3] = rows row-major) */
+    int rows = 1; /* M3.4i: N for matN (n=N columns, rows=N; v[row*N+col] row-major) */
 };
 static GlslVal glsl_vnum(float x) {
     GlslVal r;
@@ -7547,28 +7595,40 @@ static GlslVal glsl_binary(const GlslVal &a, const GlslVal &b, const std::string
     if (op == "<=") return glsl_vnum(a.v[0] <= b.v[0] ? 1.0f : 0.0f);
     if (op == ">=") return glsl_vnum(a.v[0] >= b.v[0] ? 1.0f : 0.0f);
     GlslVal r;
-    if (op == "*" && (a.rows == 2 || b.rows == 2)) {
-        if (a.rows == 2 && b.rows == 2) {
-            r.rows = 2;
-            r.n = 2;
-            for (int i = 0; i < 2; i++)
-                for (int j = 0; j < 2; j++) {
+    if (op == "*" && (a.rows > 1 || b.rows > 1)) {
+        /* M3.4i: matN*matN, matN*vecN (column), vecN*matN (row); same algebra as GLSL. */
+        if (a.rows > 1 && b.rows > 1) {
+            const int ra = a.rows, ca = a.n, cb = b.n;
+            if (ca != b.rows) return glsl_vnum(0.0f);
+            if (ra * cb > 16) return glsl_vnum(0.0f);
+            r.rows = ra;
+            r.n = cb;
+            for (int i = 0; i < ra; i++)
+                for (int j = 0; j < cb; j++) {
                     float sum = 0.0f;
-                    for (int k = 0; k < 2; k++) sum += a.v[i * 2 + k] * b.v[k * 2 + j];
-                    r.v[i * 2 + j] = sum;
+                    for (int k = 0; k < ca; k++) sum += a.v[i * ca + k] * b.v[k * cb + j];
+                    r.v[i * cb + j] = sum;
                 }
             return r;
         }
-        if (a.rows == 2 && b.rows == 1 && b.n == 2) {
+        if (a.rows > 1 && b.rows == 1 && b.n == a.n) {
             r.rows = 1;
-            r.n = 2;
-            for (int i = 0; i < 2; i++) r.v[i] = a.v[i * 2] * b.v[0] + a.v[i * 2 + 1] * b.v[1];
+            r.n = a.rows;
+            for (int i = 0; i < a.rows; i++) {
+                float sum = 0.0f;
+                for (int k = 0; k < a.n; k++) sum += a.v[i * a.n + k] * b.v[k];
+                r.v[i] = sum;
+            }
             return r;
         }
-        if (a.rows == 1 && a.n == 2 && b.rows == 2) {
+        if (a.rows == 1 && b.rows > 1 && a.n == b.rows) {
             r.rows = 1;
-            r.n = 2;
-            for (int j = 0; j < 2; j++) r.v[j] = a.v[0] * b.v[0 * 2 + j] + a.v[1] * b.v[1 * 2 + j];
+            r.n = b.n;
+            for (int j = 0; j < b.n; j++) {
+                float sum = 0.0f;
+                for (int k = 0; k < b.rows; k++) sum += a.v[k] * b.v[k * b.n + j];
+                r.v[j] = sum;
+            }
             return r;
         }
         return glsl_vnum(0.0f);
@@ -7667,10 +7727,11 @@ static bool glsl_eval_stmts(const std::vector<GlslStmtP> &stmts, GlslEvalEnv &en
     for (const auto &sp : stmts) {
         const GlslStmt &st = *sp;
         if (st.kind == GlslStmt::Decl) {
-            if (st.type == "mat2") {
+            const int md = glsl_mat_dim(st.type);
+            if (md > 0) {
                 GlslVal zero;
-                zero.rows = 2;
-                zero.n = 2;
+                zero.rows = md;
+                zero.n = md;
                 if (st.expr) {
                     if (!glsl_eval_expr(*st.expr, env, zero)) return false;
                 }
@@ -7809,15 +7870,16 @@ static bool glsl_eval_expr(const GlslExpr &e, GlslEvalEnv &env, GlslVal &out) {
         if (e.args.size() < 2) return false;
         if (e.args[0]->kind == GlslExpr::Ident) {
             auto mit = env.vars.find(e.args[0]->s);
-            if (mit != env.vars.end() && mit->second.rows == 2) {
+            if (mit != env.vars.end() && mit->second.rows > 1) {
                 GlslVal iv;
                 if (!glsl_eval_expr(*e.args[1], env, iv)) return false;
                 const int idx = (int)std::floor(iv.v[0]);
-                if (idx < 0 || idx >= 2) return false;
+                const int cols = mit->second.n;
+                const int rows = mit->second.rows;
+                if (idx < 0 || idx >= cols) return false;
                 out.rows = 1;
-                out.n = 2;
-                out.v[0] = mit->second.v[idx];
-                out.v[1] = mit->second.v[2 + idx];
+                out.n = rows;
+                for (int r = 0; r < rows && r < 4; r++) out.v[r] = mit->second.v[r * cols + idx];
                 return true;
             }
         }
@@ -7850,7 +7912,7 @@ static bool glsl_eval_expr(const GlslExpr &e, GlslEvalEnv &env, GlslVal &out) {
             out = glsl_vnum(glsl_truthy(a) ? 0.0f : 1.0f);
         } else {
             out = a;
-            for (int i = 0; i < out.n * out.rows && i < 4; i++) out.v[i] = -out.v[i];
+            for (int i = 0; i < out.n * out.rows && i < 16; i++) out.v[i] = -out.v[i];
         }
         return true;
     }
@@ -7880,33 +7942,40 @@ static bool glsl_eval_expr(const GlslExpr &e, GlslEvalEnv &env, GlslVal &out) {
             out = glsl_vnum(e.s == "int" ? (float)(int)x : x);
             return true;
         }
-        if (e.s == "mat2") {
-            /* M3.4h: mat2(a,b,c,d) column-major GLSL literals or mat2(col0, col1). */
-            std::vector<GlslVal> a;
-            for (const auto &arg : e.args) {
-                GlslVal v;
-                if (!glsl_eval_expr(*arg, env, v)) return false;
-                a.push_back(v);
+        {
+            const int md = glsl_mat_dim(e.s);
+            if (md) {
+                /* M3.4i: matN(1 scalar)=diagonal, matN(N vecN)=columns, matN(N*N scalars)=column-major. */
+                std::vector<GlslVal> a;
+                for (const auto &arg : e.args) {
+                    GlslVal v;
+                    if (!glsl_eval_expr(*arg, env, v)) return false;
+                    a.push_back(v);
+                }
+                out = GlslVal();
+                out.rows = md;
+                out.n = md;
+                if (a.size() == 1 && a[0].rows == 1 && a[0].n == 1) {
+                    for (int i = 0; i < md; i++) out.v[i * md + i] = a[0].v[0];
+                    return true;
+                }
+                if ((int)a.size() == md) {
+                    bool ok = true;
+                    for (int c = 0; c < md && ok; c++) {
+                        if (a[(size_t)c].rows != 1 || a[(size_t)c].n != md) {
+                            ok = false;
+                            break;
+                        }
+                        for (int r = 0; r < md; r++) out.v[r * md + c] = a[(size_t)c].v[r];
+                    }
+                    if (ok) return true;
+                }
+                if ((int)a.size() == md * md) {
+                    for (int k = 0; k < md * md; k++) out.v[(k % md) * md + (k / md)] = glsl_comp(a[(size_t)k], 0);
+                    return true;
+                }
+                return false;
             }
-            if (a.size() == 4) {
-                out.rows = 2;
-                out.n = 2;
-                out.v[0] = glsl_comp(a[0], 0);
-                out.v[1] = glsl_comp(a[2], 0);
-                out.v[2] = glsl_comp(a[1], 0);
-                out.v[3] = glsl_comp(a[3], 0);
-                return true;
-            }
-            if (a.size() == 2 && a[0].n == 2 && a[1].n == 2) {
-                out.rows = 2;
-                out.n = 2;
-                out.v[0] = a[0].v[0];
-                out.v[1] = a[1].v[0];
-                out.v[2] = a[0].v[1];
-                out.v[3] = a[1].v[1];
-                return true;
-            }
-            return false;
         }
         if (e.s == "vec2" || e.s == "vec3" || e.s == "vec4") {
             std::vector<GlslVal> args;
@@ -8109,8 +8178,16 @@ static void fb_shaderfx_apply_cpu(const float *src, float *dst, int w, int h, co
             for (size_t ui = 0; ui < uvals.size(); ui++) {
                 const ShaderUniform &u = uvals[ui];
                 GlslVal v;
-                v.n = std::max(1, std::min(4, u.comps));
-                for (int c = 0; c < 4; c++) v.v[c] = u.val[c];
+                if (u.rows > 1) {
+                    /* M3.4i: matrix uniform (val = row-major N*N). */
+                    v.rows = u.rows;
+                    v.n = u.comps;
+                    const int words = std::min(16, u.rows * u.comps);
+                    for (int k = 0; k < words; k++) v.v[k] = u.val[k];
+                } else {
+                    v.n = std::max(1, std::min(4, u.comps));
+                    for (int c = 0; c < 4; c++) v.v[c] = u.val[c];
+                }
                 env.vars[u.name] = v;
             }
             const float pu = ((float)x + 0.5f) / (float)w, pv = ((float)y + 0.5f) / (float)h;
@@ -8472,6 +8549,34 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &tex
                     for (ShaderUniform &u : fx->uniforms) {
                         const std::string alt = "ui_editor_properties_" + u.name;
                         const char *keys[2] = {u.name.c_str(), alt.c_str()};
+                        if (u.rows > 1) {
+                            /* M3.4i: matrix uniform values from constantshadervalues: flat column-major
+                             * array of N*N numbers (GLSL constructor order) or N column arrays. */
+                            const Json *raw = nullptr;
+                            for (int pass_sel = 0; pass_sel < 2 && !raw; pass_sel++) {
+                                const Json *ps = pass_sel == 0 ? inst_passes : def_passes;
+                                for (int ki = 0; ki < 2 && !raw; ki++) raw = fb_passes_const_raw(ps, keys[ki]);
+                            }
+                            const Json *d = raw ? fb_dyn_value(raw) : nullptr;
+                            const int N = u.rows;
+                            if (d && d->type == Json::Arr && (int)d->a.size() == N * N) {
+                                for (int k = 0; k < N * N; k++) {
+                                    double s = 0.0;
+                                    if (fb_json_num(&d->a[(size_t)k], s))
+                                        u.val[(k % N) * N + (k / N)] = (float)s;
+                                }
+                            } else if (d && d->type == Json::Arr && (int)d->a.size() == N) {
+                                for (int c = 0; c < N; c++) {
+                                    const Json *col = &d->a[(size_t)c];
+                                    if (col->type != Json::Arr || (int)col->a.size() != N) continue;
+                                    for (int r = 0; r < N; r++) {
+                                        double s = 0.0;
+                                        if (fb_json_num(&col->a[(size_t)r], s)) u.val[r * N + c] = (float)s;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         bool got = false;
                         for (int pass_sel = 0; pass_sel < 2 && !got; pass_sel++) {
                             const Json *ps = pass_sel == 0 ? inst_passes : def_passes;
@@ -11442,6 +11547,7 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
                 pl.fx = fx;
                 pl.uniforms = fx->uniforms;
                 for (ShaderUniform &u : pl.uniforms) {
+                    if (u.rows > 1) continue; /* M3.4i: matrix uniforms are static constants */
                     if (u.anim.any()) {
                         double base[4] = {u.val[0], u.val[1], u.val[2], u.val[3]};
                         double outv[4] = {base[0], base[1], base[2], base[3]};
@@ -15615,6 +15721,43 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -288;
             }
         }
+        /* M3.4i mat3/mat4 types + matrix uniforms (cbuffer rows). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-shaderxform";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "ignored") != nullptr || strstr(diag, "unsupported") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -291;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                    return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                           std::abs(at(x, y, 0) - B) <= tol;
+                };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -291;
+                }
+                /* mat3/mat4 ops + matrix uniforms -> factor 6.7 * (0.1125,0.05,0.025) = (192,85,43). */
+                if (!near3(34, 20, 192, 85, 43, 6)) {
+                    fb_win_scene_close(fx);
+                    return -292;
+                }
+                if (!near3(20, 18, 25, 51, 76, 4)) {
+                    fb_win_scene_close(fx);
+                    return -293;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -291;
+            }
+        }
         return 0;
     }
     return 0;
@@ -16928,8 +17071,12 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                         const std::vector<ShaderUniform> &suv =
                             pl.uniforms.empty() ? pfx.uniforms : pl.uniforms;
                         size_t uslot = 0;
-                        for (size_t ui = 0; ui < suv.size() && uslot < 16; ui++, uslot++)
-                            for (int c = 0; c < 4; c++) ud[uslot * 4 + (size_t)c] = suv[ui].val[c];
+                        for (size_t ui = 0; ui < suv.size(); ui++) {
+                            const ShaderUniform &u = suv[ui];
+                            for (int r = 0; r < u.rows && uslot < 16; r++, uslot++)
+                                for (int c = 0; c < u.comps && c < 4; c++)
+                                    ud[uslot * 4 + (size_t)c] = u.val[(size_t)r * (size_t)u.comps + (size_t)c];
+                        }
                         for (const ShaderArrayUniform &au : pfx.array_uniforms)
                             for (int e = 0; e < au.count && uslot < 16; e++, uslot++)
                                 for (int c = 0; c < 4; c++)
@@ -17940,6 +18087,62 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(ms);
                 fb_win_scene_close(ms);
+            }
+        }
+        /* M3.4i: mat3/mat4 + matrix uniforms GPU vs CPU at 256x144. */
+        if (result == 0) {
+            const char *xfdir = "tests/fixtures/we-shaderxform";
+            FbScene *xs = nullptr;
+            if (fb_win_scene_open((const uint8_t *)xfdir, strlen(xfdir), &xs, nullptr, 0) != 0 || !xs) {
+                result = -99;
+            } else {
+                if (fb_win_scene_gpu_prepare(xs, dev, ctx, nullptr, 0) != 0) {
+                    result = -99;
+                } else {
+                    fb_win_scene_set_time(xs, 0.0);
+                    if (fb_win_scene_gpu_draw(xs, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -100;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mE = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mE);
+                        if (FAILED(hr) || !mE.pData) {
+                            result = -100;
+                        } else {
+                            if (fb_win_scene_compose(xs, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -101;
+                            } else {
+                                size_t badE = 0;
+                                int mdE = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mE.pData), mE.RowPitch,
+                                                    cpu.data(), W, H, &badE, &mdE)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-shaderxform: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badE, W * H, mdE);
+                                    result = -101;
+                                } else {
+                                    /* layer world (32,18) 8x8 -> pixel (128,72); sample (136,80): (192,85,43). */
+                                    const uint8_t *gr =
+                                        reinterpret_cast<const uint8_t *>(mE.pData) + (size_t)80 * mE.RowPitch;
+                                    const uint8_t *crr = cpu.data() + (size_t)80 * (size_t)W * 4;
+                                    auto close_to = [](int v, int e) { return v >= e - 9 && v <= e + 9; };
+                                    if (!close_to(gr[136 * 4 + 0], 192) || !close_to(gr[136 * 4 + 1], 85) ||
+                                        !close_to(gr[136 * 4 + 2], 43) || !close_to(crr[136 * 4 + 2], 192) ||
+                                        !close_to(crr[136 * 4 + 1], 85) || !close_to(crr[136 * 4 + 0], 43)) {
+                                        fprintf(stderr, "gpu_selftest shaderxform pixel: gpu=(%d,%d,%d) cpu=(%d,%d,%d)\n",
+                                                gr[136 * 4 + 0], gr[136 * 4 + 1], gr[136 * 4 + 2], crr[136 * 4 + 2],
+                                                crr[136 * 4 + 1], crr[136 * 4 + 0]);
+                                        result = -102;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(xs);
+                fb_win_scene_close(xs);
             }
         }
     } while (0);
