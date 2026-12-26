@@ -77,6 +77,39 @@ static double fb_now_ms(void) {
     return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
 }
 
+/* Runtime pause policy for video wallpapers: battery or a foreground app covering a monitor. */
+static int fb_on_battery(void) {
+    SYSTEM_POWER_STATUS sps;
+    if (!GetSystemPowerStatus(&sps)) return 0;
+    return sps.ACLineStatus == 0; /* 0 = offline (battery), 1 = AC, 255 = unknown */
+}
+
+static int fb_fullscreen_app_active(void) {
+    HWND fg = GetForegroundWindow();
+    if (!fg) return 0;
+    if (fg == GetDesktopWindow() || fg == GetShellWindow()) return 0;
+    wchar_t cls[64];
+    if (GetClassNameW(fg, cls, 64) <= 0) return 0;
+    if (wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 ||
+        wcscmp(cls, L"Shell_TrayWnd") == 0 || wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+        wcscmp(cls, L"FrameBloodHost") == 0) {
+        return 0;
+    }
+    if (!IsWindowVisible(fg) || IsIconic(fg)) return 0;
+    RECT wr;
+    if (!GetWindowRect(fg, &wr)) return 0;
+    HMONITOR mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi;
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) return 0;
+    RECT mr = mi.rcMonitor;
+    return wr.left <= mr.left && wr.top <= mr.top && wr.right >= mr.right && wr.bottom >= mr.bottom;
+}
+
+static int fb_video_should_pause(void) {
+    return fb_on_battery() || fb_fullscreen_app_active();
+}
+
 static void fb_free_pixels(FbMonitor *h) {
     if (h->pixels) {
         stbi_image_free(h->pixels);
@@ -635,12 +668,19 @@ extern "C" int32_t fb_win_desktop_tick(uint64_t handle, uint32_t timeout_ms) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    int paused = fb_video_should_pause();
     double now = fb_now_ms();
     double wait = (double)timeout_ms;
     int any_video = 0;
     for (int i = 0; i < d->count; i++) {
         FbMonitor *m = d->mon[i];
         if (!m->video) continue;
+        if (paused) {
+            /* Keep the frame deadline near now so playback resumes on the next frame
+               without fast-forwarding while paused. */
+            m->next_due_ms = now + m->frame_period_ms;
+            continue;
+        }
         any_video = 1;
         double due = m->next_due_ms - now;
         if (due < wait) wait = due;

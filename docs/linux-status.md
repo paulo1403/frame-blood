@@ -1,8 +1,22 @@
 # Linux live host — paused (resume on Arch / Ryoku)
 
-Status: **PAUSED** (2026-12-26). Implementation is merged and CI-green; it has only been
-smoke-tested under Xvfb in GitHub Actions, never on a real Linux desktop. Resume when the
-Ryoku Arch Linux machine is available.
+> **OWNER DECISION (2026-12-26): all Linux work is deferred/paused on purpose. Do not
+> implement or refactor Linux features until the Arch Linux (Ryoku) machine is available.**
+> This file is the single backlog to pick up there. Windows development continues meanwhile.
+
+Status: **PAUSED** — Linux work is set aside and tracked here; resume on Arch Linux (Ryoku).
+Implementation is merged and CI-green; it has only been smoke-tested under Xvfb in GitHub
+Actions, never on a real Linux desktop.
+
+## Deferred backlog (do these when on Arch/Ryoku)
+
+1. Verify X11 live host on a real session (stacking behind icons, multi-monitor, click-through via XFixes input shape).
+2. Wayland live host (`wlr-layer-shell` for Sway/Hyprland; compositor-tools fallback for GNOME/KDE Wayland).
+3. Linux video wallpapers (mpv render API or GStreamer; reuse `video`/`live` CLI shape from Windows).
+4. Linux mixed image+video playlists (`playlist.media_in_folder` is already OS-agnostic; wire `live_host_linux` to video once a decoder exists).
+5. Pause policy for Linux video (fullscreen app / battery), mirroring Windows `fb_video_should_pause`.
+6. Linux static `apply` backends: add Hyprland X11/Wayland and other compositors if needed.
+7. Keep `linux` CI job green (build + Xvfb smoke test) while deferred; do not remove it.
 
 ## What already exists
 

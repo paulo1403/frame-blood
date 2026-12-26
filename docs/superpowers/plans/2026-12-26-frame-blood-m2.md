@@ -78,6 +78,15 @@
 - [x] `live_host_windows`: per-monitor choose `video_open` vs `live_present`, `tick` step (16ms with video, 200ms images); Linux live stays image-only and rejects video files with a clear message.
 - [x] Verified two-monitor rotation image↔video; 25 VM tests; check/lint/build; push + CI.
 
+### Task 8: Auto-pause for video (Windows)
+
+**Files:** `c/win_desktop.cpp`, `cli.blood`/`package.blood` (0.7.0)
+
+- [x] `fb_on_battery` (`GetSystemPowerStatus`), `fb_fullscreen_app_active` (foreground window covers its monitor, shell classes ignored), `fb_video_should_pause`.
+- [x] `tick`: while paused, skip decode, hold deadlines at now+period; resume cleanly afterwards.
+- [x] Verified with a fullscreen WinForms foreground window on the primary monitor while measuring motion on the secondary: playing 1172/5885 → paused 0/5885 → resumed 570/5885.
+- [x] Docs: Linux marked deferred with backlog (`docs/linux-status.md`); version 0.7.0; push + CI.
+
 ### Task 4: Verify + docs + push
 
 - [x] Local: two-screen screenshot — secondary DISPLAY2 shows `01-horizon`, primary DISPLAY1 shows `02-peak`, icons visible; rotation confirmed with 2s interval.

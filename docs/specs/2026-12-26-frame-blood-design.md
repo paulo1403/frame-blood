@@ -72,6 +72,16 @@ Every invocation must exit zero; otherwise the error names the program and its s
   - Classic layout (Win10 / Win11 ≤ 23H2): GDI child of the top-level `WorkerW` behind `SHELLDLL_DefView`.
   - `0x052C` is sent to `Progman` with `(0xD, 1)` and `(0, 0)` to make Explorer rebuild the wallpaper layer.
   - Pixel convention: decode RGBA → premultiplied BGRA for both DIB and swapchain; cover crop centered.
+- **Windows video auto-pause**: `fb_video_should_pause()` in `c/win_desktop.cpp` pauses when
+  `GetSystemPowerStatus().ACLineStatus == 0` (on battery) or when `GetForegroundWindow()` is a
+  visible, non-minimized app window (not Progman/WorkerW/taskbars/FrameBloodHost) whose rect
+  covers an entire monitor. `fb_win_desktop_tick` skips decoding while paused and resets each
+  video deadline to `now + frame_period`, so playback resumes on the next frame without
+  fast-forwarding. Verified locally: secondary monitor pixel diff 1172/5885 playing →
+  0/5885 with a fullscreen foreground window on the primary → 570/5885 after closing it.
+- **Linux (deferred)**: all further Linux work is paused by owner decision until the Arch
+  Linux (Ryoku) machine is available; backlog and resume steps live in `docs/linux-status.md`.
+  Linux CI build + Xvfb smoke test remain green.
 - **Windows video wallpapers (`video <file>`, `c/win_video.cpp`)**:
   - `fb_video_open`: Media Foundation `MFCreateSourceReaderFromURL` with `MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING=TRUE`, selects first video stream, negotiates `MFVideoFormat_RGB32`, reads frame size/stride/fps from the current media type.
   - `fb_video_read_frame`: first video stream samples → contiguous buffer → copies rows to top-down BGRA (handles negative or positive stride from MF), forces alpha 255. `fb_video_restart` seeks to 0 on EOF for looping.
