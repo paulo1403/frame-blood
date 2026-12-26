@@ -1095,9 +1095,20 @@ struct ScriptValue {
     }
 };
 struct ScriptProgram;
+/* M3.2l: runtime context for builtins (userProperties, thisLayer, thisScene). */
+struct ScriptCtx {
+    const std::map<std::string, ScriptValue> *user = nullptr;
+    const std::map<std::string, ScriptValue> *layer = nullptr;
+    const std::map<std::string, ScriptValue> *scene = nullptr;
+};
+struct ScriptPropBinding {
+    std::string name;
+    ScriptValue value;
+    std::string user; /* optional project user-property key (overrides value at run time) */
+};
 struct PropScript {
     std::shared_ptr<ScriptProgram> prog;
-    std::vector<std::pair<std::string, ScriptValue>> props;
+    std::vector<ScriptPropBinding> props;
     bool has() const { return prog != nullptr; }
 };
 
@@ -1232,6 +1243,8 @@ struct ParticleSystem {
     std::vector<ParticleOp> ops;
     std::vector<ParticleChild> children; /* M3.2k child systems (static / event ties) */
     bool suppress_emission = false;      /* event-tied child: only parent events emit */
+    const ScriptCtx *script_ctx = nullptr; /* M3.2l transient script context during family step */
+    const std::map<std::string, ScriptValue> *user_props = nullptr; /* M3.2l script context (scene) */
     std::array<ParticleControl, 8> controls;
     uint64_t noise_seed = 0x243f6a8885a308d3ull; /* noise for turbulence and turbulent spawns */
     /* M3.2j instanceoverride base factors + SceneScript bindings (evaluated per spawn/step) */
@@ -1302,6 +1315,7 @@ struct FbScene {
     double cam_amount = kDefaultCameraParallaxAmount;
     double cam_delay = kDefaultCameraParallaxDelay;
     double cam_mouse = kDefaultCameraParallaxMouseInfluence;
+    std::map<std::string, ScriptValue> user_props; /* project.json general.properties defaults (M3.2l) */
     std::vector<Layer> layers;
     std::vector<float> canvas; /* reusable scratch buffer (npix * 4 floats) */
     std::vector<float> blur_a, blur_b; /* M3.1c blur-layer scratch (allocated only for blur scenes) */
@@ -1557,19 +1571,87 @@ static bool fb_compile_script(const Json *prop, const std::string &label, const 
     if (const Json *sp = prop->get("scriptproperties"); sp && sp->type == Json::Obj) {
         for (const auto &kv : sp->o) {
             ScriptValue v;
-            const Json *val = kv.second.type == Json::Obj ? kv.second.get("value") : &kv.second;
+            std::string user_key;
+            const Json *val = nullptr;
+            if (kv.second.type == Json::Obj) {
+                val = kv.second.get("value");
+                const Json *u = kv.second.get("user");
+                if (u && u->type == Json::Str) user_key = u->s;
+            } else {
+                val = &kv.second;
+            }
             if (val) v = fb_js_from_json(val);
-            out.props.emplace_back(kv.first, v);
+            out.props.push_back({kv.first, v, user_key});
         }
     }
     out.prog = prog;
     return true;
 }
 
+/* Reads project.json `general.properties` defaults (loose file next to scene.pkg) into the
+ * user-property map exposed to SceneScript as engine.userProperties / userProperties. */
+static ScriptValue fb_js_user_value(const Json *v) {
+    const Json *d = fb_dyn_value(v);
+    if (!d) return ScriptValue();
+    if (d->type == Json::Bool) return ScriptValue::boolean(d->b);
+    if (d->type == Json::Num) return ScriptValue::number(d->n);
+    if (d->type == Json::Arr) return fb_js_from_json(d);
+    if (d->type == Json::Str) {
+        double vals[4] = {0, 0, 0, 0};
+        const char *p = d->s.c_str();
+        int got = 0;
+        bool all = true;
+        while (*p && got < 4) {
+            while (*p == ' ' || *p == '\t' || *p == ',') ++p;
+            if (!*p) break;
+            char *e = nullptr;
+            double x = std::strtod(p, &e);
+            if (e == p || !std::isfinite(x)) {
+                all = false;
+                break;
+            }
+            vals[got++] = x;
+            p = e;
+        }
+        if (all && got > 0) {
+            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+            if (!*p) {
+                if (got == 1) return ScriptValue::number(vals[0]);
+                std::vector<ScriptValue> arr;
+                for (int i = 0; i < got; i++) arr.push_back(ScriptValue::number(vals[i]));
+                return ScriptValue::array(std::move(arr));
+            }
+        }
+        return ScriptValue::string(d->s);
+    }
+    return ScriptValue();
+}
+
+static void fb_load_user_props(const std::string &dir, std::map<std::string, ScriptValue> &out) {
+    out.clear();
+    std::vector<uint8_t> bytes;
+    std::string err;
+    if (!fb_read_file(fb_join_path(dir, "project.json"), bytes, 4ull * 1024 * 1024, err)) return;
+    Json root;
+    std::string jerr;
+    if (!fb_parse_json(bytes.data(), bytes.size(), root, jerr) || root.type != Json::Obj) return;
+    const Json *general = root.get("general");
+    if (!general || general->type != Json::Obj) return;
+    const Json *props = general->get("properties");
+    if (!props || props->type != Json::Obj) return;
+    for (const auto &kv : props->o) {
+        const Json *entry = &kv.second;
+        const Json *val = entry;
+        if (entry->type == Json::Obj) val = entry->get("value");
+        if (val) out[kv.first] = fb_js_user_value(val);
+    }
+}
+
 struct JsInterp {
     const std::vector<JsTok> *toks = nullptr;
     size_t pos = 0;
     std::map<std::string, ScriptValue> vars;
+    const ScriptCtx *ctx = nullptr;
     double now = 0.0;
     int steps = 0;
     bool failed = false;
@@ -1776,6 +1858,12 @@ struct JsInterp {
         return ScriptValue();
     }
 
+    ScriptValue lookup_map(const std::map<std::string, ScriptValue> *m, const std::string &key) const {
+        if (!m) return ScriptValue();
+        auto it = m->find(key);
+        return it == m->end() ? ScriptValue() : it->second;
+    }
+
     ScriptValue get_builtin_prop(const std::string &obj, const std::string &prop) {
         if (obj == "Math") {
             if (prop == "PI") return ScriptValue::number(3.14159265358979323846);
@@ -1790,8 +1878,16 @@ struct JsInterp {
         if (obj == "engine") {
             if (prop == "runtime" || prop == "time") return ScriptValue::number(now);
             if (prop == "frametime") return ScriptValue::number(1.0 / 60.0);
+            if (prop == "userProperties") return ScriptValue::builtin("userProperties");
             fail("unsupported engine." + prop);
             return ScriptValue();
+        }
+        if (obj == "thisLayer" || obj == "thisScene" || obj == "userProperties") {
+            if (prop == "userProperties") return ScriptValue::builtin("userProperties");
+            if (!ctx) return ScriptValue();
+            if (obj == "thisLayer") return lookup_map(ctx->layer, prop);
+            if (obj == "thisScene") return lookup_map(ctx->scene, prop);
+            return lookup_map(ctx->user, prop);
         }
         fail("unsupported builtin '" + obj + "'");
         return ScriptValue();
@@ -1821,7 +1917,8 @@ struct JsInterp {
                 pos++;
                 return name == "NaN" ? ScriptValue::number(std::nan("")) : ScriptValue();
             }
-            if (name == "Math" || name == "engine" || name == "WEMath") {
+            if (name == "Math" || name == "engine" || name == "WEMath" || name == "thisLayer" ||
+                name == "thisScene" || name == "userProperties") {
                 pos++;
                 return ScriptValue::builtin(name);
             }
@@ -1895,7 +1992,12 @@ struct JsInterp {
                 ScriptValue idx = expr();
                 expect_sym("]");
                 double iv = to_num(idx);
-                if (base.type == ScriptValue::Arr && std::isfinite(iv)) {
+                if (base.type == ScriptValue::Builtin && idx.type == ScriptValue::Str) {
+                    if (base.s == "userProperties") base = lookup_map(ctx ? ctx->user : nullptr, idx.s);
+                    else if (base.s == "thisLayer") base = lookup_map(ctx ? ctx->layer : nullptr, idx.s);
+                    else if (base.s == "thisScene") base = lookup_map(ctx ? ctx->scene : nullptr, idx.s);
+                    else base = ScriptValue();
+                } else if (base.type == ScriptValue::Arr && std::isfinite(iv)) {
                     int i = (int)iv;
                     base = (i >= 0 && i < (int)base.arr.size()) ? base.arr[(size_t)i] : ScriptValue();
                 } else if (base.type == ScriptValue::Str && std::isfinite(iv)) {
@@ -2257,19 +2359,37 @@ struct JsInterp {
     }
 };
 
-static bool fb_script_eval(const PropScript &ps, const ScriptValue &arg, double now, ScriptValue &out) {
+static bool fb_script_eval(const PropScript &ps, const ScriptValue &arg, double now, ScriptValue &out,
+                            const ScriptCtx *ctx = nullptr) {
     if (!ps.prog) return false;
     JsInterp in;
     in.toks = &ps.prog->body;
     in.now = now;
+    in.ctx = ctx;
     in.vars["value"] = arg;
-    for (const auto &kv : ps.props) in.vars[kv.first] = kv.second;
+    if (ctx && ctx->user) {
+        for (const auto &kv : *ctx->user) in.vars[kv.first] = kv.second;
+    }
+    for (const auto &p : ps.props) {
+        if (!p.user.empty() && ctx && ctx->user) {
+            auto it = ctx->user->find(p.user);
+            if (it != ctx->user->end()) {
+                in.vars[p.name] = it->second;
+                continue;
+            }
+        }
+        in.vars[p.name] = p.value;
+    }
     ScriptValue ret;
     JsInterp::Flow flow = JsInterp::FlNormal;
     while (!in.failed && in.cur().kind != JsTok::End) {
         flow = in.exec_stmt(ret);
         if (flow == JsInterp::FlReturn) break;
         if (flow == JsInterp::FlBreak || flow == JsInterp::FlContinue) break;
+    }
+    if (in.failed) {
+        if (std::getenv("FB_SCRIPT_DEBUG")) std::fprintf(stderr, "script error: %s\n", in.err.c_str());
+        return false;
     }
     if (in.failed || flow == JsInterp::FlBreak || flow == JsInterp::FlContinue) return false;
     if (flow != JsInterp::FlReturn) return false;
@@ -2353,13 +2473,52 @@ static bool fb_script_truthy(const ScriptValue &v, bool &out) {
 }
 
 /* Applies script-bound properties (after timelines) to the evaluated layer copy. */
-static void fb_eval_scripts(const Layer &base, Layer &out, double t) {
+static void fb_script_layer_props(const Layer &L, std::map<std::string, ScriptValue> &lp) {
+    lp.clear();
+    lp["origin"] = ScriptValue::array({ScriptValue::number(L.lx), ScriptValue::number(L.ly), ScriptValue::number(0.0)});
+    lp["scale"] = ScriptValue::array({ScriptValue::number(L.sx), ScriptValue::number(L.sy), ScriptValue::number(1.0)});
+    lp["angles"] = ScriptValue::array({ScriptValue::number(0.0), ScriptValue::number(0.0), ScriptValue::number(L.angle)});
+    lp["size"] = ScriptValue::array({ScriptValue::number(L.w), ScriptValue::number(L.h), ScriptValue::number(0.0)});
+    lp["alpha"] = ScriptValue::number(L.alpha);
+    lp["color"] = ScriptValue::array({ScriptValue::number(L.cr), ScriptValue::number(L.cg), ScriptValue::number(L.cb)});
+    lp["brightness"] = ScriptValue::number(L.brightness);
+    lp["visible"] = ScriptValue::boolean(L.visible_default);
+    lp["label"] = ScriptValue::string(L.label);
+    lp["parallaxDepth"] = ScriptValue::array(
+        {ScriptValue::number(L.parallax_x), ScriptValue::number(L.parallax_y), ScriptValue::number(0.0)});
+}
+
+static void fb_script_scene_props(const FbScene &sc, double t, std::map<std::string, ScriptValue> &sp) {
+    sp.clear();
+    sp["width"] = ScriptValue::number(sc.ortho_w);
+    sp["height"] = ScriptValue::number(sc.ortho_h);
+    sp["clearColor"] = ScriptValue::array(
+        {ScriptValue::number(sc.clear_r), ScriptValue::number(sc.clear_g), ScriptValue::number(sc.clear_b)});
+    sp["time"] = ScriptValue::number(t);
+    sp["runtime"] = ScriptValue::number(t);
+}
+
+static ScriptCtx fb_make_script_ctx(const FbScene &sc, const Layer &L, double t,
+                                   std::map<std::string, ScriptValue> &lp,
+                                   std::map<std::string, ScriptValue> &sp) {
+    fb_script_layer_props(L, lp);
+    fb_script_scene_props(sc, t, sp);
+    ScriptCtx c;
+    c.user = &sc.user_props;
+    c.layer = &lp;
+    c.scene = &sp;
+    return c;
+}
+
+static void fb_eval_scripts(const FbScene &sc, const Layer &base, Layer &out, double t) {
     ScriptValue r;
     double v[3];
+    std::map<std::string, ScriptValue> lp, sp;
+    ScriptCtx ctx = fb_make_script_ctx(sc, base, t, lp, sp);
     if (base.sc_origin.has()) {
         ScriptValue arg = ScriptValue::array({ScriptValue::number(base.lx), ScriptValue::number(base.ly),
                                               ScriptValue::number(0.0)});
-        if (fb_script_eval(base.sc_origin, arg, t, r) && fb_script_to_vec(r, v, 2)) {
+        if (fb_script_eval(base.sc_origin, arg, t, r, &ctx) && fb_script_to_vec(r, v, 2)) {
             out.lx = v[0];
             out.ly = v[1];
         }
@@ -2367,7 +2526,7 @@ static void fb_eval_scripts(const Layer &base, Layer &out, double t) {
     if (base.sc_scale.has()) {
         ScriptValue arg = ScriptValue::array({ScriptValue::number(base.sx), ScriptValue::number(base.sy),
                                               ScriptValue::number(1.0)});
-        if (fb_script_eval(base.sc_scale, arg, t, r) && fb_script_to_vec(r, v, 2)) {
+        if (fb_script_eval(base.sc_scale, arg, t, r, &ctx) && fb_script_to_vec(r, v, 2)) {
             out.sx = v[0];
             out.sy = v[1];
         }
@@ -2375,7 +2534,7 @@ static void fb_eval_scripts(const Layer &base, Layer &out, double t) {
     if (base.sc_angles.has()) {
         ScriptValue arg = ScriptValue::array({ScriptValue::number(0.0), ScriptValue::number(0.0),
                                               ScriptValue::number(base.angle)});
-        if (fb_script_eval(base.sc_angles, arg, t, r)) {
+        if (fb_script_eval(base.sc_angles, arg, t, r, &ctx)) {
             double a = 0.0;
             if (r.type == ScriptValue::Arr) {
                 if (!r.arr.empty()) {
@@ -2393,7 +2552,7 @@ static void fb_eval_scripts(const Layer &base, Layer &out, double t) {
     if (base.sc_color.has()) {
         ScriptValue arg = ScriptValue::array({ScriptValue::number(base.cr), ScriptValue::number(base.cg),
                                               ScriptValue::number(base.cb)});
-        if (fb_script_eval(base.sc_color, arg, t, r) && fb_script_to_vec(r, v, 3)) {
+        if (fb_script_eval(base.sc_color, arg, t, r, &ctx) && fb_script_to_vec(r, v, 3)) {
             out.cr = v[0];
             out.cg = v[1];
             out.cb = v[2];
@@ -2401,17 +2560,18 @@ static void fb_eval_scripts(const Layer &base, Layer &out, double t) {
     }
     if (base.sc_alpha.has()) {
         double a = 0.0;
-        if (fb_script_eval(base.sc_alpha, ScriptValue::number(base.alpha), t, r) && fb_script_to_num(r, a))
+        if (fb_script_eval(base.sc_alpha, ScriptValue::number(base.alpha), t, r, &ctx) && fb_script_to_num(r, a))
             out.alpha = a;
     }
     if (base.sc_brightness.has()) {
         double b = 0.0;
-        if (fb_script_eval(base.sc_brightness, ScriptValue::number(base.brightness), t, r) && fb_script_to_num(r, b))
+        if (fb_script_eval(base.sc_brightness, ScriptValue::number(base.brightness), t, r, &ctx) &&
+            fb_script_to_num(r, b))
             out.brightness = b;
     }
     if (base.sc_visible.has()) {
         bool vis = true;
-        if (fb_script_eval(base.sc_visible, ScriptValue::boolean(base.visible_default), t, r) &&
+        if (fb_script_eval(base.sc_visible, ScriptValue::boolean(base.visible_default), t, r, &ctx) &&
             fb_script_truthy(r, vis)) {
             if (!vis) out.skip = true;
         }
@@ -3593,9 +3753,10 @@ static ParticleOv fb_p_eval_ov(const ParticleSystem &ps, double now) {
     o.speed = ps.ov_speed;
     for (int c = 0; c < 3; c++) o.color[c] = ps.ov_color[c];
     ScriptValue r;
+    const ScriptCtx *ctx = ps.script_ctx;
     auto ev1 = [&](const PropScript &sc, double base, double &out) {
         if (!sc.has()) return;
-        if (fb_script_eval(sc, ScriptValue::number(base), now, r)) {
+        if (fb_script_eval(sc, ScriptValue::number(base), now, r, ctx)) {
             double v = 0.0;
             if (fb_script_to_num(r, v) && std::isfinite(v)) out = std::clamp(v, 0.0, 100.0);
         }
@@ -3610,7 +3771,7 @@ static ParticleOv fb_p_eval_ov(const ParticleSystem &ps, double now) {
         ScriptValue arg = ScriptValue::array({ScriptValue::number(ps.ov_color[0]),
                                               ScriptValue::number(ps.ov_color[1]),
                                               ScriptValue::number(ps.ov_color[2])});
-        if (fb_script_eval(ps.sc_ov_color, arg, now, r)) {
+        if (fb_script_eval(ps.sc_ov_color, arg, now, r, ctx)) {
             double v[3];
             if (fb_script_to_vec(r, v, 3))
                 for (int c = 0; c < 3; c++) o.color[c] = std::clamp(v[c], 0.0, 10.0);
@@ -3882,17 +4043,18 @@ static void fb_p_family_step(ParticleSystem &ps, double dt) {
         if (c.sys) fb_p_family_step(*c.sys, dt);
 }
 
-static void fb_p_set_script_now(ParticleSystem &ps, double target) {
+static void fb_p_set_script_now(ParticleSystem &ps, double target, const ScriptCtx *ctx = nullptr) {
     ps.script_now = target;
+    ps.script_ctx = ctx;
     for (ParticleChild &c : ps.children)
-        if (c.sys) fb_p_set_script_now(*c.sys, target);
+        if (c.sys) fb_p_set_script_now(*c.sys, target, ctx);
 }
 
 /* Advances the deterministic simulation to scene time `target` (seconds). Steps are 1/60 s;
  * time going backwards resets and replays. Child systems step with their parent. */
-static void fb_p_advance_to(ParticleSystem &ps, double target) {
+static void fb_p_advance_to(ParticleSystem &ps, double target, const ScriptCtx *ctx = nullptr) {
     if (!std::isfinite(target) || target < 0.0) target = 0.0;
-    fb_p_set_script_now(ps, target);
+    fb_p_set_script_now(ps, target, ctx);
     const double step = 1.0 / 60.0;
     if (!ps.started || target < ps.sim_time - 1e-9) {
         fb_p_family_reset(ps);
@@ -4222,6 +4384,7 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
     Vfs vfs;
     int err_code = 0;
     if (!fb_vfs_open(dir, vfs, diag, err_code)) return err_code;
+    fb_load_user_props(dir, sc.user_props);
 
     std::vector<uint8_t> scene_bytes;
     std::string rerr;
@@ -4878,7 +5041,7 @@ static void fb_build_eval(FbScene &sc) {
             double b[1] = {base.brightness};
             if (fb_tl_eval(base.anim_brightness, b, v, 1, t)) out.brightness = v[0];
         }
-        fb_eval_scripts(base, out, t);
+        fb_eval_scripts(sc, base, out, t);
         if (!std::isfinite(out.lx) || !std::isfinite(out.ly) || !std::isfinite(out.sx) ||
             !std::isfinite(out.sy) || !std::isfinite(out.angle) || !std::isfinite(out.alpha) ||
             !std::isfinite(out.cr) || !std::isfinite(out.cg) || !std::isfinite(out.cb) ||
@@ -4935,7 +5098,9 @@ struct LayerLook {
     double blur_x = 0.0, blur_y = 0.0;
 };
 
-static void fb_layer_look(const Layer &L, double t, LayerLook &lk) {
+static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook &lk) {
+    std::map<std::string, ScriptValue> lp, sp;
+    ScriptCtx ctx = fb_make_script_ctx(sc, L, t, lp, sp);
     for (const LayerEffect &ef : L.effects) {
         switch (ef.kind) {
         case EffectKind::Tint: {
@@ -4951,7 +5116,7 @@ static void fb_layer_look(const Layer &L, double t, LayerLook &lk) {
                 double sv[3];
                 ScriptValue arg = ScriptValue::array(
                     {ScriptValue::number(ef.r), ScriptValue::number(ef.g), ScriptValue::number(ef.b)});
-                if (fb_script_eval(ef.sc_color, arg, t, r) && fb_script_to_vec(r, sv, 3)) {
+                if (fb_script_eval(ef.sc_color, arg, t, r, &ctx) && fb_script_to_vec(r, sv, 3)) {
                     c[0] = sv[0];
                     c[1] = sv[1];
                     c[2] = sv[2];
@@ -4971,7 +5136,7 @@ static void fb_layer_look(const Layer &L, double t, LayerLook &lk) {
             if (ef.sc_alpha.has()) {
                 ScriptValue r;
                 double sv = 0.0;
-                if (fb_script_eval(ef.sc_alpha, ScriptValue::number(ef.alpha), t, r) && fb_script_to_num(r, sv)) a = sv;
+                if (fb_script_eval(ef.sc_alpha, ScriptValue::number(ef.alpha), t, r, &ctx) && fb_script_to_num(r, sv)) a = sv;
             }
             lk.alpha_mul *= std::clamp(a, 0.0, 4.0);
             break;
@@ -4985,7 +5150,7 @@ static void fb_layer_look(const Layer &L, double t, LayerLook &lk) {
             if (ef.sc_brightness.has()) {
                 ScriptValue r;
                 double sv = 0.0;
-                if (fb_script_eval(ef.sc_brightness, ScriptValue::number(ef.brightness), t, r) &&
+                if (fb_script_eval(ef.sc_brightness, ScriptValue::number(ef.brightness), t, r, &ctx) &&
                     fb_script_to_num(r, sv))
                     v = sv;
             }
@@ -5016,7 +5181,7 @@ static void fb_layer_look(const Layer &L, double t, LayerLook &lk) {
                 double sv[2];
                 ScriptValue arg =
                     ScriptValue::array({ScriptValue::number(ef.scroll_x), ScriptValue::number(ef.scroll_y)});
-                if (fb_script_eval(ef.sc_speed, arg, t, r) && fb_script_to_vec(r, sv, 2)) {
+                if (fb_script_eval(ef.sc_speed, arg, t, r, &ctx) && fb_script_to_vec(r, sv, 2)) {
                     sx = sv[0];
                     sy = sv[1];
                 }
@@ -5026,7 +5191,7 @@ static void fb_layer_look(const Layer &L, double t, LayerLook &lk) {
                 double sv[2];
                 ScriptValue arg =
                     ScriptValue::array({ScriptValue::number(ef.repeat_x), ScriptValue::number(ef.repeat_y)});
-                if (fb_script_eval(ef.sc_repeat, arg, t, r) && fb_script_to_vec(r, sv, 2)) {
+                if (fb_script_eval(ef.sc_repeat, arg, t, r, &ctx) && fb_script_to_vec(r, sv, 2)) {
                     rx = sv[0];
                     ry = sv[1];
                 }
@@ -5062,7 +5227,7 @@ static void fb_layer_look(const Layer &L, double t, LayerLook &lk) {
                 double sv[2];
                 ScriptValue arg =
                     ScriptValue::array({ScriptValue::number(ef.blur_x), ScriptValue::number(ef.blur_y)});
-                if (fb_script_eval(ef.sc_blur, arg, t, r) && fb_script_to_vec(r, sv, 2)) {
+                if (fb_script_eval(ef.sc_blur, arg, t, r, &ctx) && fb_script_to_vec(r, sv, 2)) {
                     bx = sv[0];
                     by = sv[1];
                 }
@@ -5332,7 +5497,9 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
 
     /* Renders a particle layer's alive particles and child systems (premultiplied sprites). */
     auto raster_particles = [&](const Layer &L, ParticleSystem &ps, const LayerLook &look) {
-        fb_p_advance_to(ps, sc.anim_time);
+        std::map<std::string, ScriptValue> ctx_lp, ctx_sp;
+        ScriptCtx pctx = fb_make_script_ctx(sc, L, sc.anim_time, ctx_lp, ctx_sp);
+        fb_p_advance_to(ps, sc.anim_time, &pctx);
         double off_x = 0.0, off_y = 0.0;
         fb_parallax_offset(sc, L, cx, cy, off_x, off_y);
         Mat2 Wroot = L.world;
@@ -5493,7 +5660,7 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
         if (L.skip) continue;
         if (L.w <= 0 || L.h <= 0) continue;
         LayerLook look;
-        fb_layer_look(L, sc.anim_time, look);
+        fb_layer_look(sc, L, sc.anim_time, look);
         if (L.kind == LayerKind::Particle) {
             if (L.particle) raster_particles(L, *L.particle, look);
             continue;
@@ -6614,6 +6781,72 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 fb_win_scene_close(fx);
             }
         }
+        /* M3.2l SceneScript context: project.json userProperties, scriptproperties user binding,
+         * thisLayer/thisScene in layer, effect and particle override scripts. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-props";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "script ignored") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -106;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                fb_win_scene_set_time(fx, 0.5);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -106;
+                }
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                /* accent-layer (6,8): engine.userProperties.accent -> red (240,30,30) */
+                if (!(at(6, 8, 2) > 220 && at(6, 8, 1) < 60 && at(6, 8, 0) < 60)) {
+                    fb_win_scene_close(fx);
+                    return -107;
+                }
+                /* bound-layer (16,8): scriptproperty {user:"spark"} -> cyan (30,240,250) */
+                if (!(at(16, 8, 0) > 220 && at(16, 8, 1) > 210 && at(16, 8, 2) < 70)) {
+                    fb_win_scene_close(fx);
+                    return -108;
+                }
+                /* thislayer-layer: origin shifted +4 by thisLayer.origin/alpha -> green at (30,8), none at (26,8) */
+                if (!(at(30, 8, 1) > 220 && at(30, 8, 2) < 90 && at(30, 8, 0) < 90)) {
+                    fb_win_scene_close(fx);
+                    return -109;
+                }
+                if (at(26, 8, 1) > 160 || at(26, 8, 2) > 120) {
+                    fb_win_scene_close(fx);
+                    return -109;
+                }
+                /* thisscene-layer (46,8): [64/640, 36/36, 0.5+0.5*0.3] -> (B=166,G=255,R=26) */
+                if (!(at(46, 8, 1) > 235 && at(46, 8, 0) > 145 && at(46, 8, 0) < 185 && at(46, 8, 2) < 60)) {
+                    fb_win_scene_close(fx);
+                    return -110;
+                }
+                /* fx-prop (6,18): brightness script = boost*0.5 = 0.8 on white -> ~204 */
+                if (std::abs(at(6, 18, 2) - 204) > 6 || std::abs(at(6, 18, 1) - 204) > 6 ||
+                    std::abs(at(6, 18, 0) - 204) > 6) {
+                    fb_win_scene_close(fx);
+                    return -111;
+                }
+                /* sparkle (52,18): particle colorn override uses userProperties.spark & thisScene.width -> cyan */
+                int cyan = 0;
+                for (int py = 14; py < 22; py++) {
+                    for (int px = 48; px < 56; px++) {
+                        if (at(px, py, 0) > 170 && at(px, py, 1) > 190 && at(px, py, 2) < 120) cyan++;
+                    }
+                }
+                if (cyan < 2) {
+                    fb_win_scene_close(fx);
+                    return -112;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -106;
+            }
+        }
         return 0;
     }
     return 0;
@@ -7171,9 +7404,11 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
             if (L.kind == LayerKind::Particle) {
                 if (!L.particle || !L.particle->tex) continue;
                 ParticleSystem &ps = *L.particle;
-                fb_p_advance_to(ps, scene->anim_time);
+                std::map<std::string, ScriptValue> ctx_lp, ctx_sp;
+                ScriptCtx pctx = fb_make_script_ctx(*scene, L, scene->anim_time, ctx_lp, ctx_sp);
+                fb_p_advance_to(ps, scene->anim_time, &pctx);
                 LayerLook plook;
-                fb_layer_look(L, scene->anim_time, plook);
+                fb_layer_look(*scene, L, scene->anim_time, plook);
                 double poff_x = 0.0, poff_y = 0.0;
                 fb_parallax_offset(*scene, L, nx, ny, poff_x, poff_y);
                 Mat2 PWroot = L.world;
@@ -7299,7 +7534,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
             ID3D11ShaderResourceView *srv = g->white_srv;
             bool point = true;
             LayerLook look;
-            fb_layer_look(L, scene->anim_time, look);
+            fb_layer_look(*scene, L, scene->anim_time, look);
             double sp_u0 = 0.0, sp_v0 = 0.0, sp_ax = 1.0, sp_ay = 0.0, sp_bx = 0.0, sp_by = 1.0;
             if (L.kind == LayerKind::Image) {
                 const Texture *t = L.tex.get();

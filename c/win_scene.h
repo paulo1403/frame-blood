@@ -44,6 +44,8 @@
  *     particle instanceoverride factors/colors, evaluated per frame/spawn/step.
  *   - M3.2k particle child systems: static / eventspawn / eventdeath / eventfollow children
  *     with origin/scale/angles transforms, family stepping and recursive CPU/GPU rendering.
+ *   - M3.2l SceneScript context: project.json userProperties, scriptproperties user binding,
+ *     thisLayer/thisScene in layer, effect and particle override scripts.
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes

@@ -182,6 +182,11 @@ deferred (`docs/linux-status.md`).
   (death/spawn events, follow accumulator over alive parents); family reset/step/advance and
   recursive CPU/GPU rendering + texture/VB budget. Fixtures we-kids (-101..-105) and swirl
   static child (GPU compare). GPU-vs-CPU selftest green.
+- **M3.2l SceneScript context userProperties/thisLayer/thisScene (DONE, 0.26.0)**:
+  project.json general.properties defaults -> scene user_props; ScriptCtx {user, layer, scene} passed
+  to layer scripts, effect scripts and particle override scripts; scriptproperties {user:key}
+  binding; builtins engine.userProperties/userProperties/thisLayer/thisScene; fixtures we-props
+  (-106..-112) and we-scene script-prop (GPU compare). GPU-vs-CPU selftest green.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
   user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
   SceneScript (embedded QuickJS; property scripts, mouse/time/audio input); puppet `.mdl`

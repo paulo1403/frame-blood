@@ -249,7 +249,9 @@ $sceneJson = @'
     { "id": 17, "name": "swirl", "particle": "particles/swirl.json", "visible": true },
     { "id": 18, "name": "script-dot", "solid": true, "origin": { "value": "24 6 0", "script": "export function update(value) { return [value[0] + (engine.runtime - Math.floor(engine.runtime)) * 2.0, value[1], 0]; }" }, "size": "2 2", "color": "1 0.8 0.2", "alpha": 1.0, "visible": true },
     { "id": 19, "name": "comet", "particle": "particles/comet.json", "visible": true,
-      "instanceoverride": { "size": { "value": 1.0, "script": "export function update(value) { return 0.8 + 0.3 * Math.sin(engine.runtime * 4.0); }" } } }
+      "instanceoverride": { "size": { "value": 1.0, "script": "export function update(value) { return 0.8 + 0.3 * Math.sin(engine.runtime * 4.0); }" } } },
+    { "id": 20, "name": "script-prop", "solid": true, "origin": { "value": "60 4 0", "script": "export function update(value) { const k = thisScene.width / 640; return [thisLayer.origin[0] + k, thisLayer.origin[1], 0]; }" }, "size": "2 2", "color": "1 1 1", "alpha": 1.0, "visible": true,
+      "effects": [ { "file": "effects/tint/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_color": { "value": "1 1 1", "script": "export function update(value) { const p = userProperties.accent; return [p[0] / 255, p[1] / 255, p[2] / 255]; }" } } } ] } ] }
   ]
 }
 '@
@@ -412,7 +414,12 @@ $projectJson = @'
   "file": "scene.json",
   "title": "frame-blood synthetic scene fixture",
   "description": "Synthetic M3.1c test scene (solid fills, BC1+LZ4, RGBA8888, rotation, parent transform, parallax, linear origin timeline, alpha timeline, TEXS sprite sheet with SPRITESHEET combo, dust particle system, tint/opacity/scroll effects on fx-gpu). No Wallpaper Engine assets.",
-  "version": 1
+  "version": 1,
+  "general": {
+    "properties": {
+      "accent": { "value": "30 200 255" }
+    }
+  }
 }
 '@
 

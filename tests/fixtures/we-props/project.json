@@ -1,0 +1,12 @@
+{
+  "type": "scene",
+  "file": "scene.json",
+  "title": "frame-blood synthetic SceneScript context fixture",
+  "general": {
+    "properties": {
+      "accent": { "value": "240 30 30" },
+      "spark": { "value": "30 240 250" },
+      "boost": { "value": 1.6 }
+    }
+  }
+}

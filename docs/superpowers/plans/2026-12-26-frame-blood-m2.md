@@ -210,6 +210,12 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 27: M3.2l SceneScript context (0.26.0)
+
+- [x] project.json general.properties -> scene user_props; ScriptCtx/fb_make_script_ctx; JsInterp builtins engine.userProperties/userProperties/thisLayer/thisScene; scriptproperties {user} binding; particle override ctx via fb_p_advance_to.
+- [x] Fixtures: tools/make_props_fixture.ps1 + tests/fixtures/we-props; we-scene script-prop; selftests -106..-112; GPU-vs-CPU compare via we-scene.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smoke; docs+version 0.26.0; commit+push+CI.
+
 ### Task 26: M3.2k particle child systems (0.25.0)
 
 - [x] Structs/parser: ParticleChild/tie, recursive fb_p_parse(direct_file, depth) with child validation, suppress_emission for event ties, maxcount override; shapes/emitter/eventspawn/eventdeath/eventfollow.

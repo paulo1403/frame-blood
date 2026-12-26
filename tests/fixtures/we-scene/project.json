@@ -3,5 +3,10 @@
   "file": "scene.json",
   "title": "frame-blood synthetic scene fixture",
   "description": "Synthetic M3.1c test scene (solid fills, BC1+LZ4, RGBA8888, rotation, parent transform, parallax, linear origin timeline, alpha timeline, TEXS sprite sheet with SPRITESHEET combo, dust particle system, tint/opacity/scroll effects on fx-gpu). No Wallpaper Engine assets.",
-  "version": 1
+  "version": 1,
+  "general": {
+    "properties": {
+      "accent": { "value": "30 200 255" }
+    }
+  }
 }
