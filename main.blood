@@ -271,7 +271,7 @@ fn run_resume() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, frame_bloo
     }
 }
 
-fn run_video(raw_path: str, volume: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, frame_blood.win.Desktop } {
+fn run_video(raw_path: str, volume: u64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, frame_blood.win.Desktop } {
     if std.os.target() is .Windows {
         let exists = std.sys.Fs.exists(raw_path) ?? false
         if !exists {
@@ -308,6 +308,13 @@ fn run_video(raw_path: str, volume: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio
             }
         } else {
             resolved
+        }
+        try {
+            frame_blood.config.save_video(frame_blood.config.VideoConfig { path: path.clone(), volume: volume })?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("frame-blood: warning: could not save video config")
+            }
         }
         let host = frame_blood.win.live_create()
         if host == 0 {
@@ -347,6 +354,16 @@ fn run_video(raw_path: str, volume: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio
     }
 }
 
+fn run_video_resume() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, frame_blood.win.Desktop } {
+    match frame_blood.config.load_video() {
+        .Some(cfg) => run_video(cfg.path, cfg.volume),
+        .None => {
+            std.sys.Stdio.eprintln("frame-blood: no saved video; run 'frame-blood video <file>' first")
+            1
+        }
+    }
+}
+
 fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, frame_blood.win.User32, frame_blood.win.Desktop, frame_blood.linux_host.Desktop } {
     match frame_blood.cli.parse(args) {
         .Help => write_line(frame_blood.cli.help_text())
@@ -356,6 +373,7 @@ fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs
         .Live { path, every_secs, shuffle, volume } => run_live(path, every_secs, shuffle, volume)
         .Resume => run_resume()
         .Video { path, volume } => run_video(path, volume)
+        .ResumeVideo => run_video_resume()
         .Unknown { arg } => {
             std.sys.Stdio.eprintln("frame-blood: unknown command or missing argument: $arg")
             let _ = write_line(frame_blood.cli.help_text())
