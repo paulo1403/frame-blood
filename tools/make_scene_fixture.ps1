@@ -273,7 +273,9 @@ $sceneJson = @'
         { "file": "effects/sepia/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_amount": 0.3 } } ] },
         { "file": "effects/temperature/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_temperature": 0.2, "ui_editor_properties_tint": 0.1 } } ] },
         { "file": "effects/posterize/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_levels": 6.0 } } ] }
-      ] }
+      ] },
+    { "id": 24, "name": "fx-dirblur", "solid": true, "origin": "58 29 0", "size": "4 4", "color": "0.9 0.4 0.2", "alpha": 1.0, "visible": true,
+      "effects": [ { "file": "effects/directionalblur/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_angle": 30.0, "ui_editor_properties_length": 1.5 } } ] } ] }
   ]
 }
 '@

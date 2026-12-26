@@ -1804,7 +1804,7 @@ struct PropScript {
  * Built-in stock effect names recognised by path (effects/<kind>/effect.json) or by the
  * project-local effect definition/material text. Parameters are read from every pass's
  * constantshadervalues with the editor's ui_editor_properties_* uniforms. */
-enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15 };
+enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16 };
 
 constexpr double kBlurPxPerScale = 8.0;
 constexpr int kMaxBlurRadiusPx = 64;
@@ -1846,6 +1846,9 @@ struct LayerEffect {
     double tint_amount = 0.0;               /* Tint: -1 magenta .. +1 green (G gain vs R/B) */
     double posterize_levels = 4.0;          /* Posterize: quantization levels 2..16 */
     double threshold = 0.5;                 /* Threshold: luma cut 0..1 */
+    /* M3.2w stock spatial effect */
+    double dir_angle = 0.0;                 /* Directional Blur: degrees, 0 = +X */
+    double dir_length = 1.0;               /* Directional Blur: length in scene units (radius px = length*8/2) */
     /* M3.2b timelines on effect parameters (c0..) sampled at the scene clock */
     Timeline anim_color, anim_alpha, anim_brightness, anim_speed, anim_repeat, anim_blur;
     /* M3.2t timelines/scripts for the color effects */
@@ -4500,6 +4503,8 @@ static int fb_effect_kind_token(const std::string &text) {
     if (l.find("opacity") != std::string::npos) return (int)EffectKind::Opacity;
     if (l.find("brightness") != std::string::npos) return (int)EffectKind::Brightness;
     if (l.find("scroll") != std::string::npos) return (int)EffectKind::Scroll;
+    if (l.find("directional") != std::string::npos && l.find("blur") != std::string::npos)
+        return (int)EffectKind::DirectionalBlur;
     if (l.find("blur") != std::string::npos) return (int)EffectKind::Blur;
     if (l.find("colorize") != std::string::npos) return (int)EffectKind::Colorize;
     if (l.find("saturation") != std::string::npos) return (int)EffectKind::Saturation;
@@ -4801,6 +4806,12 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, const std::st
         }
         case EffectKind::Threshold: {
             le.threshold = std::clamp(get_num("ui_editor_properties_threshold", 0.5), 0.0, 1.0);
+            break;
+        }
+        case EffectKind::DirectionalBlur: {
+            double ang = get_num("ui_editor_properties_angle", 0.0);
+            le.dir_angle = std::isfinite(ang) ? ang : 0.0;
+            le.dir_length = std::clamp(get_num("ui_editor_properties_length", 1.0), 0.0, 8.0);
             break;
         }
         }
@@ -7025,6 +7036,7 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             if (ef.kind == EffectKind::Scroll && (std::fabs(ef.scroll_x) > 1e-9 || std::fabs(ef.scroll_y) > 1e-9))
                 has_scroll = true;
             if (ef.kind == EffectKind::Blur && (ef.blur_x > 1e-9 || ef.blur_y > 1e-9)) has_blur = true;
+            if (ef.kind == EffectKind::DirectionalBlur && ef.dir_length > 1e-9) has_blur = true;
             auto animating = [](const Timeline &tl) { return tl.any() && !tl.paused; };
             if (animating(ef.anim_color) || animating(ef.anim_alpha) || animating(ef.anim_brightness) ||
                 animating(ef.anim_speed) || animating(ef.anim_repeat) || animating(ef.anim_blur) ||
@@ -7237,6 +7249,10 @@ struct LayerLook {
     double u_scale = 1.0, u_add = 0.0, v_scale = 1.0, v_add = 0.0;
     bool has_blur = false;
     double blur_x = 0.0, blur_y = 0.0;
+    /* M3.2w directional blur: unit direction in pixel space and sample radius each side. */
+    bool blur_dir = false;
+    double blur_dx = 0.0, blur_dy = 0.0;
+    int blur_radius = 0;
 };
 
 static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook &lk) {
@@ -7373,6 +7389,8 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
                     by = sv[1];
                 }
             }
+            lk.blur_dir = false;
+            lk.blur_radius = 0;
             lk.has_blur = true;
             lk.blur_x = std::clamp(std::fabs(bx), 0.0, 32.0);
             lk.blur_y = std::clamp(std::fabs(by), 0.0, 32.0);
@@ -7553,6 +7571,18 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
             lk.post.threshold = std::clamp(ef.threshold, 0.0, 1.0);
             break;
         }
+        case EffectKind::DirectionalBlur: {
+            const double rad = ef.dir_angle * 3.14159265358979323846 / 180.0;
+            const int r = std::clamp(
+                (int)std::llround(std::clamp(ef.dir_length, 0.0, 8.0) * kBlurPxPerScale * 0.5), 0,
+                kMaxBlurRadiusPx);
+            lk.blur_dir = true;
+            lk.blur_dx = std::cos(rad);
+            lk.blur_dy = std::sin(rad);
+            lk.blur_radius = r;
+            lk.has_blur = r > 0;
+            break;
+        }
         }
     }
 }
@@ -7600,6 +7630,38 @@ static void fb_box_blur_v(const float *src, float *dst, int w, int h, int r) {
             const float *pa = src + ((size_t)add * (size_t)w + (size_t)x) * 4;
             const float *ps = src + ((size_t)sub * (size_t)w + (size_t)x) * 4;
             for (int ch = 0; ch < 4; ch++) sum[ch] += pa[ch] - ps[ch];
+        }
+    }
+}
+
+/* M3.2w directional blur: average 2r+1 bilinear taps along (dx,dy) pixel step (clamp-to-edge),
+ * matching the GPU ps_blur shader sampling uv + dir * k. */
+static void fb_dir_blur(const float *src, float *dst, int w, int h, double dx, double dy, int r) {
+    if (r <= 0) {
+        memcpy(dst, src, (size_t)w * (size_t)h * 4 * sizeof(float));
+        return;
+    }
+    const double inv = 1.0 / (double)(2 * r + 1);
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            double acc[4] = {0.0, 0.0, 0.0, 0.0};
+            for (int k = -r; k <= r; k++) {
+                const double fx = std::clamp((double)x + dx * (double)k, 0.0, (double)(w - 1));
+                const double fy = std::clamp((double)y + dy * (double)k, 0.0, (double)(h - 1));
+                const int x0 = (int)std::floor(fx), y0 = (int)std::floor(fy);
+                const int x1 = std::min(x0 + 1, w - 1), y1 = std::min(y0 + 1, h - 1);
+                const double wx = fx - (double)x0, wy = fy - (double)y0;
+                const float *p00 = src + ((size_t)y0 * (size_t)w + (size_t)x0) * 4;
+                const float *p10 = src + ((size_t)y0 * (size_t)w + (size_t)x1) * 4;
+                const float *p01 = src + ((size_t)y1 * (size_t)w + (size_t)x0) * 4;
+                const float *p11 = src + ((size_t)y1 * (size_t)w + (size_t)x1) * 4;
+                const double w00 = (1.0 - wx) * (1.0 - wy), w10 = wx * (1.0 - wy);
+                const double w01 = (1.0 - wx) * wy, w11 = wx * wy;
+                for (int ch = 0; ch < 4; ch++)
+                    acc[ch] += p00[ch] * w00 + p10[ch] * w10 + p01[ch] * w01 + p11[ch] * w11;
+            }
+            float *d = dst + ((size_t)y * (size_t)w + (size_t)x) * 4;
+            for (int ch = 0; ch < 4; ch++) d[ch] = (float)(acc[ch] * inv);
         }
     }
 }
@@ -8122,26 +8184,40 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
             raster_puppet(L, canvas.data(), look);
             continue;
         }
-        int brx = 0, bry = 0;
+        int brx = 0, bry = 0, bdir = 0;
+        double bdx = 0.0, bdy = 0.0;
         if (look.has_blur) {
-            brx = std::clamp((int)std::llround(look.blur_x * kBlurPxPerScale), 0, kMaxBlurRadiusPx);
-            bry = std::clamp((int)std::llround(look.blur_y * kBlurPxPerScale), 0, kMaxBlurRadiusPx);
+            if (look.blur_dir) {
+                bdir = look.blur_radius;
+                bdx = look.blur_dx;
+                bdy = look.blur_dy;
+            } else {
+                brx = std::clamp((int)std::llround(look.blur_x * kBlurPxPerScale), 0, kMaxBlurRadiusPx);
+                bry = std::clamp((int)std::llround(look.blur_y * kBlurPxPerScale), 0, kMaxBlurRadiusPx);
+            }
         }
-        if (brx == 0 && bry == 0) {
+        if (brx == 0 && bry == 0 && bdir == 0) {
             raster_layer(L, canvas.data(), look);
             continue;
         }
-        /* Blur: render the layer alone (premultiplied), box blur H+V, composite over canvas.
-         * ponytail: full-canvas float scratch per FbScene (~60 MB each at 2560x1440), only
-         * allocated for scenes with an active blur effect; region-sized buffers if memory matters. */
+        /* Blur: render the layer alone (premultiplied), box blur H+V or directional blur,
+         * composite over canvas. ponytail: full-canvas float scratch per FbScene (~60 MB each
+         * at 2560x1440), only allocated for scenes with an active blur effect. */
         if (sc.blur_a.size() != npix * 4) sc.blur_a.assign(npix * 4, 0.0f);
         if (sc.blur_b.size() != npix * 4) sc.blur_b.assign(npix * 4, 0.0f);
         std::fill(sc.blur_a.begin(), sc.blur_a.end(), 0.0f);
         raster_layer(L, sc.blur_a.data(), look);
-        fb_box_blur_h(sc.blur_a.data(), sc.blur_b.data(), ow, oh, brx);
-        fb_box_blur_v(sc.blur_b.data(), sc.blur_a.data(), ow, oh, bry);
+        const float *result = nullptr;
+        if (bdir > 0) {
+            fb_dir_blur(sc.blur_a.data(), sc.blur_b.data(), ow, oh, bdx, bdy, bdir);
+            result = sc.blur_b.data();
+        } else {
+            fb_box_blur_h(sc.blur_a.data(), sc.blur_b.data(), ow, oh, brx);
+            fb_box_blur_v(sc.blur_b.data(), sc.blur_a.data(), ow, oh, bry);
+            result = sc.blur_a.data();
+        }
         for (size_t i = 0; i < npix; i++) {
-            const float *s = sc.blur_a.data() + i * 4;
+            const float *s = result + i * 4;
             float *d = canvas.data() + i * 4;
             const float inv = 1.0f - s[3];
             d[0] = s[0] + d[0] * inv;
@@ -10366,6 +10442,57 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -175;
             }
         }
+        /* M3.2w directional blur (single-pass spatial blur along an angle) on solids. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-blur2";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "ignored") != nullptr || strstr(diag, "unsupported") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -181;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -181;
+                }
+                /* hblur: white 6x6 square at (16.5,18) blurred +/-8 px horizontally (radius 8, 17 taps).
+                 * At (20,18) and its mirror (12,18) 6 taps land inside -> alpha 6/17 over bg
+                 * (0.1,0.2,0.3) -> (R~107, G~123, B~139). */
+                const int r20 = at(20, 18, 2), g20 = at(20, 18, 1), b20 = at(20, 18, 0);
+                const int r12 = at(12, 18, 2), g12 = at(12, 18, 1), b12 = at(12, 18, 0);
+                if (r20 < 92 || r20 > 120 || g20 < 108 || g20 > 136 || b20 < 124 || b20 > 152 ||
+                    std::abs(r20 - r12) > 3 || std::abs(g20 - g12) > 3 || std::abs(b20 - b12) > 3) {
+                    fb_win_scene_close(fx);
+                    return -182;
+                }
+                /* no vertical smear above/below the square: background (R~26, G~51, B~77) */
+                if (at(16, 12, 2) > 40 || at(16, 12, 1) > 70 || at(16, 24, 2) > 40 || at(16, 24, 1) > 70) {
+                    fb_win_scene_close(fx);
+                    return -183;
+                }
+                /* vblur: square at (46,18) blurred +/-8 px vertically: (46,12) and (46,23) bright
+                 * and symmetric; columns stay sharp: (52,18) background. */
+                const int rup = at(46, 12, 2), rdn = at(46, 23, 2);
+                if (rup < 92 || rup > 120 || std::abs(rup - rdn) > 3 || at(46, 12, 1) < 108 ||
+                    at(46, 12, 0) < 124) {
+                    fb_win_scene_close(fx);
+                    return -184;
+                }
+                if (at(52, 18, 2) > 40 || at(52, 18, 1) > 70 || at(40, 18, 2) > 40) {
+                    fb_win_scene_close(fx);
+                    return -185;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -181;
+            }
+        }
         return 0;
     }
     return 0;
@@ -10846,6 +10973,16 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
             active++;
             if (L.kind != LayerKind::Particle) {
                 for (const LayerEffect &ef : L.effects) {
+                    if (ef.kind == EffectKind::DirectionalBlur) {
+                        const int r = std::clamp(
+                            (int)std::llround(std::clamp(ef.dir_length, 0.0, 8.0) * kBlurPxPerScale * 0.5), 0,
+                            kMaxBlurRadiusPx);
+                        if (r > 0) {
+                            blur_quads++;
+                            break;
+                        }
+                        continue;
+                    }
                     if (ef.kind != EffectKind::Blur) continue;
                     int brx = std::clamp((int)std::llround(ef.blur_x * kBlurPxPerScale), 0, kMaxBlurRadiusPx);
                     int bry = std::clamp((int)std::llround(ef.blur_y * kBlurPxPerScale), 0, kMaxBlurRadiusPx);
@@ -10965,6 +11102,9 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         UINT comp; /* vertex offset of the fullscreen composite quad */
         ColorXf xf; /* M3.2t per-draw color transform (identity default) */
         ColorPost post; /* M3.2u/v per-draw vibrance/posterize/threshold */
+        bool dir_blur = false; /* M3.2w directional blur (uses dir_x/dir_y/dir_r instead of blur_x/y) */
+        float dir_x = 0.0f, dir_y = 0.0f;
+        int dir_r = 0;
     };
     try {
         fb_build_eval(*scene);
@@ -11269,11 +11409,22 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
             const int order[6] = {0, 1, 2, 0, 2, 3};
             for (int k = 0; k < 6; k++) verts[cursor + k] = corner[order[k]];
             int brx = 0, bry = 0;
+            bool dir_blur = false;
+            float dir_x = 0.0f, dir_y = 0.0f;
+            int dir_r = 0;
             if (look.has_blur) {
-                brx = std::clamp((int)std::llround(look.blur_x * kBlurPxPerScale), 0, kMaxBlurRadiusPx);
-                bry = std::clamp((int)std::llround(look.blur_y * kBlurPxPerScale), 0, kMaxBlurRadiusPx);
+                if (look.blur_dir) {
+                    dir_blur = look.blur_radius > 0;
+                    dir_r = look.blur_radius;
+                    dir_x = (float)(look.blur_dx / (double)out_w);
+                    dir_y = (float)(look.blur_dy / (double)out_h);
+                } else {
+                    brx = std::clamp((int)std::llround(look.blur_x * kBlurPxPerScale), 0, kMaxBlurRadiusPx);
+                    bry = std::clamp((int)std::llround(look.blur_y * kBlurPxPerScale), 0, kMaxBlurRadiusPx);
+                }
             }
-            items.push_back({cursor, srv, point, look.has_scroll, 0, brx > 0 || bry > 0, brx, bry, 0, look.xf, look.post});
+            items.push_back({cursor, srv, point, look.has_scroll, 0, dir_blur || brx > 0 || bry > 0, brx, bry, 0,
+                             look.xf, look.post, dir_blur, dir_x, dir_y, dir_r});
             cursor += 6;
         }
         /* M3.2d: one fullscreen composite quad per blur layer (white, UV 0..1 top-left). */
@@ -11391,9 +11542,14 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                     src_a = !src_a;
                     return true;
                 };
-                if (!blur_pass(1.0f / (float)out_w, 0.0f, it.blur_x) ||
-                    !blur_pass(0.0f, 1.0f / (float)out_h, it.blur_y))
-                    return -5;
+                bool blur_ok;
+                if (it.dir_blur) {
+                    blur_ok = it.dir_r > 0 ? blur_pass(it.dir_x, it.dir_y, it.dir_r) : true;
+                } else {
+                    blur_ok = blur_pass(1.0f / (float)out_w, 0.0f, it.blur_x) &&
+                              blur_pass(0.0f, 1.0f / (float)out_h, it.blur_y);
+                }
+                if (!blur_ok) return -5;
                 ID3D11ShaderResourceView *final_srv = src_a ? g->blur_srv_a : g->blur_srv_b;
                 ctx->OMSetRenderTargets(1, rtvs, nullptr);
                 ctx->OMSetBlendState(g->blend, nullptr, 0xFFFFFFFFu);

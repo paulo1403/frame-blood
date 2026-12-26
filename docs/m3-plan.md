@@ -230,6 +230,9 @@ deferred (`docs/linux-status.md`).
 - **M3.2v Sepia/Temperature/Posterize/Threshold (DONE, 0.36.0)**: sepia/temperature affine
   matrices; ColorPost posterize/threshold stages in CPU and GPU cpad.y/z/w; fixture we-fx3
   (-175..-180); we-scene fx-color chain extended (GPU compare).
+- **M3.2w Directional Blur (DONE, 0.37.0)**: angle/length params, single directional
+  blur pass (CPU bilinear taps + GPU ps_blur dir vector), reuse of blur ping-pong/composite
+  pipeline; fixture we-blur2 (-181..-185) and we-scene fx-dirblur (GPU compare).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
   user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
   SceneScript (embedded QuickJS; property scripts, mouse/time/audio input); puppet `.mdl`

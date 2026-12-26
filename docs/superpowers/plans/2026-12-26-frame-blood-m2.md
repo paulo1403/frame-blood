@@ -210,6 +210,13 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 38: M3.2w Directional Blur (0.37.0)
+
+- [x] DirectionalBlur kind/token/parse; LayerLook directional fields; fb_layer_look case; CPU fb_dir_blur + compose blur loop; open has_blur detection.
+- [x] GPU prepare blur quad budget + DrawItem dir fields + single directional ps_blur pass.
+- [x] Fixture tools/make_blur2_fixture.ps1 + tests/fixtures/we-blur2 selftest -181..-185; we-scene fx-dirblur for GPU-vs-CPU.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smoke; docs+version 0.37.0; commit+push+CI.
+
 ### Task 37: M3.2v Sepia, Temperature, Posterize, Threshold (0.36.0)
 
 - [x] EffectKind/token/parse constants; ColorPost struct (vibrance/posterize/threshold) replacing LayerLook vibrance; fb_xf_apply_d/fb_xf_premul post stages; fb_layer_look cases.

@@ -67,6 +67,8 @@
  *     CPU and GPU cpad.x, timelines/scripts for invert/vibrance).
  *   - M3.2v more native effects: sepia/temperature affine matrices, posterize (cpad.y) and
  *     threshold (cpad.z/w) post stages in CPU and GPU.
+ *   - M3.2w directional blur: single-pass spatial blur along an angle/length using the
+ *     blur ping-pong targets (CPU bilinear taps + GPU ps_blur dir vector).
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes
