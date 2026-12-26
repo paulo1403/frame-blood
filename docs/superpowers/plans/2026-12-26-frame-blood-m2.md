@@ -210,6 +210,12 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 46: M3.3e SceneScript cursor hover + drag events (0.45.0)
+
+- [x] cursorEnter/cursorLeave/cursorMove parsing, hover tracking, drag capture (pressed layer gets cursorMove only), release resync.
+- [x] Fixture we-cursor hover layer selftest -227..-234; we-input hover layer in GPU-vs-CPU selftest (-44..-48).
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smokes; docs+version 0.45.0; commit+push+CI.
+
 ### Task 45: M3.3d SceneScript timers + cursor events (0.44.0)
 
 - [x] Closures (arrow / function expressions), engine.setTimeout/setInterval with cancel handle, scene-clock timer pump.

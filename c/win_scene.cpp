@@ -2645,6 +2645,9 @@ struct FbScene {
     bool has_cursor_events = false; /* any layer script exports a cursor event handler */
     bool prev_left_down = false;    /* left button state at the previous compose/draw */
     int cursor_press_layer = -1;    /* layer index captured at button press (-1 = none) */
+    int cursor_hover_layer = -1;    /* layer index currently hovered (cursorEnter/Leave/Move) */
+    double cursor_prev_wx = 0.0, cursor_prev_wy = 0.0; /* last cursor world position */
+    bool cursor_have_prev = false;  /* cursor_prev_* is valid */
     double ev_wx = 0.0, ev_wy = 0.0, ev_lx = 0.0, ev_ly = 0.0; /* CursorEvent values */
     std::mutex audio_mutex;
     std::vector<float> audio_pending; /* mono samples awaiting a 1024-sample window */
@@ -2690,6 +2693,10 @@ struct ScriptProgram {
     ScriptFn cursor_down;   /* export function cursorDown(event) */
     ScriptFn cursor_up;     /* export function cursorUp(event) */
     ScriptFn cursor_click;  /* export function cursorClick(event) */
+    /* M3.3e hover / drag cursor events. */
+    ScriptFn cursor_enter;  /* export function cursorEnter(event) */
+    ScriptFn cursor_leave;  /* export function cursorLeave(event) */
+    ScriptFn cursor_move;   /* export function cursorMove(event) */
 };
 
 static bool fb_js_tokenize(const std::string &src, std::vector<JsTok> &out, std::string &err) {
@@ -2899,6 +2906,15 @@ static bool fb_js_extract_update(const std::vector<JsTok> &all, ScriptProgram &o
                 have_any = true;
             } else if (fname == "cursorClick") {
                 out.cursor_click = std::move(fn);
+                have_any = true;
+            } else if (fname == "cursorEnter") {
+                out.cursor_enter = std::move(fn);
+                have_any = true;
+            } else if (fname == "cursorLeave") {
+                out.cursor_leave = std::move(fn);
+                have_any = true;
+            } else if (fname == "cursorMove") {
+                out.cursor_move = std::move(fn);
                 have_any = true;
             }
             continue;
@@ -4692,7 +4708,8 @@ static bool fb_layer_has_cursor(const Layer &L) {
     for (const PropScript *ps : slots) {
         if (!ps->prog) continue;
         if (!ps->prog->cursor_down.body.empty() || !ps->prog->cursor_up.body.empty() ||
-            !ps->prog->cursor_click.body.empty())
+            !ps->prog->cursor_click.body.empty() || !ps->prog->cursor_enter.body.empty() ||
+            !ps->prog->cursor_leave.body.empty() || !ps->prog->cursor_move.body.empty())
             return true;
     }
     return false;
@@ -4723,7 +4740,23 @@ static void fb_layer_local(const Layer &L, double wx, double wy, double &lx, dou
     ly = L.h * 0.5 - (-L.world.c * dx + L.world.a * dy) / det;
 }
 
-/* which: 0 cursorDown, 1 cursorUp, 2 cursorClick. Runs every matching script on the layer. */
+/* Topmost scripted solid/image layer under a world point (-1 = none); optional local coords. */
+static int fb_cursor_hit_layer(const FbScene &sc, double wx, double wy, double *lx, double *ly) {
+    for (int i = (int)sc.eval_layers.size() - 1; i >= 0; i--) {
+        const Layer &L = sc.eval_layers[(size_t)i];
+        if (L.kind != LayerKind::Solid && L.kind != LayerKind::Image) continue;
+        double ax = 0.0, ay = 0.0;
+        if (!fb_layer_hit(L, wx, wy, ax, ay)) continue;
+        if (!fb_layer_has_cursor(L)) continue;
+        if (lx) *lx = ax;
+        if (ly) *ly = ay;
+        return i;
+    }
+    return -1;
+}
+
+/* which: 0 cursorDown, 1 cursorUp, 2 cursorClick, 3 cursorEnter, 4 cursorLeave, 5 cursorMove.
+ * Runs every matching script on the layer. */
 static void fb_fire_layer_cursor(FbScene &sc, int idx, int which, double lx, double ly) {
     if (idx < 0 || (size_t)idx >= sc.layers.size() || (size_t)idx >= sc.eval_layers.size()) return;
     Layer &base = sc.layers[(size_t)idx];
@@ -4735,9 +4768,15 @@ static void fb_fire_layer_cursor(FbScene &sc, int idx, int which, double lx, dou
     sc.ev_ly = ly;
     for (PropScript *ps : slots) {
         if (!ps->prog || !ps->rt) continue;
-        const ScriptFn *fn = which == 0   ? &ps->prog->cursor_down
-                             : which == 1 ? &ps->prog->cursor_up
-                                          : &ps->prog->cursor_click;
+        const ScriptFn *fn;
+        switch (which) {
+        case 0: fn = &ps->prog->cursor_down; break;
+        case 1: fn = &ps->prog->cursor_up; break;
+        case 2: fn = &ps->prog->cursor_click; break;
+        case 3: fn = &ps->prog->cursor_enter; break;
+        case 4: fn = &ps->prog->cursor_leave; break;
+        default: fn = &ps->prog->cursor_move; break;
+        }
         if (fn->body.empty()) continue;
         std::map<std::string, ScriptValue> lp, sp;
         ScriptCtx ctx = fb_make_script_ctx(sc, base, sc.anim_time, lp, sp, nullptr);
@@ -4752,46 +4791,98 @@ static void fb_fire_layer_cursor(FbScene &sc, int idx, int which, double lx, dou
     sc.ev_wx = sc.ev_wy = sc.ev_lx = sc.ev_ly = 0.0;
 }
 
-/* Detects left-button transitions between compose/draw calls and dispatches cursor events to the
- * topmost scripted layer under the cursor: cursorDown on press, cursorUp on the pressed layer on
- * release, cursorClick when released over that same layer (after cursorUp). */
+/* Hover tracking (no active drag): topmost scripted layer under the cursor gets cursorEnter on
+ * entering, cursorMove on every cursor position change while over it and cursorLeave when the
+ * hovered layer changes or the cursor leaves all scripted layers. */
+static void fb_cursor_hover_update(FbScene &sc, double wx, double wy, bool moved) {
+    double lx = 0.0, ly = 0.0;
+    const int hit = fb_cursor_hit_layer(sc, wx, wy, &lx, &ly);
+    if (hit != sc.cursor_hover_layer) {
+        const int old = sc.cursor_hover_layer;
+        sc.cursor_hover_layer = hit;
+        if (old >= 0 && (size_t)old < sc.eval_layers.size()) {
+            double olx = 0.0, oly = 0.0;
+            fb_layer_local(sc.eval_layers[(size_t)old], wx, wy, olx, oly);
+            fb_fire_layer_cursor(sc, old, 4, olx, oly);
+        }
+        if (hit >= 0) {
+            fb_fire_layer_cursor(sc, hit, 3, lx, ly);
+            if (moved) fb_fire_layer_cursor(sc, hit, 5, lx, ly);
+        }
+    } else if (hit >= 0 && moved) {
+        fb_fire_layer_cursor(sc, hit, 5, lx, ly);
+    }
+}
+
+/* Detects left-button transitions and cursor movement between compose/draw calls and dispatches
+ * cursor events: cursorDown on the topmost scripted layer under the cursor, cursorUp on the
+ * press-captured layer on release, cursorClick only when released over that same layer, plus
+ * cursorEnter/cursorLeave/cursorMove hover tracking. While a capture is active (button held
+ * after pressing a scripted layer) only that layer receives cursorMove, even outside its box;
+ * no enter/leave/other-layer events are sent until the button is released. */
 static void fb_cursor_events(FbScene &sc, double now) {
     (void)now;
     if (!sc.has_cursor_events) {
         sc.prev_left_down = sc.input_left_down;
         sc.cursor_press_layer = -1;
+        sc.cursor_hover_layer = -1;
+        sc.cursor_have_prev = false;
         return;
     }
     const bool down = sc.input_left_down;
     const bool pressed = down && !sc.prev_left_down;
     const bool released = !down && sc.prev_left_down;
     const double wx = sc.input_world_x, wy = sc.input_world_y;
+    const bool moved = !sc.cursor_have_prev || std::fabs(wx - sc.cursor_prev_wx) > 1e-9 ||
+                       std::fabs(wy - sc.cursor_prev_wy) > 1e-9;
     if (pressed) {
-        sc.cursor_press_layer = -1;
-        for (int i = (int)sc.eval_layers.size() - 1; i >= 0; i--) {
-            const Layer &L = sc.eval_layers[(size_t)i];
-            if (L.kind != LayerKind::Solid && L.kind != LayerKind::Image) continue;
-            double lx = 0.0, ly = 0.0;
-            if (!fb_layer_hit(L, wx, wy, lx, ly)) continue;
-            if (!fb_layer_has_cursor(L)) continue;
-            sc.cursor_press_layer = i;
-            fb_fire_layer_cursor(sc, i, 0, lx, ly);
-            break;
+        double lx = 0.0, ly = 0.0;
+        const int hit = fb_cursor_hit_layer(sc, wx, wy, &lx, &ly);
+        sc.cursor_press_layer = hit;
+        if (hit >= 0) {
+            if (sc.cursor_hover_layer != hit) {
+                if (sc.cursor_hover_layer >= 0 && (size_t)sc.cursor_hover_layer < sc.eval_layers.size()) {
+                    double olx = 0.0, oly = 0.0;
+                    fb_layer_local(sc.eval_layers[(size_t)sc.cursor_hover_layer], wx, wy, olx, oly);
+                    fb_fire_layer_cursor(sc, sc.cursor_hover_layer, 4, olx, oly);
+                }
+                sc.cursor_hover_layer = hit;
+                fb_fire_layer_cursor(sc, hit, 3, lx, ly);
+            }
+            fb_fire_layer_cursor(sc, hit, 0, lx, ly);
+        } else {
+            fb_cursor_hover_update(sc, wx, wy, moved);
         }
-    }
-    if (released) {
-        const int pi = sc.cursor_press_layer;
-        sc.cursor_press_layer = -1;
-        if (pi >= 0 && (size_t)pi < sc.eval_layers.size() && (size_t)pi < sc.layers.size()) {
-            double lx = 0.0, ly = 0.0;
-            fb_layer_local(sc.eval_layers[(size_t)pi], wx, wy, lx, ly);
-            fb_fire_layer_cursor(sc, pi, 1, lx, ly);
-            double hx = 0.0, hy = 0.0;
-            if (fb_layer_hit(sc.eval_layers[(size_t)pi], wx, wy, hx, hy))
-                fb_fire_layer_cursor(sc, pi, 2, hx, hy);
+    } else if (down) {
+        if (sc.cursor_press_layer >= 0) {
+            /* drag capture: only the pressed layer gets cursorMove, even outside its bounds. */
+            if (moved && (size_t)sc.cursor_press_layer < sc.eval_layers.size()) {
+                double lx = 0.0, ly = 0.0;
+                fb_layer_local(sc.eval_layers[(size_t)sc.cursor_press_layer], wx, wy, lx, ly);
+                fb_fire_layer_cursor(sc, sc.cursor_press_layer, 5, lx, ly);
+            }
+        } else {
+            fb_cursor_hover_update(sc, wx, wy, moved);
         }
+    } else {
+        if (released) {
+            const int pi = sc.cursor_press_layer;
+            sc.cursor_press_layer = -1;
+            if (pi >= 0 && (size_t)pi < sc.eval_layers.size() && (size_t)pi < sc.layers.size()) {
+                double lx = 0.0, ly = 0.0;
+                fb_layer_local(sc.eval_layers[(size_t)pi], wx, wy, lx, ly);
+                fb_fire_layer_cursor(sc, pi, 1, lx, ly);
+                double hx = 0.0, hy = 0.0;
+                if (fb_layer_hit(sc.eval_layers[(size_t)pi], wx, wy, hx, hy))
+                    fb_fire_layer_cursor(sc, pi, 2, hx, hy);
+            }
+        }
+        fb_cursor_hover_update(sc, wx, wy, moved);
     }
     sc.prev_left_down = down;
+    sc.cursor_prev_wx = wx;
+    sc.cursor_prev_wy = wy;
+    sc.cursor_have_prev = true;
 }
 
 static std::shared_ptr<Texture> fb_load_texture(TexCache &cache, const std::string &raw,
@@ -7712,6 +7803,9 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
     sc.has_cursor_events = false;
     sc.prev_left_down = false;
     sc.cursor_press_layer = -1;
+    sc.cursor_hover_layer = -1;
+    sc.cursor_prev_wx = sc.cursor_prev_wy = 0.0;
+    sc.cursor_have_prev = false;
     sc.ev_wx = sc.ev_wy = sc.ev_lx = sc.ev_ly = 0.0;
     sc.blur_a.clear();
     sc.blur_b.clear();
@@ -11794,6 +11888,68 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                     fb_win_scene_close(fx);
                     return -226;
                 }
+                /* M3.3e hover/drag events on the `hover` layer (world 52,28 -> pixel 52,8):
+                 * enter=1, leave=0, moves=1 -> [0.1, 0, 0.05] => R~25 G0 B~13. */
+                fb_win_scene_set_input(fx, 52.0, 8.0, 0);
+                if (!shot() || !shot() || at(52, 8, 2) < 23 || at(52, 8, 2) > 28 || at(52, 8, 1) > 2 ||
+                    at(52, 8, 0) < 10 || at(52, 8, 0) > 16) {
+                    fb_win_scene_close(fx);
+                    return -227;
+                }
+                /* move inside the hover layer: moves=2 -> B = 0.1 ~ 25 (R still ~25, G 0). */
+                fb_win_scene_set_input(fx, 54.0, 8.0, 0);
+                if (!shot() || !shot() || at(52, 8, 2) < 23 || at(52, 8, 2) > 28 || at(52, 8, 1) > 2 ||
+                    at(52, 8, 0) < 23 || at(52, 8, 0) > 28) {
+                    fb_win_scene_close(fx);
+                    return -228;
+                }
+                /* leave to empty space (2,34): leave=1 -> [0.1, 0.1, 0.1] => R/G/B ~25. */
+                fb_win_scene_set_input(fx, 2.0, 34.0, 0);
+                if (!shot() || !shot() || at(52, 8, 2) < 23 || at(52, 8, 2) > 28 || at(52, 8, 1) < 23 ||
+                    at(52, 8, 1) > 28 || at(52, 8, 0) < 23 || at(52, 8, 0) > 28) {
+                    fb_win_scene_close(fx);
+                    return -229;
+                }
+                /* press on the hover layer: enters again (enter=2), no cursorMove on press:
+                 * [0.2, 0.1, 0.1] => R~51 G~25 B~25. */
+                fb_win_scene_set_input(fx, 52.0, 8.0, 1);
+                if (!shot() || !shot() || at(52, 8, 2) < 48 || at(52, 8, 2) > 54 || at(52, 8, 1) < 23 ||
+                    at(52, 8, 1) > 28 || at(52, 8, 0) < 23 || at(52, 8, 0) > 28) {
+                    fb_win_scene_close(fx);
+                    return -230;
+                }
+                /* drag outside the layer while held: captured layer still gets cursorMove
+                 * (moves=3) -> B = 0.15 ~ 38; R~51 G~25. */
+                fb_win_scene_set_input(fx, 60.0, 8.0, 1);
+                if (!shot() || !shot() || at(52, 8, 2) < 48 || at(52, 8, 2) > 54 || at(52, 8, 1) < 23 ||
+                    at(52, 8, 1) > 28 || at(52, 8, 0) < 36 || at(52, 8, 0) > 41) {
+                    fb_win_scene_close(fx);
+                    return -231;
+                }
+                /* drag across the box while held: cursorMove only to the captured hover layer
+                 * (moves=4 -> [0.2, 0.1, 0.2]); the box receives no enter/down/move. */
+                fb_win_scene_set_input(fx, 18.0, 12.0, 1);
+                if (!shot() || !shot() || at(52, 8, 2) < 48 || at(52, 8, 2) > 54 || at(52, 8, 1) < 23 ||
+                    at(52, 8, 1) > 28 || at(52, 8, 0) < 48 || at(52, 8, 0) > 54 || at(18, 12, 2) < 152 ||
+                    at(18, 12, 2) > 159 || at(18, 12, 1) < 24 || at(18, 12, 1) > 28 || at(18, 12, 0) < 61 ||
+                    at(18, 12, 0) > 67) {
+                    fb_win_scene_close(fx);
+                    return -232;
+                }
+                /* release over the box: no click on the hover layer (outside), then hover leaves
+                 * the hover layer (leave=2) and enters the box: [0.2, 0.2, 0.2] => R/G/B ~51. */
+                fb_win_scene_set_input(fx, 18.0, 12.0, 0);
+                if (!shot() || !shot() || at(52, 8, 2) < 48 || at(52, 8, 2) > 54 || at(52, 8, 1) < 48 ||
+                    at(52, 8, 1) > 54 || at(52, 8, 0) < 48 || at(52, 8, 0) > 54) {
+                    fb_win_scene_close(fx);
+                    return -233;
+                }
+                /* the box received no click when released: still [122/200, 0.1, 0.25] R156 G26 B64. */
+                if (at(18, 12, 2) < 152 || at(18, 12, 2) > 159 || at(18, 12, 1) < 24 || at(18, 12, 1) > 28 ||
+                    at(18, 12, 0) < 61 || at(18, 12, 0) > 67) {
+                    fb_win_scene_close(fx);
+                    return -234;
+                }
                 fb_win_scene_close(fx);
             } else {
                 return -220;
@@ -13279,6 +13435,75 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                                             }
                                         }
                                         ctx->Unmap(staging, 0);
+                                    }
+                                }
+                            }
+                            if (result == 0) {
+                                /* M3.3e: hover events on we-input's `hover` layer (world 8,28 ->
+                                 * pixel 32,32). Reset cursor, enter, move inside, compare. */
+                                fb_win_scene_set_input(in_scene, 0.0, 0.0, 0);
+                                if (fb_win_scene_compose(in_scene, 0.0, 0.0, cpu.data(), W, H) != 0) result = -44;
+                            }
+                            if (result == 0) {
+                                fb_win_scene_set_input(in_scene, 32.0, 32.0, 0);
+                                if (fb_win_scene_compose(in_scene, 0.0, 0.0, cpu.data(), W, H) != 0) result = -44;
+                            }
+                            if (result == 0) {
+                                fb_win_scene_set_input(in_scene, 28.0, 32.0, 0);
+                                if (fb_win_scene_compose(in_scene, 0.0, 0.0, cpu.data(), W, H) != 0) result = -44;
+                            }
+                            if (result == 0) {
+                                if (fb_win_scene_gpu_draw(in_scene, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                                    result = -44;
+                                } else {
+                                    ctx->CopyResource(staging, target);
+                                    D3D11_MAPPED_SUBRESOURCE m3 = {};
+                                    hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &m3);
+                                    if (FAILED(hr) || !m3.pData) {
+                                        result = -44;
+                                    } else {
+                                        if (fb_win_scene_compose(in_scene, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                            result = -44;
+                                        } else {
+                                            size_t bad3 = 0;
+                                            int md3 = 0;
+                                            if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(m3.pData),
+                                                                m3.RowPitch, cpu.data(), W, H, &bad3, &md3)) {
+                                                fprintf(stderr,
+                                                        "fb_win_scene_gpu_selftest: we-input hover: %zu/%d pixels "
+                                                        "exceed tolerance (max diff %d)\n",
+                                                        bad3, W * H, md3);
+                                                result = -45;
+                                            } else {
+                                                /* enter=1, moves=2 -> [0.1, 0, 0.1]: R~26 G0 B~26.
+                                                 * GPU staging RGBA, CPU buffer BGRA. */
+                                                const uint8_t *gh = reinterpret_cast<const uint8_t *>(m3.pData) +
+                                                                    (size_t)32 * m3.RowPitch;
+                                                const uint8_t *ch = cpu.data() + (size_t)32 * (size_t)W * 4;
+                                                if (gh[32 * 4 + 0] < 23 || gh[32 * 4 + 0] > 28 || gh[32 * 4 + 1] > 3 ||
+                                                    gh[32 * 4 + 2] < 23 || gh[32 * 4 + 2] > 28 ||
+                                                    ch[32 * 4 + 2] < 23 || ch[32 * 4 + 2] > 28 || ch[32 * 4 + 1] > 3 ||
+                                                    ch[32 * 4 + 0] < 23 || ch[32 * 4 + 0] > 28) {
+                                                    result = -46;
+                                                }
+                                            }
+                                        }
+                                        ctx->Unmap(staging, 0);
+                                    }
+                                }
+                            }
+                            if (result == 0) {
+                                /* leave the hover layer: two composes so update reflects leave=1 ->
+                                 * [0.1, 0.1, 0.1] => R/G/B ~26. */
+                                fb_win_scene_set_input(in_scene, 16.0, 16.0, 0);
+                                if (fb_win_scene_compose(in_scene, 0.0, 0.0, cpu.data(), W, H) != 0 ||
+                                    fb_win_scene_compose(in_scene, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                    result = -47;
+                                } else {
+                                    const uint8_t *ch = cpu.data() + (size_t)32 * (size_t)W * 4;
+                                    if (ch[32 * 4 + 0] < 23 || ch[32 * 4 + 0] > 28 || ch[32 * 4 + 1] < 23 ||
+                                        ch[32 * 4 + 1] > 28 || ch[32 * 4 + 2] < 23 || ch[32 * 4 + 2] > 28) {
+                                        result = -48;
                                     }
                                 }
                             }

@@ -87,6 +87,9 @@
  *   - M3.3d timers + cursor events: arrow/function-expression closures, engine.setTimeout /
  *     setInterval on the scene clock (cancel handle), cursorDown/cursorUp/cursorClick with
  *     layer hit-testing/topmost/press-capture and cursorEvent worldPosition/localPosition.
+ *   - M3.3e hover/drag cursor events: cursorEnter/cursorLeave/cursorMove with hover tracking,
+ *     drag capture (only the pressed layer receives cursorMove while held) and leave/enter
+ *     resynchronisation on release.
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes

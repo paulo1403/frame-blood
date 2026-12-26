@@ -13,6 +13,9 @@
       "origin": "44 12 0", "color": "1 1 1" },
     { "id": 3, "name": "cover", "image": "models/dot.json", "size": "4 4", "alpha": 1.0, "visible": true,
       "origin": "22 24 0",
-      "color": { "value": "1 1 1", "script": "let hits = 0;\nexport function cursorClick(event) {\n  hits += 1;\n}\nexport function update(value) {\n  return [0, hits / 10, 0];\n}" } }
+      "color": { "value": "1 1 1", "script": "let hits = 0;\nexport function cursorClick(event) {\n  hits += 1;\n}\nexport function update(value) {\n  return [0, hits / 10, 0];\n}" } },
+    { "id": 4, "name": "hover", "image": "models/dot.json", "size": "8 4", "alpha": 1.0, "visible": true,
+      "origin": "52 28 0",
+      "color": { "value": "1 1 1", "script": "let enter = 0;\nlet leave = 0;\nlet moves = 0;\nexport function cursorEnter(event) {\n  enter += 1;\n}\nexport function cursorLeave(event) {\n  leave += 1;\n}\nexport function cursorMove(event) {\n  moves += 1;\n}\nexport function update(value) {\n  return [enter / 10, leave / 10, moves / 20];\n}" } }
   ]
 }

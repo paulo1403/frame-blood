@@ -66,8 +66,26 @@ export function update(value) {
   return [0, hits / 10, 0];
 }
 '@
+$hoverScript = @'
+let enter = 0;
+let leave = 0;
+let moves = 0;
+export function cursorEnter(event) {
+  enter += 1;
+}
+export function cursorLeave(event) {
+  leave += 1;
+}
+export function cursorMove(event) {
+  moves += 1;
+}
+export function update(value) {
+  return [enter / 10, leave / 10, moves / 20];
+}
+'@
 $bs = ConvertTo-Json $boxScript -Compress
 $cvs = ConvertTo-Json $coverScript -Compress
+$hvs = ConvertTo-Json $hoverScript -Compress
 $scene = @"
 {
   "version": 1,
@@ -84,7 +102,10 @@ $scene = @"
       "origin": "44 12 0", "color": "1 1 1" },
     { "id": 3, "name": "cover", "image": "models/dot.json", "size": "4 4", "alpha": 1.0, "visible": true,
       "origin": "22 24 0",
-      "color": { "value": "1 1 1", "script": $cvs } }
+      "color": { "value": "1 1 1", "script": $cvs } },
+    { "id": 4, "name": "hover", "image": "models/dot.json", "size": "8 4", "alpha": 1.0, "visible": true,
+      "origin": "52 28 0",
+      "color": { "value": "1 1 1", "script": $hvs } }
   ]
 }
 "@

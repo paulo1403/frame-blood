@@ -260,10 +260,13 @@ deferred (`docs/linux-status.md`).
   cursorDown/cursorUp/cursorClick with hit-testing, topmost layer selection, press capture
   and cursorEvent worldPosition/localPosition; fixtures we-timer (-213..-219) and we-cursor
   (-220..-226); we-input cursorClick move in GPU-vs-CPU selftest.
+- **M3.3e cursor hover + drag events (DONE, 0.45.0)**: cursorEnter/cursorLeave/cursorMove with
+  hover tracking, drag capture (move only to pressed layer while held), enter/move ordering;
+  fixture we-cursor (-227..-234) and we-input hover layer in GPU-vs-CPU compare.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
   user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
-  SceneScript (embedded QuickJS; full JS/closure semantics, cursorEnter/Leave/Move,
-  localStorage/shared, modules/import, scene-global scripts, engine.animate); puppet `.mdl`
+  SceneScript (embedded QuickJS; full JS/closure semantics, localStorage/shared,
+  modules/import, scene-global scripts, engine.animate); puppet `.mdl`
   skinning; 3D models/lighting; audio reactivity (WASAPI loopback + FFT); MP4-in-TEX textures;
   real-scene validation corpus (20-30 Workshop scenes on the owner machine, log skipped
   features).
