@@ -1,0 +1,11 @@
+/// frame-blood: experimental cross-platform wallpaper tool written in Blood.
+/// GPL-3.0. Independent project inspired by frame-rust (not affiliated).
+Package {
+    name: "frame_blood"
+    version: "0.1.0"
+    entry: "frame_blood.main"
+    ffi: Ffi {
+        symbols: ["SystemParametersInfoW"]
+        windows: Link { libs: ["user32"] }
+    }
+}

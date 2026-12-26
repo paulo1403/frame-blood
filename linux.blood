@@ -1,0 +1,155 @@
+/// Linux static-wallpaper planning: pick commands from the desktop environment.
+/// Pure functions + `std.sys.Process` execution live in main.
+namespace frame_blood.linux
+
+pub struct Invocation {
+    pub program: str
+    pub args: Vec<str>
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+/// Case-insensitive (ASCII) substring search.
+pub fn contains_ascii_ci(hay: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    if needle.len() > hay.len() { return false }
+    let last = hay.len() - needle.len()
+    let i: u64 = 0
+    while i <= last {
+        let j: u64 = 0
+        let matched = true
+        while j < needle.len() {
+            if ascii_lower(hay.byte(i + j)) != ascii_lower(needle.byte(j)) {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn is_gnome(desktop: str) -> bool {
+    contains_ascii_ci(desktop, "gnome") || contains_ascii_ci(desktop, "unity")
+}
+
+pub fn is_kde(desktop: str) -> bool {
+    contains_ascii_ci(desktop, "kde") || contains_ascii_ci(desktop, "plasma")
+}
+
+pub fn is_sway(desktop: str) -> bool {
+    contains_ascii_ci(desktop, "sway")
+}
+
+pub fn is_x11(session: str) -> bool {
+    contains_ascii_ci(session, "x11")
+}
+
+fn inv(program: str, args: Vec<str>) -> Invocation {
+    Invocation { program: program.clone(), args: args.clone() }
+}
+
+/// Commands to set `path` as wallpaper, or `.None` if the desktop is unsupported.
+pub fn invocations(desktop: str, session: str, path: str) -> Option<Vec<Invocation>> {
+    if is_gnome(desktop) {
+        let uri = "file://$path"
+        let v = Vec.new()
+        v.push(inv("gsettings", ["set", "org.gnome.desktop.background", "picture-uri", uri.clone()]))
+        v.push(inv("gsettings", ["set", "org.gnome.desktop.background", "picture-uri-dark", uri]))
+        return .Some(v)
+    }
+    if is_kde(desktop) {
+        let v = Vec.new()
+        v.push(inv("plasma-apply-wallpaperimage", [path.clone()]))
+        return .Some(v)
+    }
+    if is_sway(desktop) {
+        let v = Vec.new()
+        v.push(inv("swaybg", ["-i", path.clone(), "-m", "fill"]))
+        return .Some(v)
+    }
+    if is_x11(session) {
+        let v = Vec.new()
+        v.push(inv("feh", ["--bg-fill", path.clone()]))
+        return .Some(v)
+    }
+    .None
+}
+
+pub fn describe(desktop: str, session: str) -> str {
+    if is_gnome(desktop) { return "gnome (gsettings)" }
+    if is_kde(desktop) { return "kde (plasma-apply-wallpaperimage)" }
+    if is_sway(desktop) { return "sway (swaybg)" }
+    if is_x11(session) { return "x11 (feh)" }
+    "unsupported"
+}
+
+test "contains_ascii_ci matches case-insensitively" {
+    assert contains_ascii_ci("ubuntu:GNOME", "gnome")
+    assert contains_ascii_ci("KDE", "kde")
+    assert !contains_ascii_ci("XFCE", "kde")
+    assert contains_ascii_ci("anything", "")
+}
+
+test "gnome sets light and dark picture uris" {
+    let found = invocations("ubuntu:GNOME", "wayland", "/tmp/a.png")
+    let invs = match found {
+        .Some(v) => v,
+        .None => Vec.new(),
+    }
+    assert invs.len() == 2
+    assert invs[0].program == "gsettings"
+    assert invs[0].args.len() == 4
+    assert invs[0].args[2] == "picture-uri"
+    assert invs[0].args[3] == "file:///tmp/a.png"
+    assert invs[1].args[2] == "picture-uri-dark"
+    assert invs[1].args[3] == "file:///tmp/a.png"
+    assert describe("ubuntu:GNOME", "wayland") == "gnome (gsettings)"
+}
+
+test "kde uses plasma-apply-wallpaperimage" {
+    let found = invocations("KDE", "wayland", "/home/p/w.jpg")
+    let invs = match found {
+        .Some(v) => v,
+        .None => Vec.new(),
+    }
+    assert invs.len() == 1
+    assert invs[0].program == "plasma-apply-wallpaperimage"
+    assert invs[0].args[0] == "/home/p/w.jpg"
+}
+
+test "sway uses swaybg" {
+    let found = invocations("sway", "wayland", "/w.png")
+    let invs = match found {
+        .Some(v) => v,
+        .None => Vec.new(),
+    }
+    assert invs.len() == 1
+    assert invs[0].program == "swaybg"
+    assert invs[0].args[0] == "-i"
+    assert invs[0].args[1] == "/w.png"
+    assert invs[0].args[2] == "-m"
+    assert invs[0].args[3] == "fill"
+}
+
+test "x11 falls back to feh" {
+    let found = invocations("XFCE", "x11", "/w.png")
+    let invs = match found {
+        .Some(v) => v,
+        .None => Vec.new(),
+    }
+    assert invs.len() == 1
+    assert invs[0].program == "feh"
+    assert invs[0].args[0] == "--bg-fill"
+    assert invs[0].args[1] == "/w.png"
+    assert describe("XFCE", "x11") == "x11 (feh)"
+}
+
+test "unknown wayland desktop is unsupported" {
+    assert invocations("Hyprland", "wayland", "/w.png").is_none()
+    assert describe("Hyprland", "wayland") == "unsupported"
+}

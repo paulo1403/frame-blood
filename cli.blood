@@ -1,0 +1,61 @@
+/// Command-line parsing for frame-blood. Pure functions, testable in the VM.
+namespace frame_blood.cli
+
+pub const VERSION: str = "0.1.0"
+
+pub enum Command {
+    Help
+    Version
+    Doctor
+    Apply { path: str }
+    Unknown { arg: str }
+}
+
+pub fn parse(args: Vec<str>) -> Command {
+    if args.len() == 0 { return .Help }
+    let first = args[0]
+    if first == "--help" || first == "-h" || first == "help" { return .Help }
+    if first == "--version" || first == "-V" || first == "version" { return .Version }
+    if first == "doctor" { return .Doctor }
+    if first == "apply" && args.len() >= 2 { return .Apply { path: args[1].clone() } }
+    .Unknown { arg: first.clone() }
+}
+
+pub fn version_text() -> str {
+    "frame-blood 0.1.0\n"
+}
+
+pub fn help_text() -> str {
+    "frame-blood 0.1.0 - experimental live wallpaper engine in Blood\n\nUsage:\n  frame-blood --help          Show this help\n  frame-blood --version       Show the version\n  frame-blood doctor          Show the detected platform and backend\n  frame-blood apply <image>   Set a static wallpaper image\n\nM0: static images on Windows (SystemParametersInfoW) and Linux (GNOME, KDE, Sway, X11/feh).\n"
+}
+
+test "no arguments shows help" {
+    assert parse([]) is .Help
+}
+
+test "--version is version" {
+    assert parse(["--version"]) is .Version
+    assert parse(["-V"]) is .Version
+}
+
+test "apply takes the image path" {
+    let c = parse(["apply", "wall.png"])
+    assert c is .Apply { path: "wall.png" }
+}
+
+test "apply without path is unknown" {
+    assert parse(["apply"]) is .Unknown { arg: "apply" }
+}
+
+test "unknown command keeps the argument" {
+    assert parse(["frobnicate"]) is .Unknown { arg: "frobnicate" }
+}
+
+test "doctor is doctor" {
+    assert parse(["doctor"]) is .Doctor
+}
+
+test "help mentions apply" {
+    assert help_text().contains("apply <image>")
+    assert help_text().contains("0.1.0")
+}

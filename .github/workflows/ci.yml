@@ -1,0 +1,64 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check-test-build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+          - os: windows-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -eu
+          base="https://github.com/anomalyco/blood/releases/download/v0.0.23"
+          curl -fsSL "$base/blood-0.0.23-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
+          mkdir -p /tmp/blood
+          tar -xzf /tmp/blood.tar.gz -C /tmp/blood
+          find /tmp/blood -maxdepth 2 -type f | head -20
+          blood_bin="$(dirname "$(find /tmp/blood -maxdepth 3 -type f -name blood | head -1)")"
+          echo "$blood_bin" >> "$GITHUB_PATH"
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      - name: Install Blood (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $base = "https://github.com/anomalyco/blood/releases/download/v0.0.23"
+          $zip = "$env:RUNNER_TEMP\blood.zip"
+          Invoke-WebRequest "$base/blood-0.0.23-windows-x86_64.zip" -OutFile $zip
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\blood" -Force
+          Get-ChildItem "$env:RUNNER_TEMP\blood" -Depth 2 | Select-Object FullName
+          $bin = (Get-ChildItem "$env:RUNNER_TEMP\blood" -Recurse -Filter blood.exe | Select-Object -First 1).DirectoryName
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+          if (Test-Path "C:\Program Files\LLVM\bin") {
+            Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files\LLVM\bin"
+          }
+
+      - name: Version
+        run: blood --version
+
+      - name: Check
+        run: blood check
+
+      - name: Test (VM)
+        run: blood test --engine vm
+
+      - name: Build (Linux)
+        if: runner.os == 'Linux'
+        run: blood build frame_blood.main -o frame-blood
+
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        run: blood build frame_blood.main -o frame-blood.exe

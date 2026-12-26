@@ -1,0 +1,73 @@
+# frame-blood design
+
+Date: 2026-12-26
+Status: M0 accepted, M1+ sketch
+
+## Goal
+
+A lightweight open-source wallpaper manager / live wallpaper engine written in Blood, for Windows 10/11 and Linux. Long-term ambition is a frame-rust-like feature set (static images, video/animated wallpapers, playlists, multi-monitor, maybe Wallpaper Engine scenes); immediate goal is a solid, testable foundation that compiles and runs in Blood's pre-alpha toolchain.
+
+## Constraints
+
+- Blood `0.0.23` is early pre-alpha: no backward compatibility before 1.0; Windows support is experimental; changing syntax/API between releases.
+- No external crates/dependencies exist for Blood like Rust's crates.io; FFI is limited and explicit (`extern service`, `ffi: Ffi { symbols: [...] }`).
+- License: GPL-3.0-only (keeps compatibility with frame-rust if code is ever ported, avoids ambiguity with the `frame-*` name).
+- Independent project, credited to frame-rust as inspiration.
+- YAGNI: ship a small working slice per milestone, no speculative abstraction.
+
+## Architecture (M0)
+
+Single Blood package `frame_blood`:
+
+| File | Responsibility |
+|---|---|
+| `cli.blood` | Pure argument parsing (`parse(args) -> Command`), help/version text. |
+| `linux.blood` | Pure Linux planning: env detection (`XDG_CURRENT_DESKTOP`, `XDG_SESSION_TYPE`) -> `Vec<Invocation>` of commands, `describe(...)` for doctor. |
+| `win.blood` | Windows Win32 FFI: `extern service User32 { SystemParametersInfoW }`, `apply_static(path)`. |
+| `main.blood` | Entry point, `provide { User32 }`, I/O, Linux command execution via `std.sys.Process`, `doctor`. |
+| `package.blood` | Package manifest + FFI allowlist (`SystemParametersInfoW`, `windows: Link { libs: ["user32"] }`). |
+
+### CLI contract
+
+- `frame-blood` / `--help` / `-h` / `help` -> help text, exit 0.
+- `--version` / `-V` / `version` -> `frame-blood 0.1.0`, exit 0.
+- `doctor` -> OS + detected Linux desktop/session/backend, exit 0.
+- `apply <image>` -> checks image exists, resolves absolute path, applies static wallpaper. Exit 0 on success, 1 on failure/unsupported desktop, 2 on bad command line.
+- Unknown command -> error to stderr + help to stdout, exit 2.
+
+### Platform behaviour
+
+Windows:
+- `SystemParametersInfoW(SPI_SETDESKWALLPAPER=0x0014, 0, utf16_nul(path), SPIF_UPDATEINIFILE|SPIF_SENDCHANGE=0x03)`.
+- Path converted with `std.sys.utf8_to_utf16_nul`.
+
+Linux (priority order, case-insensitive desktop match):
+1. GNOME/Unity (`gnome`, `unity`): two `gsettings set org.gnome.desktop.background picture-uri{,-dark} file://<abs>` calls.
+2. KDE/Plasma (`kde`, `plasma`): `plasma-apply-wallpaperimage <abs>`.
+3. Sway (`sway`): `swaybg -i <abs> -m fill`.
+4. X11 session (`x11`): `feh --bg-fill <abs>`.
+5. Otherwise: unsupported.
+
+Every invocation must exit zero; otherwise the error names the program and its stderr.
+
+## Testing
+
+- Pure logic (CLI parser, Linux planner, ASCII case-insensitive search) is unit-tested inline and runs with `blood test --engine vm` without Clang.
+- CI builds natively on `ubuntu-latest` and `windows-latest` to prove the FFI and platform branches link on both targets.
+- Real wallpaper application is manual smoke testing (it changes the desktop).
+
+## Review focus (M0)
+
+- Linux path with spaces/spelling in `XDG_CURRENT_DESKTOP` (e.g. `ubuntu:GNOME`, `KDE`, `sway`, `Hyprland` unsupported).
+- Relative path passed to `apply` must be resolved to absolute before Linux `file://` URI or Win32 call.
+- Missing file and unsupported desktop must print a clear message and return non-zero without touching the wallpaper.
+- `SystemParametersInfoW` failure on Windows must not crash (returns false, message, exit 1).
+- Windows cross-compile: Linux build must not reference `SystemParametersInfoW` (guarded by `if std.os.target() is .Windows`).
+
+## M1+ sketch (not implemented)
+
+- **M1**: Windows host window behind desktop icons:
+  - `WorkerW`/`Progman` discovery (`FindWindowW("Progman")`, `SendMessageTimeoutW(0x052C)`, `EnumWindows` to find `WorkerW` after `SHELLDLL_DefView`), `SetParent`/`ShowWindow`, render static image with GDI+/WIC or `pkg/gpu` (Direct3D 12 already in Blood's `pkg/ui/win/*.c` as reference). Linux X11: create override-redirect window, set `_NET_WM_WINDOW_TYPE_DESKTOP`, keep it below (`XLowerWindow`), draw image via Xlib/XRender FFI. Wayland: compositor-specific (swaybg/hyprpaper) fallback commands.
+  - A long-running process (`frame-blood daemon` or `frame-blood set <image> --live`) with tray/CLI control.
+- **M2**: Video wallpapers via FFI (planned: mpv render API, or Media Foundation on Windows + GStreamer/VA-API on Linux), pause on fullscreen/battery, playlists/folders with interval, multi-monitor, config file.
+- **M3**: Wallpaper Engine `.pkg` scenes, Live2D, web wallpapers (huge scope; reference architecture in frame-rust; only if Blood ecosystem supports it).

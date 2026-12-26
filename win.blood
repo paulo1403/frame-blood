@@ -1,0 +1,21 @@
+/// Windows static wallpaper backend via Win32 SystemParametersInfoW.
+namespace frame_blood.win
+
+pub const SPI_SETDESKWALLPAPER: u32 = 0x0014
+pub const SPIF_UPDATEINIFILE: u32 = 0x01
+pub const SPIF_SENDCHANGE: u32 = 0x02
+
+pub extern service User32 {
+    @target(os: "windows")
+    fn system_parameters_info_w(action: u32, param: u32, @ptr pv: [u16], win_ini: u32) -> i32 = "SystemParametersInfoW";
+}
+
+/// Sets the desktop wallpaper to `path` (absolute). Returns false on failure or non-Windows.
+pub fn apply_static(path: str) -> bool needs { frame_blood.win.User32 } {
+    if std.os.target() is .Windows {
+        let units = std.sys.utf8_to_utf16_nul(path)
+        User32.system_parameters_info_w(SPI_SETDESKWALLPAPER, 0, units.view_of(), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) != 0
+    } else {
+        false
+    }
+}

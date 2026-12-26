@@ -1,0 +1,101 @@
+/// frame-blood entry point: CLI wiring and platform dispatch.
+namespace frame_blood
+
+fn write_line(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+    }
+}
+
+fn doctor() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let out = ""
+    if std.os.target() is .Windows {
+        out.push("os: windows\n")
+        out.push("backend: SystemParametersInfoW (static images)\n")
+    } else if std.os.target() is .Linux {
+        let desktop = std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? ""
+        let session = std.sys.Env.var("XDG_SESSION_TYPE") ?? ""
+        out.push("os: linux\n")
+        out.push("XDG_CURRENT_DESKTOP: $desktop\n")
+        out.push("XDG_SESSION_TYPE: $session\n")
+        out.push("backend: ${frame_blood.linux.describe(desktop, session)}\n")
+    } else {
+        out.push("os: unsupported\n")
+    }
+    write_line(out)
+}
+
+fn apply_linux(path: str) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env } {
+    let desktop = std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? ""
+    let session = std.sys.Env.var("XDG_SESSION_TYPE") ?? ""
+    let planned = frame_blood.linux.invocations(desktop, session, path)
+    let invs = match planned {
+        .Some(v) => v,
+        .None => {
+            std.sys.Stdio.eprintln("frame-blood: unsupported Linux desktop (XDG_CURRENT_DESKTOP='$desktop', XDG_SESSION_TYPE='$session')")
+            return 1
+        }
+    }
+    for invocation in invs {
+        let cmd = std.sys.command(invocation.program)
+        cmd.args = invocation.args
+        try {
+            let _ = std.sys.Process.run(cmd)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("frame-blood: could not run ${invocation.program}")
+                return 1
+            }
+            std.sys.Nonzero { output } => {
+                std.sys.Stdio.eprintln("frame-blood: ${invocation.program} failed: ${output.stderr.trim()}")
+                return 1
+            }
+        }
+    }
+    0
+}
+
+fn apply_wallpaper(raw_path: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, frame_blood.win.User32 } {
+    let exists = std.sys.Fs.exists(raw_path) ?? false
+    if !exists {
+        std.sys.Stdio.eprintln("frame-blood: image not found: $raw_path")
+        return 1
+    }
+    let path = std.path.resolve(raw_path) ?? raw_path
+    if std.os.target() is .Windows {
+        if frame_blood.win.apply_static(path) {
+            0
+        } else {
+            std.sys.Stdio.eprintln("frame-blood: Windows rejected the wallpaper: $path")
+            1
+        }
+    } else if std.os.target() is .Linux {
+        apply_linux(path)
+    } else {
+        std.sys.Stdio.eprintln("frame-blood: unsupported OS (Windows and Linux only for now)")
+        1
+    }
+}
+
+fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, frame_blood.win.User32 } {
+    match frame_blood.cli.parse(args) {
+        .Help => write_line(frame_blood.cli.help_text())
+        .Version => write_line(frame_blood.cli.version_text())
+        .Doctor => doctor()
+        .Apply { path } => apply_wallpaper(path)
+        .Unknown { arg } => {
+            std.sys.Stdio.eprintln("frame-blood: unknown command or missing argument: $arg")
+            let _ = write_line(frame_blood.cli.help_text())
+            2
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    provide { frame_blood.win.User32 } {
+        dispatch(std.os.args())
+    }
+}
