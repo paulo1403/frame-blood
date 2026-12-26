@@ -1,0 +1,7 @@
+[
+  { "mesh": "models/octa.obj", "material": "materials/octa.json",
+    "light": "0.3 0.8 -0.6", "ambient": 0.25 },
+  { "mesh": "models/tiny.obj", "texture": "textures/white.tex",
+    "origin": [4.2, 0.0, 0.0], "scale": [0.7, 0.7, 0.7], "color": "1.0 0.8 0.6",
+    "light": "0.3 0.8 -0.6", "ambient": 0.25 }
+]
