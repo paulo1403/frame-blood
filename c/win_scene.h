@@ -109,6 +109,8 @@
  *     win_video.cpp (Media Foundation) and stepped by the scene clock (looping).
  *   - M3.3i engine.animate: per-layer tweens for alpha/brightness/origin/scale/color with
  *     duration, delay, easing, onComplete/onCancelled and a stop handle.
+ *   - M3.3j ES library: array methods (push/pop/map/filter/forEach/...), string methods
+ *     (split/toUpperCase/substring/...), JSON.stringify/parse with plain objects.
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes

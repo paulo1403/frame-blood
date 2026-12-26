@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "arrays", "solid": true, "origin": "10 18 0", "size": "4 4", "alpha": 1.0, "visible": true,
+      "color": { "value": "1 1 1", "script": "'use strict';\nlet sum = 0;\nexport function init() {\n  const arr = [1, 2, 3];\n  arr.push(4, 5);\n  const popped = arr.pop();\n  const mapped = arr.map(x => x * 2);\n  const filtered = arr.filter(x => x > 2);\n  sum = 0;\n  arr.forEach((x, i) => { sum += x + i; });\n  arr.reverse();\n  const idx = arr.indexOf(4);\n  const joined = filtered.join('-');\n  const part = [10, 20, 30, 40].slice(1, 3);\n  shared.es = { sum: sum, popped: popped, mapped: mapped[0], last: arr[0], idx: idx, joined: joined, part: part[1] };\n}\nexport function update(value) {\n  const e = shared.es || {};\n  return [(e.sum || 0) / 30, (e.popped || 0) / 10, (e.last || 0) / 10 + 0.1];\n}" } },
+    { "id": 2, "name": "strings", "solid": true, "origin": "30 18 0", "size": "4 4", "alpha": 1.0, "visible": true,
+      "color": { "value": "1 1 1", "script": "'use strict';\nexport function update(value) {\n  const s = 'Wallpaper Engine';\n  const parts = s.split(' ');\n  const up = parts[1].toUpperCase();\n  const sub = up.substring(0, 6);\n  const idx = s.indexOf('Engine');\n  const rep = s.replace('Wallpaper', 'frame');\n  const st = parts[0].startsWith('Wall');\n  const en = s.endsWith('ine');\n  const trimmed = '  hi  '.trim();\n  const chars = 'abc'.split('');\n  const repOk = rep === 'frame Engine' ? 0 : 0.2;\n  return [idx / 20, st && en ? 0.8 : 0.1, (chars.length + (trimmed === 'hi' ? 0 : 5)) / 10 + (sub === 'ENGINE' ? 0 : 0.4) - repOk];\n}" } },
+    { "id": 3, "name": "json", "solid": true, "origin": "50 18 0", "size": "4 4", "alpha": 1.0, "visible": true,
+      "color": { "value": "1 1 1", "script": "'use strict';\nexport function update(value) {\n  const txt = JSON.stringify({ x: 0.4, y: 0.6, z: 0.2, tags: ['a', 'b'], ok: true });\n  const parsed = JSON.parse(txt);\n  const txt2 = JSON.stringify(parsed);\n  return [parsed.x, parsed.y, parsed.ok && parsed.tags.length === 2 && txt === txt2 ? parsed.z : 0];\n}" } }
+  ]
+}

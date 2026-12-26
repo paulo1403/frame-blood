@@ -291,6 +291,10 @@ deferred (`docs/linux-status.md`).
 - **M3.3i engine.animate (DONE, 0.53.0)**: per-layer tweens for alpha/brightness/origin/
   scale/color with from/to, seconds/ms, delay, easing constants, onComplete/onCancelled
   callbacks and stop handle; fixture we-animate (-267..-272) and GPU compare (-69..-73).
+- **M3.3j ES library: array/string methods + JSON (DONE, 0.54.0)**: array method calls
+  (push/pop/shift/reverse/indexOf/join/slice/map/filter/forEach), string methods
+  (split/case/trim/substring/substr/slice/charAt/indexOf/replace/startsWith/endsWith),
+  JSON.stringify/parse with nested objects; fixture we-es (-273..-276) + GPU compare (-74..-78).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);
