@@ -1,0 +1,484 @@
+/*
+ * frame-blood Windows desktop host (M1).
+ * Minimal Win32 plumbing: owns a child window behind the desktop icons and
+ * paints a decoded image.
+ *
+ * - Classic Windows 10 / Win11 <= 23H2: GDI child of the top-level WorkerW.
+ * - Windows 11 24H2+ "raised desktop" (build 26100+, WS_EX_NOREDIRECTIONBITMAP
+ *   Progman): child of Progman slotted below SHELLDLL_DefView, composed through
+ *   DirectComposition (DXGI composition swapchain + D3D11 staging upload).
+ *
+ * Engine/CLI logic lives in Blood; this file is only the platform shell.
+ */
+#define STBI_WINDOWS_UTF8
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_PNG
+#define STBI_ONLY_JPEG
+#define STBI_ONLY_BMP
+#define STBI_ONLY_GIF
+#include <windows.h>
+#include <d3d11.h>
+#include <dxgi1_3.h>
+#include <dcomp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "stb_image.h"
+
+typedef struct FbDcomp {
+    ID3D11Device *device;
+    ID3D11DeviceContext *context;
+    IDXGISwapChain1 *swapchain;
+    ID3D11Texture2D *staging;
+    IDCompositionDevice *dcomp;
+    IDCompositionTarget *target;
+    IDCompositionVisual *visual;
+    int width;
+    int height;
+} FbDcomp;
+
+typedef struct FbHost {
+    HWND hwnd;
+    unsigned char *pixels; /* premultiplied BGRA, img_w x img_h */
+    int img_w;
+    int img_h;
+    int width;
+    int height;
+    int has_image;
+    FbDcomp *dcomp; /* non-NULL on the raised-desktop path */
+} FbHost;
+
+static const wchar_t *FB_CLASS = L"FrameBloodHost";
+static int fb_registered = 0;
+
+static void fb_free_pixels(FbHost *h) {
+    if (h->pixels) {
+        stbi_image_free(h->pixels);
+        h->pixels = NULL;
+    }
+    h->has_image = 0;
+}
+
+static void fb_cover_rect(FbHost *h, int *sx, int *sy, int *sw, int *sh) {
+    double src_aspect = (double)h->img_w / (double)h->img_h;
+    double dst_aspect = (double)h->width / (double)h->height;
+    *sx = 0;
+    *sy = 0;
+    *sw = h->img_w;
+    *sh = h->img_h;
+    if (src_aspect > dst_aspect) {
+        *sw = (int)(h->img_h * dst_aspect + 0.5);
+        if (*sw > h->img_w) *sw = h->img_w;
+        *sx = (h->img_w - *sw) / 2;
+    } else {
+        *sh = (int)(h->img_w / dst_aspect + 0.5);
+        if (*sh > h->img_h) *sh = h->img_h;
+        *sy = (h->img_h - *sh) / 2;
+    }
+}
+
+/* ---------------- classic path: GDI on a WorkerW child ---------------- */
+
+static void fb_draw_gdi(FbHost *h, HDC hdc) {
+    if (!h || !h->has_image || !h->pixels) return;
+    int vw = h->width;
+    int vh = h->height;
+    if (vw <= 0 || vh <= 0) return;
+
+    int sx = 0, sy = 0, sw = h->img_w, sh = h->img_h;
+    fb_cover_rect(h, &sx, &sy, &sw, &sh);
+
+    BITMAPINFO bmi;
+    ZeroMemory(&bmi, sizeof(bmi));
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = h->img_w;
+    bmi.bmiHeader.biHeight = -h->img_h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    const unsigned char *src =
+        h->pixels + ((size_t)sy * (size_t)h->img_w + (size_t)sx) * 4;
+
+    SetStretchBltMode(hdc, HALFTONE);
+    SetBrushOrgEx(hdc, 0, 0, NULL);
+    StretchDIBits(hdc, 0, 0, vw, vh, 0, 0, sw, sh, src, &bmi, DIB_RGB_COLORS, SRCCOPY);
+}
+
+static LRESULT CALLBACK fb_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    if (msg == WM_NCCREATE) {
+        CREATESTRUCTW *cs = (CREATESTRUCTW *)lparam;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)cs->lpCreateParams);
+        return TRUE;
+    }
+    FbHost *h = (FbHost *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+        if (h) fb_draw_gdi(h, hdc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    default:
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+}
+
+static BOOL CALLBACK fb_enum_workerw(HWND hwnd, LPARAM lparam) {
+    HWND defview = FindWindowExW(hwnd, NULL, L"SHELLDLL_DefView", NULL);
+    if (defview) {
+        HWND worker = FindWindowExW(NULL, hwnd, L"WorkerW", NULL);
+        if (worker) {
+            *(HWND *)lparam = worker;
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+static HWND fb_find_classic_parent(HWND progman) {
+    HWND worker = NULL;
+    EnumWindows(fb_enum_workerw, (LPARAM)&worker);
+    if (worker) return worker;
+    return progman;
+}
+
+/* ---------------- raised desktop: DirectComposition + D3D11 ---------------- */
+
+static void fb_dcomp_cleanup(FbDcomp *d) {
+    if (!d) return;
+    if (d->visual) d->visual->Release();
+    if (d->target) d->target->Release();
+    if (d->dcomp) d->dcomp->Release();
+    if (d->staging) d->staging->Release();
+    if (d->swapchain) d->swapchain->Release();
+    if (d->context) d->context->Release();
+    if (d->device) d->device->Release();
+    free(d);
+}
+
+static FbDcomp *fb_dcomp_init(HWND hwnd, int w, int h) {
+    FbDcomp *d = (FbDcomp *)calloc(1, sizeof(FbDcomp));
+    if (!d) return NULL;
+    d->width = w;
+    d->height = h;
+
+    if (FAILED(D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
+                                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0,
+                                 D3D11_SDK_VERSION, &d->device, NULL, &d->context))) {
+        fprintf(stderr, "frame-blood: D3D11CreateDevice failed\n");
+        fb_dcomp_cleanup(d);
+        return NULL;
+    }
+
+    IDXGIDevice *dxgi_device = NULL;
+    if (FAILED(d->device->QueryInterface(IID_IDXGIDevice, (void **)&dxgi_device))) {
+        fprintf(stderr, "frame-blood: QueryInterface(IDXGIDevice) failed\n");
+        fb_dcomp_cleanup(d);
+        return NULL;
+    }
+
+    DXGI_SWAP_CHAIN_DESC1 desc;
+    ZeroMemory(&desc, sizeof(desc));
+    desc.Width = (UINT)w;
+    desc.Height = (UINT)h;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.BufferCount = 2;
+    desc.Scaling = DXGI_SCALING_STRETCH;
+    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+
+    IDXGIAdapter *adapter = NULL;
+    IDXGIFactory2 *factory = NULL;
+    HRESULT hr = dxgi_device->GetAdapter(&adapter);
+    if (SUCCEEDED(hr) && adapter) {
+        hr = adapter->GetParent(IID_IDXGIFactory2, (void **)&factory);
+    }
+    if (FAILED(hr) || !factory) {
+        fprintf(stderr, "frame-blood: could not get IDXGIFactory2\n");
+        if (adapter) adapter->Release();
+        dxgi_device->Release();
+        fb_dcomp_cleanup(d);
+        return NULL;
+    }
+    hr = factory->CreateSwapChainForComposition(d->device, &desc, NULL, &d->swapchain);
+    factory->Release();
+    adapter->Release();
+    if (FAILED(hr)) {
+        fprintf(stderr, "frame-blood: CreateSwapChainForComposition failed (0x%08lx)\n", (unsigned long)hr);
+        dxgi_device->Release();
+        fb_dcomp_cleanup(d);
+        return NULL;
+    }
+
+    D3D11_TEXTURE2D_DESC td;
+    ZeroMemory(&td, sizeof(td));
+    td.Width = (UINT)w;
+    td.Height = (UINT)h;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_STAGING;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    hr = d->device->CreateTexture2D(&td, NULL, &d->staging);
+    if (FAILED(hr)) {
+        fprintf(stderr, "frame-blood: CreateTexture2D(staging) failed (0x%08lx)\n", (unsigned long)hr);
+        dxgi_device->Release();
+        fb_dcomp_cleanup(d);
+        return NULL;
+    }
+
+    hr = DCompositionCreateDevice(dxgi_device, __uuidof(IDCompositionDevice), (void **)&d->dcomp);
+    dxgi_device->Release();
+    if (FAILED(hr) || !d->dcomp) {
+        fprintf(stderr, "frame-blood: DCompositionCreateDevice failed (0x%08lx)\n", (unsigned long)hr);
+        fb_dcomp_cleanup(d);
+        return NULL;
+    }
+    if (FAILED(d->dcomp->CreateTargetForHwnd(hwnd, TRUE, &d->target)) ||
+        FAILED(d->dcomp->CreateVisual(&d->visual)) ||
+        FAILED(d->visual->SetContent(d->swapchain)) ||
+        FAILED(d->target->SetRoot(d->visual)) ||
+        FAILED(d->dcomp->Commit())) {
+        fprintf(stderr, "frame-blood: DirectComposition tree setup failed\n");
+        fb_dcomp_cleanup(d);
+        return NULL;
+    }
+    return d;
+}
+
+/* Bilinear cover-scaled copy of h->pixels (BGRA premultiplied) into mapped rows. */
+static void fb_scale_into(FbHost *h, unsigned char *dst, int dst_pitch) {
+    int sx = 0, sy = 0, sw = h->img_w, sh = h->img_h;
+    fb_cover_rect(h, &sx, &sy, &sw, &sh);
+    int vw = h->width;
+    int vh = h->height;
+    double scale_x = (double)sw / (double)vw;
+    double scale_y = (double)sh / (double)vh;
+    for (int y = 0; y < vh; y++) {
+        double fy = (y + 0.5) * scale_y - 0.5;
+        int y0 = (int)fy;
+        if (fy < 0) y0 = 0;
+        int y1 = y0 + 1;
+        double wy = fy - y0;
+        if (wy < 0) wy = 0;
+        if (y1 >= sh) y1 = sh - 1;
+        if (y0 >= sh) y0 = sh - 1;
+        const unsigned char *row0 = h->pixels + ((size_t)(sy + y0) * (size_t)h->img_w + (size_t)sx) * 4;
+        const unsigned char *row1 = h->pixels + ((size_t)(sy + y1) * (size_t)h->img_w + (size_t)sx) * 4;
+        unsigned char *out = dst + (size_t)y * (size_t)dst_pitch;
+        for (int x = 0; x < vw; x++) {
+            double fx = (x + 0.5) * scale_x - 0.5;
+            int x0 = (int)fx;
+            if (fx < 0) x0 = 0;
+            int x1 = x0 + 1;
+            double wx = fx - x0;
+            if (wx < 0) wx = 0;
+            if (x1 >= sw) x1 = sw - 1;
+            if (x0 >= sw) x0 = sw - 1;
+            const unsigned char *p00 = row0 + (size_t)x0 * 4;
+            const unsigned char *p10 = row0 + (size_t)x1 * 4;
+            const unsigned char *p01 = row1 + (size_t)x0 * 4;
+            const unsigned char *p11 = row1 + (size_t)x1 * 4;
+            double w00 = (1 - wx) * (1 - wy);
+            double w10 = wx * (1 - wy);
+            double w01 = (1 - wx) * wy;
+            double w11 = wx * wy;
+            for (int c = 0; c < 4; c++) {
+                double v = p00[c] * w00 + p10[c] * w10 + p01[c] * w01 + p11[c] * w11;
+                int iv = (int)(v + 0.5);
+                if (iv < 0) iv = 0;
+                if (iv > 255) iv = 255;
+                out[(size_t)x * 4 + (size_t)c] = (unsigned char)iv;
+            }
+        }
+    }
+}
+
+static int fb_dcomp_present(FbHost *h) {
+    FbDcomp *d = h->dcomp;
+    if (!d || !h->has_image) return -1;
+
+    ID3D11Texture2D *backbuffer = NULL;
+    HRESULT hr = d->swapchain->GetBuffer(0, IID_ID3D11Texture2D, (void **)&backbuffer);
+    if (FAILED(hr) || !backbuffer) return -3;
+
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    ZeroMemory(&mapped, sizeof(mapped));
+    hr = d->context->Map(d->staging, 0, D3D11_MAP_WRITE, 0, &mapped);
+    if (FAILED(hr)) {
+        backbuffer->Release();
+        return -4;
+    }
+    fb_scale_into(h, (unsigned char *)mapped.pData, (int)mapped.RowPitch);
+    d->context->Unmap(d->staging, 0);
+
+    d->context->CopyResource(backbuffer, d->staging);
+    hr = d->swapchain->Present(0, 0);
+    backbuffer->Release();
+    if (FAILED(hr)) return -5;
+    return 0;
+}
+
+/* ---------------- public C entry points ---------------- */
+
+extern "C" uint64_t fb_win_desktop_create(void) {
+    HWND progman = FindWindowW(L"Progman", NULL);
+    if (!progman) return 0;
+
+    /* Ask Explorer to (re)build the wallpaper layer (both known parameter forms). */
+    DWORD_PTR ignored = 0;
+    SendMessageTimeoutW(progman, 0x052C, 0xD, 0x1, SMTO_NORMAL, 1000, &ignored);
+    SendMessageTimeoutW(progman, 0x052C, 0, 0, SMTO_NORMAL, 1000, &ignored);
+
+    HWND defview = FindWindowExW(progman, NULL, L"SHELLDLL_DefView", NULL);
+    LONG_PTR progman_ex = GetWindowLongPtrW(progman, GWL_EXSTYLE);
+    int raised = defview != NULL || (progman_ex & WS_EX_NOREDIRECTIONBITMAP) != 0;
+
+    if (!fb_registered) {
+        WNDCLASSEXW wc;
+        ZeroMemory(&wc, sizeof(wc));
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = fb_wnd_proc;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.lpszClassName = FB_CLASS;
+        wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+        if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+            return 0;
+        }
+        fb_registered = 1;
+    }
+
+    RECT rc;
+    GetClientRect(progman, &rc);
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) {
+        w = GetSystemMetrics(SM_CXSCREEN);
+        h = GetSystemMetrics(SM_CYSCREEN);
+    }
+    if (w <= 0 || h <= 0) return 0;
+
+    FbHost *host = (FbHost *)calloc(1, sizeof(FbHost));
+    if (!host) return 0;
+    host->width = w;
+    host->height = h;
+
+    HWND hwnd;
+    if (raised) {
+        /* Windows 11 24H2+: top-level NOREDIRECTIONBITMAP popup first, then flip to
+           WS_CHILD, parent to Progman and slot directly below SHELLDLL_DefView. */
+        DWORD ex = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP;
+        hwnd = CreateWindowExW(ex, FB_CLASS, L"frame-blood", WS_POPUP,
+                               0, 0, w, h, NULL, NULL, GetModuleHandleW(NULL), host);
+        if (!hwnd) {
+            free(host);
+            return 0;
+        }
+        LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        style = (style & ~(LONG_PTR)WS_POPUP) | (LONG_PTR)WS_CHILD;
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+        SetParent(hwnd, progman);
+        host->hwnd = hwnd;
+        SetWindowPos(hwnd, defview, 0, 0, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        host->dcomp = fb_dcomp_init(hwnd, w, h);
+        if (!host->dcomp) {
+            DestroyWindow(hwnd);
+            free(host);
+            return 0;
+        }
+    } else {
+        HWND parent = fb_find_classic_parent(progman);
+        hwnd = CreateWindowExW(0, FB_CLASS, L"frame-blood",
+                               WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+                               0, 0, w, h, parent, NULL, GetModuleHandleW(NULL), host);
+        if (!hwnd) {
+            free(host);
+            return 0;
+        }
+        host->hwnd = hwnd;
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+    }
+    return (uint64_t)(uintptr_t)host;
+}
+
+/* Returns 0 on success, negative on failure. `path` is UTF-8 bytes (not NUL-terminated). */
+extern "C" int32_t fb_win_desktop_present(uint64_t handle, const uint8_t *path, size_t path_len) {
+    FbHost *h = (FbHost *)(uintptr_t)handle;
+    if (!h || !path) return -1;
+    char *cpath = (char *)malloc(path_len + 1);
+    if (!cpath) return -1;
+    memcpy(cpath, path, path_len);
+    cpath[path_len] = '\0';
+
+    int w = 0, hgt = 0, n = 0;
+    unsigned char *pixels = stbi_load(cpath, &w, &hgt, &n, 4);
+    free(cpath);
+    if (!pixels || w <= 0 || hgt <= 0) {
+        if (pixels) stbi_image_free(pixels);
+        return -2;
+    }
+    /* stb_image returns RGBA; DIB / D3D want premultiplied BGRA. */
+    size_t count = (size_t)w * (size_t)hgt;
+    for (size_t i = 0; i < count; i++) {
+        unsigned char *p = pixels + i * 4;
+        unsigned int r = p[0], g = p[1], b = p[2], a = p[3];
+        p[0] = (unsigned char)((b * a + 127) / 255);
+        p[1] = (unsigned char)((g * a + 127) / 255);
+        p[2] = (unsigned char)((r * a + 127) / 255);
+        p[3] = (unsigned char)a;
+    }
+    fb_free_pixels(h);
+    h->pixels = pixels;
+    h->img_w = w;
+    h->img_h = hgt;
+    h->has_image = 1;
+    if (h->dcomp) {
+        return fb_dcomp_present(h);
+    }
+    InvalidateRect(h->hwnd, NULL, FALSE);
+    UpdateWindow(h->hwnd);
+    return 0;
+}
+
+/* Pumps messages for up to timeout_ms. Returns 0 once the host should exit, 1 otherwise. */
+extern "C" int32_t fb_win_desktop_pump(uint64_t handle, uint32_t timeout_ms) {
+    FbHost *h = (FbHost *)(uintptr_t)handle;
+    if (!h) return 0;
+    MSG msg;
+    for (int pass = 0; pass < 2; pass++) {
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) return 0;
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (pass == 0) {
+            MsgWaitForMultipleObjects(0, NULL, FALSE, timeout_ms, QS_ALLINPUT);
+        }
+    }
+    return 1;
+}
+
+extern "C" void fb_win_desktop_destroy(uint64_t handle) {
+    FbHost *h = (FbHost *)(uintptr_t)handle;
+    if (!h) return;
+    if (h->dcomp) {
+        fb_dcomp_cleanup(h->dcomp);
+        h->dcomp = NULL;
+    }
+    if (h->hwnd && IsWindow(h->hwnd)) DestroyWindow(h->hwnd);
+    fb_free_pixels(h);
+    free(h);
+}
+

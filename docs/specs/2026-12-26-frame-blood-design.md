@@ -64,10 +64,25 @@ Every invocation must exit zero; otherwise the error names the program and its s
 - `SystemParametersInfoW` failure on Windows must not crash (returns false, message, exit 1).
 - Windows cross-compile: Linux build must not reference `SystemParametersInfoW` (guarded by `if std.os.target() is .Windows`).
 
-## M1+ sketch (not implemented)
+## M1 implementation notes
 
-- **M1**: Windows host window behind desktop icons:
-  - `WorkerW`/`Progman` discovery (`FindWindowW("Progman")`, `SendMessageTimeoutW(0x052C)`, `EnumWindows` to find `WorkerW` after `SHELLDLL_DefView`), `SetParent`/`ShowWindow`, render static image with GDI+/WIC or `pkg/gpu` (Direct3D 12 already in Blood's `pkg/ui/win/*.c` as reference). Linux X11: create override-redirect window, set `_NET_WM_WINDOW_TYPE_DESKTOP`, keep it below (`XLowerWindow`), draw image via Xlib/XRender FFI. Wayland: compositor-specific (swaybg/hyprpaper) fallback commands.
-  - A long-running process (`frame-blood daemon` or `frame-blood set <image> --live`) with tray/CLI control.
-- **M2**: Video wallpapers via FFI (planned: mpv render API, or Media Foundation on Windows + GStreamer/VA-API on Linux), pause on fullscreen/battery, playlists/folders with interval, multi-monitor, config file.
-- **M3**: Wallpaper Engine `.pkg` scenes, Live2D, web wallpapers (huge scope; reference architecture in frame-rust; only if Blood ecosystem supports it).
+- **Windows live host (`frame-blood live <image>`)**:
+  - `c/win_desktop.cpp` (C++20, compiled through Blood's `ffi.windows.Link.c_sources`) owns the desktop window, decoding (`stb_image`) and rendering; Blood orchestrates via `extern service Desktop` (`fb_win_desktop_create/present/pump/destroy`).
+  - Raised desktop (Win11 24H2+/25H2, build 26300 tested): `Progman` has `WS_EX_NOREDIRECTIONBITMAP`; `SHELLDLL_DefView` and the shell `WorkerW` are its children. Plain GDI, `WS_EX_LAYERED` children and `UpdateLayeredWindow` were all composed invisibly on build 26300. Working path: `WS_EX_NOREDIRECTIONBITMAP` child of `Progman`, slotted below `SHELLDLL_DefView`, with a DirectComposition visual hosting a `CreateSwapChainForComposition` swapchain (`FLIP_SEQUENTIAL`, `B8G8R8A8_UNORM`, `PREMULTIPLIED`); frames are bilinear cover-scaled into a D3D11 staging texture and copied to the backbuffer.
+  - Classic layout (Win10 / Win11 ≤ 23H2): GDI child of the top-level `WorkerW` behind `SHELLDLL_DefView`.
+  - `0x052C` is sent to `Progman` with `(0xD, 1)` and `(0, 0)` to make Explorer rebuild the wallpaper layer.
+  - Pixel convention: decode RGBA → premultiplied BGRA for both DIB and swapchain; cover crop centered.
+- **Linux**: still M0 only (`apply`); `live` prints unsupported and exits 1. Planned in M2: X11 override-redirect/desktop-type window with Xlib/XRender or wgpu Vulkan; Wayland compositor-specific notes.
+
+## Review focus (M1)
+
+- Desktop icons stay visible and on top after `live` starts; `Ctrl+C`/kill restores normal desktop automatically.
+- Images of any aspect ratio cover the virtual desktop without distortion or R/B swap.
+- Windows build links `d3d11`, `dxgi`, `dcomp`; Linux build still compiles without Windows sources.
+- Unsupported Linux `live` fails cleanly without side effects.
+
+## M2+ sketch (not implemented)
+
+- Video wallpapers via FFI (planned: mpv render API, or Media Foundation on Windows + GStreamer/VA-API on Linux), pause on fullscreen/battery, playlists/folders with interval, multi-monitor, config file.
+- Linux live host (X11 desktop window; Wayland via layer-shell/compositor tools).
+- Wallpaper Engine `.pkg` scenes, Live2D, web wallpapers (huge scope; reference architecture in frame-rust; only if Blood ecosystem supports it).

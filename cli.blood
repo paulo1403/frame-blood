@@ -1,13 +1,14 @@
 /// Command-line parsing for frame-blood. Pure functions, testable in the VM.
 namespace frame_blood.cli
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 
 pub enum Command {
     Help
     Version
     Doctor
     Apply { path: str }
+    Live { path: str }
     Unknown { arg: str }
 }
 
@@ -18,15 +19,16 @@ pub fn parse(args: Vec<str>) -> Command {
     if first == "--version" || first == "-V" || first == "version" { return .Version }
     if first == "doctor" { return .Doctor }
     if first == "apply" && args.len() >= 2 { return .Apply { path: args[1].clone() } }
+    if first == "live" && args.len() >= 2 { return .Live { path: args[1].clone() } }
     .Unknown { arg: first.clone() }
 }
 
 pub fn version_text() -> str {
-    "frame-blood 0.1.0\n"
+    "frame-blood 0.2.0\n"
 }
 
 pub fn help_text() -> str {
-    "frame-blood 0.1.0 - experimental live wallpaper engine in Blood\n\nUsage:\n  frame-blood --help          Show this help\n  frame-blood --version       Show the version\n  frame-blood doctor          Show the detected platform and backend\n  frame-blood apply <image>   Set a static wallpaper image\n\nM0: static images on Windows (SystemParametersInfoW) and Linux (GNOME, KDE, Sway, X11/feh).\n"
+    "frame-blood 0.2.0 - experimental live wallpaper engine in Blood\n\nUsage:\n  frame-blood --help          Show this help\n  frame-blood --version       Show the version\n  frame-blood doctor          Show the detected platform and backend\n  frame-blood apply <image>   Set a static wallpaper image\n  frame-blood live <image>    Show an image behind desktop icons until Ctrl+C (Windows, M1)\n\nM0: static images on Windows (SystemParametersInfoW) and Linux (GNOME, KDE, Sway, X11/feh).\nM1: live host window behind desktop icons on Windows.\n"
 }
 
 test "no arguments shows help" {
@@ -47,6 +49,15 @@ test "apply without path is unknown" {
     assert parse(["apply"]) is .Unknown { arg: "apply" }
 }
 
+test "live takes the image path" {
+    let c = parse(["live", "wall.png"])
+    assert c is .Live { path: "wall.png" }
+}
+
+test "live without path is unknown" {
+    assert parse(["live"]) is .Unknown { arg: "live" }
+}
+
 test "unknown command keeps the argument" {
     assert parse(["frobnicate"]) is .Unknown { arg: "frobnicate" }
 }
@@ -55,7 +66,8 @@ test "doctor is doctor" {
     assert parse(["doctor"]) is .Doctor
 }
 
-test "help mentions apply" {
+test "help mentions apply and live" {
     assert help_text().contains("apply <image>")
-    assert help_text().contains("0.1.0")
+    assert help_text().contains("live <image>")
+    assert help_text().contains("0.2.0")
 }

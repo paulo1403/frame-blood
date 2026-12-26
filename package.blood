@@ -2,10 +2,16 @@
 /// GPL-3.0. Independent project inspired by frame-rust (not affiliated).
 Package {
     name: "frame_blood"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "frame_blood.main"
     ffi: Ffi {
-        symbols: ["SystemParametersInfoW"]
-        windows: Link { libs: ["user32"] }
+        symbols: ["SystemParametersInfoW", "fb_win_*"]
+        windows: Link {
+            c_sources: ["c/win_desktop.cpp"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c++20", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
+            libs: ["user32", "gdi32", "d3d11", "dxgi", "dcomp", "dxguid", "ole32"]
+        }
     }
 }
+
