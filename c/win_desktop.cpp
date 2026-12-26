@@ -1,12 +1,12 @@
 /*
- * frame-blood Windows desktop host (M1).
- * Minimal Win32 plumbing: owns a child window behind the desktop icons and
- * paints a decoded image.
+ * frame-blood Windows desktop host (M1/M2).
+ * Minimal Win32 plumbing: one child window per monitor behind the desktop icons,
+ * painting a decoded image in each.
  *
- * - Classic Windows 10 / Win11 <= 23H2: GDI child of the top-level WorkerW.
+ * - Classic Windows 10 / Win11 <= 23H2: GDI children of the top-level WorkerW.
  * - Windows 11 24H2+ "raised desktop" (build 26100+, WS_EX_NOREDIRECTIONBITMAP
- *   Progman): child of Progman slotted below SHELLDLL_DefView, composed through
- *   DirectComposition (DXGI composition swapchain + D3D11 staging upload).
+ *   Progman): children of Progman slotted below SHELLDLL_DefView, composed through
+ *   DirectComposition (per-monitor DXGI composition swapchain + D3D11 staging).
  *
  * Engine/CLI logic lives in Blood; this file is only the platform shell.
  */
@@ -26,6 +26,8 @@
 #include <string.h>
 #include "stb_image.h"
 
+#define FB_MAX_MONITORS 8
+
 typedef struct FbDcomp {
     ID3D11Device *device;
     ID3D11DeviceContext *context;
@@ -38,7 +40,7 @@ typedef struct FbDcomp {
     int height;
 } FbDcomp;
 
-typedef struct FbHost {
+typedef struct FbMonitor {
     HWND hwnd;
     unsigned char *pixels; /* premultiplied BGRA, img_w x img_h */
     int img_w;
@@ -47,12 +49,20 @@ typedef struct FbHost {
     int height;
     int has_image;
     FbDcomp *dcomp; /* non-NULL on the raised-desktop path */
-} FbHost;
+} FbMonitor;
+
+typedef struct FbDesktop {
+    int raised;
+    HWND parent;
+    HWND insert_after;
+    int count;
+    FbMonitor *mon[FB_MAX_MONITORS];
+} FbDesktop;
 
 static const wchar_t *FB_CLASS = L"FrameBloodHost";
 static int fb_registered = 0;
 
-static void fb_free_pixels(FbHost *h) {
+static void fb_free_pixels(FbMonitor *h) {
     if (h->pixels) {
         stbi_image_free(h->pixels);
         h->pixels = NULL;
@@ -60,7 +70,7 @@ static void fb_free_pixels(FbHost *h) {
     h->has_image = 0;
 }
 
-static void fb_cover_rect(FbHost *h, int *sx, int *sy, int *sw, int *sh) {
+static void fb_cover_rect(FbMonitor *h, int *sx, int *sy, int *sw, int *sh) {
     double src_aspect = (double)h->img_w / (double)h->img_h;
     double dst_aspect = (double)h->width / (double)h->height;
     *sx = 0;
@@ -80,7 +90,7 @@ static void fb_cover_rect(FbHost *h, int *sx, int *sy, int *sw, int *sh) {
 
 /* ---------------- classic path: GDI on a WorkerW child ---------------- */
 
-static void fb_draw_gdi(FbHost *h, HDC hdc) {
+static void fb_draw_gdi(FbMonitor *h, HDC hdc) {
     if (!h || !h->has_image || !h->pixels) return;
     int vw = h->width;
     int vh = h->height;
@@ -112,7 +122,7 @@ static LRESULT CALLBACK fb_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)cs->lpCreateParams);
         return TRUE;
     }
-    FbHost *h = (FbHost *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    FbMonitor *h = (FbMonitor *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     switch (msg) {
     case WM_ERASEBKGND:
         return 1;
@@ -258,7 +268,7 @@ static FbDcomp *fb_dcomp_init(HWND hwnd, int w, int h) {
 }
 
 /* Bilinear cover-scaled copy of h->pixels (BGRA premultiplied) into mapped rows. */
-static void fb_scale_into(FbHost *h, unsigned char *dst, int dst_pitch) {
+static void fb_scale_into(FbMonitor *h, unsigned char *dst, int dst_pitch) {
     int sx = 0, sy = 0, sw = h->img_w, sh = h->img_h;
     fb_cover_rect(h, &sx, &sy, &sw, &sh);
     int vw = h->width;
@@ -305,7 +315,7 @@ static void fb_scale_into(FbHost *h, unsigned char *dst, int dst_pitch) {
     }
 }
 
-static int fb_dcomp_present(FbHost *h) {
+static int fb_dcomp_present(FbMonitor *h) {
     FbDcomp *d = h->dcomp;
     if (!d || !h->has_image) return -1;
 
@@ -328,6 +338,88 @@ static int fb_dcomp_present(FbHost *h) {
     backbuffer->Release();
     if (FAILED(hr)) return -5;
     return 0;
+}
+
+/* ---------------- monitor enumeration + window creation ---------------- */
+
+typedef struct FbMonList {
+    RECT rect[FB_MAX_MONITORS];
+    int count;
+} FbMonList;
+
+static BOOL CALLBACK fb_enum_monitors(HMONITOR hm, HDC hdc, LPRECT lprc, LPARAM lparam) {
+    (void)hdc;
+    (void)lprc;
+    FbMonList *ml = (FbMonList *)lparam;
+    if (ml->count >= FB_MAX_MONITORS) return TRUE;
+    MONITORINFO mi;
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(hm, &mi)) {
+        ml->rect[ml->count++] = mi.rcMonitor;
+    }
+    return TRUE;
+}
+
+static FbMonitor *fb_create_monitor(FbDesktop *d, const RECT *mr) {
+    int w = mr->right - mr->left;
+    int h = mr->bottom - mr->top;
+    if (w <= 0 || h <= 0) return NULL;
+
+    FbMonitor *m = (FbMonitor *)calloc(1, sizeof(FbMonitor));
+    if (!m) return NULL;
+    m->width = w;
+    m->height = h;
+
+    POINT pt = {mr->left, mr->top};
+    ScreenToClient(d->parent, &pt);
+
+    HWND hwnd;
+    if (d->raised) {
+        DWORD ex = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP;
+        hwnd = CreateWindowExW(ex, FB_CLASS, L"frame-blood", WS_POPUP,
+                               mr->left, mr->top, w, h, NULL, NULL,
+                               GetModuleHandleW(NULL), m);
+        if (!hwnd) {
+            free(m);
+            return NULL;
+        }
+        LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        style = (style & ~(LONG_PTR)WS_POPUP) | (LONG_PTR)WS_CHILD;
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+        SetParent(hwnd, d->parent);
+        m->hwnd = hwnd;
+        SetWindowPos(hwnd, d->insert_after, pt.x, pt.y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        m->dcomp = fb_dcomp_init(hwnd, w, h);
+        if (!m->dcomp) {
+            DestroyWindow(hwnd);
+            free(m);
+            return NULL;
+        }
+    } else {
+        hwnd = CreateWindowExW(0, FB_CLASS, L"frame-blood",
+                               WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+                               pt.x, pt.y, w, h, d->parent, NULL,
+                               GetModuleHandleW(NULL), m);
+        if (!hwnd) {
+            free(m);
+            return NULL;
+        }
+        m->hwnd = hwnd;
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+    }
+    return m;
+}
+
+static void fb_free_monitor(FbMonitor *m) {
+    if (!m) return;
+    if (m->dcomp) {
+        fb_dcomp_cleanup(m->dcomp);
+        m->dcomp = NULL;
+    }
+    if (m->hwnd && IsWindow(m->hwnd)) DestroyWindow(m->hwnd);
+    fb_free_pixels(m);
+    free(m);
 }
 
 /* ---------------- public C entry points ---------------- */
@@ -359,64 +451,44 @@ extern "C" uint64_t fb_win_desktop_create(void) {
         fb_registered = 1;
     }
 
-    RECT rc;
-    GetClientRect(progman, &rc);
-    int w = rc.right - rc.left;
-    int h = rc.bottom - rc.top;
-    if (w <= 0 || h <= 0) {
-        w = GetSystemMetrics(SM_CXSCREEN);
-        h = GetSystemMetrics(SM_CYSCREEN);
-    }
-    if (w <= 0 || h <= 0) return 0;
+    FbDesktop *d = (FbDesktop *)calloc(1, sizeof(FbDesktop));
+    if (!d) return 0;
+    d->raised = raised;
+    d->parent = raised ? progman : fb_find_classic_parent(progman);
+    d->insert_after = defview;
 
-    FbHost *host = (FbHost *)calloc(1, sizeof(FbHost));
-    if (!host) return 0;
-    host->width = w;
-    host->height = h;
-
-    HWND hwnd;
-    if (raised) {
-        /* Windows 11 24H2+: top-level NOREDIRECTIONBITMAP popup first, then flip to
-           WS_CHILD, parent to Progman and slot directly below SHELLDLL_DefView. */
-        DWORD ex = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP;
-        hwnd = CreateWindowExW(ex, FB_CLASS, L"frame-blood", WS_POPUP,
-                               0, 0, w, h, NULL, NULL, GetModuleHandleW(NULL), host);
-        if (!hwnd) {
-            free(host);
-            return 0;
-        }
-        LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-        style = (style & ~(LONG_PTR)WS_POPUP) | (LONG_PTR)WS_CHILD;
-        SetWindowLongPtrW(hwnd, GWL_STYLE, style);
-        SetParent(hwnd, progman);
-        host->hwnd = hwnd;
-        SetWindowPos(hwnd, defview, 0, 0, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        host->dcomp = fb_dcomp_init(hwnd, w, h);
-        if (!host->dcomp) {
-            DestroyWindow(hwnd);
-            free(host);
-            return 0;
-        }
-    } else {
-        HWND parent = fb_find_classic_parent(progman);
-        hwnd = CreateWindowExW(0, FB_CLASS, L"frame-blood",
-                               WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
-                               0, 0, w, h, parent, NULL, GetModuleHandleW(NULL), host);
-        if (!hwnd) {
-            free(host);
-            return 0;
-        }
-        host->hwnd = hwnd;
-        ShowWindow(hwnd, SW_SHOW);
-        UpdateWindow(hwnd);
+    FbMonList ml;
+    ZeroMemory(&ml, sizeof(ml));
+    EnumDisplayMonitors(NULL, NULL, fb_enum_monitors, (LPARAM)&ml);
+    if (ml.count == 0) {
+        RECT full = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+        ml.rect[0] = full;
+        ml.count = 1;
     }
-    return (uint64_t)(uintptr_t)host;
+    for (int i = 0; i < ml.count; i++) {
+        FbMonitor *m = fb_create_monitor(d, &ml.rect[i]);
+        if (!m) {
+            for (int j = 0; j < d->count; j++) fb_free_monitor(d->mon[j]);
+            free(d);
+            return 0;
+        }
+        d->mon[d->count++] = m;
+    }
+    return (uint64_t)(uintptr_t)d;
+}
+
+extern "C" int32_t fb_win_desktop_count(uint64_t handle) {
+    FbDesktop *d = (FbDesktop *)(uintptr_t)handle;
+    return d ? d->count : 0;
 }
 
 /* Returns 0 on success, negative on failure. `path` is UTF-8 bytes (not NUL-terminated). */
-extern "C" int32_t fb_win_desktop_present(uint64_t handle, const uint8_t *path, size_t path_len) {
-    FbHost *h = (FbHost *)(uintptr_t)handle;
-    if (!h || !path) return -1;
+extern "C" int32_t fb_win_desktop_present(uint64_t handle, uint32_t monitor_index,
+                                          const uint8_t *path, size_t path_len) {
+    FbDesktop *d = (FbDesktop *)(uintptr_t)handle;
+    if (!d || !path || monitor_index >= (uint32_t)d->count) return -1;
+    FbMonitor *h = d->mon[monitor_index];
+
     char *cpath = (char *)malloc(path_len + 1);
     if (!cpath) return -1;
     memcpy(cpath, path, path_len);
@@ -454,8 +526,8 @@ extern "C" int32_t fb_win_desktop_present(uint64_t handle, const uint8_t *path, 
 
 /* Pumps messages for up to timeout_ms. Returns 0 once the host should exit, 1 otherwise. */
 extern "C" int32_t fb_win_desktop_pump(uint64_t handle, uint32_t timeout_ms) {
-    FbHost *h = (FbHost *)(uintptr_t)handle;
-    if (!h) return 0;
+    FbDesktop *d = (FbDesktop *)(uintptr_t)handle;
+    if (!d) return 0;
     MSG msg;
     for (int pass = 0; pass < 2; pass++) {
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
@@ -471,14 +543,8 @@ extern "C" int32_t fb_win_desktop_pump(uint64_t handle, uint32_t timeout_ms) {
 }
 
 extern "C" void fb_win_desktop_destroy(uint64_t handle) {
-    FbHost *h = (FbHost *)(uintptr_t)handle;
-    if (!h) return;
-    if (h->dcomp) {
-        fb_dcomp_cleanup(h->dcomp);
-        h->dcomp = NULL;
-    }
-    if (h->hwnd && IsWindow(h->hwnd)) DestroyWindow(h->hwnd);
-    fb_free_pixels(h);
-    free(h);
+    FbDesktop *d = (FbDesktop *)(uintptr_t)handle;
+    if (!d) return;
+    for (int i = 0; i < d->count; i++) fb_free_monitor(d->mon[i]);
+    free(d);
 }
-

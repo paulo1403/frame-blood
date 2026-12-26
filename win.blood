@@ -1,4 +1,4 @@
-/// Windows wallpaper backends: static via SystemParametersInfoW, live host via c/win_desktop.c.
+/// Windows wallpaper backends: static via SystemParametersInfoW, live host via c/win_desktop.cpp.
 namespace frame_blood.win
 
 pub const SPI_SETDESKWALLPAPER: u32 = 0x0014
@@ -10,12 +10,15 @@ pub extern service User32 {
     fn system_parameters_info_w(action: u32, param: u32, @ptr pv: [u16], win_ini: u32) -> i32 = "SystemParametersInfoW";
 }
 
-/// Win32 desktop host implemented in c/win_desktop.c (WorkerW + stb_image + StretchDIBits).
+/// Win32 desktop host implemented in c/win_desktop.cpp: one window per monitor,
+/// DirectComposition on Win11 24H2+ / GDI WorkerW on classic, stb_image decode.
 pub extern service Desktop {
     @target(os: "windows")
     fn fb_win_desktop_create() -> u64 = "fb_win_desktop_create";
     @target(os: "windows")
-    fn fb_win_desktop_present(handle: u64, path: [u8]) -> i32 = "fb_win_desktop_present";
+    fn fb_win_desktop_count(handle: u64) -> i32 = "fb_win_desktop_count";
+    @target(os: "windows")
+    fn fb_win_desktop_present(handle: u64, monitor: u32, path: [u8]) -> i32 = "fb_win_desktop_present";
     @target(os: "windows")
     fn fb_win_desktop_pump(handle: u64, timeout_ms: u32) -> i32 = "fb_win_desktop_pump";
     @target(os: "windows")
@@ -32,14 +35,24 @@ pub fn apply_static(path: str) -> bool needs { frame_blood.win.User32 } {
     }
 }
 
-/// Creates the behind-icons host window. Returns 0 on failure or non-Windows.
+/// Creates one behind-icons host window per monitor. Returns 0 on failure or non-Windows.
 pub fn live_create() -> u64 needs { frame_blood.win.Desktop } {
     if std.os.target() is .Windows { Desktop.fb_win_desktop_create() } else { 0 }
 }
 
-/// Decodes and paints `path` in the host window. Returns 0 on success.
-pub fn live_present(handle: u64, path: str) -> i32 needs { frame_blood.win.Desktop } {
-    if std.os.target() is .Windows { Desktop.fb_win_desktop_present(handle, path) } else { -1 }
+/// Number of monitor windows in the host (1 fallback if the backend reports 0).
+pub fn live_count(handle: u64) -> u64 needs { frame_blood.win.Desktop } {
+    if std.os.target() is .Windows {
+        let n = Desktop.fb_win_desktop_count(handle)
+        if n <= 0 { 1 } else { n.to_u64() }
+    } else {
+        1
+    }
+}
+
+/// Decodes and paints `path` on `monitor` (0-based). Returns 0 on success.
+pub fn live_present(handle: u64, monitor: u32, path: str) -> i32 needs { frame_blood.win.Desktop } {
+    if std.os.target() is .Windows { Desktop.fb_win_desktop_present(handle, monitor, path) } else { -1 }
 }
 
 /// Pumps window messages for up to `timeout_ms`. Returns 0 when the host should exit.

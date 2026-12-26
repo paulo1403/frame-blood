@@ -74,7 +74,14 @@ Every invocation must exit zero; otherwise the error names the program and its s
   - Pixel convention: decode RGBA → premultiplied BGRA for both DIB and swapchain; cover crop centered.
 - **Linux**: still M0 only (`apply`); `live` prints unsupported and exits 1. Planned in M2: X11 override-redirect/desktop-type window with Xlib/XRender or wgpu Vulkan; Wayland compositor-specific notes.
 
-## Review focus (M1)
+## M2 implementation notes (part 1: playlists + multi-monitor)
+
+- `playlist.blood`: pure `is_image_name`, `next_index`, `monitor_index(base, monitor, count)`, `fill_images(dir, entries, shuffle, seed)`; `images_in_folder` wraps `Fs.list`. Shuffle uses `std.rand.seeded(seed)` deterministic RNG; all tested in the VM.
+- CLI: `frame-blood live <path> [--every SECONDS] [--shuffle]`; a folder requires `--every > 0`; interval loop in Blood (`std.perf.now_ns()` + `pump(200ms)`), Ctrl+C stops.
+- Multi-monitor: `EnumDisplayMonitors` + `GetMonitorInfoW`; one `FbMonitor` per screen with its own window, swapchain/staging (DComp) or GDI surface, and cover-fit scaling. Window local position computed with `ScreenToClient(parent)`. Verified on a 2-monitor setup (DISPLAY2 at `-2560..0`, DISPLAY1 primary at `0..2560`): each monitor shows its own cover-fit image; in rotation monitor `m` shows `paths[(idx + m) % count]`.
+- FFI: `fb_win_desktop_count(handle)`, `fb_win_desktop_present(handle, monitor_index, path, len)`.
+
+## Review focus (M1/M2)
 
 - Desktop icons stay visible and on top after `live` starts; `Ctrl+C`/kill restores normal desktop automatically.
 - Images of any aspect ratio cover the virtual desktop without distortion or R/B swap.

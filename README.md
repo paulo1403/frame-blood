@@ -15,12 +15,13 @@ frame-blood --help
 frame-blood --version
 frame-blood doctor
 frame-blood apply <image>
-frame-blood live <image>     # Windows: behind desktop icons, Ctrl+C to stop
+frame-blood live <image|folder> [--every SECONDS] [--shuffle]
 ```
 
-- **Windows 10/11**: `apply` sets a static wallpaper through `SystemParametersInfoW` (`user32`). `live` creates a host window behind the desktop icons and renders the image (PNG/JPG/BMP/GIF via `stb_image`):
-  - Windows 11 24H2+ (build 26100+, "raised desktop"): child of `Progman` slotted below `SHELLDLL_DefView`, composed with DirectComposition + DXGI composition swapchain + D3D11.
-  - Classic Windows 10 / Win11 ≤ 23H2: GDI child of top-level `WorkerW`.
+- **Windows 10/11**: `apply` sets a static wallpaper through `SystemParametersInfoW` (`user32`). `live` creates **one host window per monitor** behind the desktop icons and renders images (PNG/JPG/BMP/GIF via `stb_image`) with independent cover-fit per screen:
+  - Windows 11 24H2+ (build 26100+, "raised desktop"): children of `Progman` slotted below `SHELLDLL_DefView`, each composed with its own DirectComposition + DXGI composition swapchain + D3D11 upload.
+  - Classic Windows 10 / Win11 ≤ 23H2: GDI children of top-level `WorkerW`.
+  - `live <folder> --every 60 [--shuffle]` rotates the images in the folder; with several monitors each shows a different image from the rotation (`paths[(idx + monitor) % count]`). Rotation timing runs in Blood (`std.perf.now_ns()` + `std.rand.seeded`).
 - **Linux**:
   - GNOME/Unity: `gsettings` (`picture-uri` and `picture-uri-dark`)
   - KDE Plasma: `plasma-apply-wallpaperimage`
@@ -46,7 +47,7 @@ CI runs check, VM tests and native builds on `ubuntu-latest` and `windows-latest
 
 - **M0 (done)**: CLI + static wallpaper on Windows & Linux, with tests.
 - **M1 (done, Windows)**: host window behind desktop icons (`frame-blood live <image>`) rendering a static image; DirectComposition path for Win11 24H2+/25H2. Linux live window still pending.
-- **M2 (next)**: animated/video wallpapers (planned: mpv render API FFI or Media Foundation on Windows, GStreamer/VA-API on Linux), Linux X11/Wayland live host, playlists/folders, multi-monitor, config file.
+- **M2 (in progress)**: done — playlists (`live <folder> --every N [--shuffle]`, `playlist.blood`) and multi-monitor (one host window + swapchain per monitor, per-monitor cover fit, different image per monitor in rotation). Pending — animated/video wallpapers (mpv render API / Media Foundation / GStreamer), Linux X11/Wayland live host, pause on fullscreen/battery, config file.
 - **M3**: Wallpaper Engine scene compatibility, Live2D, web wallpapers (long term; only if Blood and the project grow enough).
 
 ## License

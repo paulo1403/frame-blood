@@ -82,31 +82,80 @@ fn apply_wallpaper(raw_path: str) -> u8 needs { std.sys.Fs, std.sys.Process, std
     }
 }
 
-fn run_live(raw_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, frame_blood.win.Desktop } {
+fn run_live(raw_path: str, every_secs: u64, shuffle: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, frame_blood.win.Desktop } {
     if std.os.target() is .Windows {
         let exists = std.sys.Fs.exists(raw_path) ?? false
         if !exists {
-            std.sys.Stdio.eprintln("frame-blood: image not found: $raw_path")
+            std.sys.Stdio.eprintln("frame-blood: path not found: $raw_path")
             return 1
         }
         let path = std.path.resolve(raw_path) ?? raw_path
+        let stat = try { std.sys.Fs.lstat(path)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("frame-blood: cannot read '$path'")
+                return 1
+            }
+        }
+        let is_dir = stat.kind is .Dir
+        let paths = if is_dir {
+            if every_secs == 0 {
+                std.sys.Stdio.eprintln("frame-blood: '$path' is a directory; pass --every SECONDS to rotate images")
+                return 1
+            }
+            let seed = std.perf.now_ns()
+            frame_blood.playlist.images_in_folder(path, shuffle, seed) ?? Vec.new()
+        } else {
+            let one = Vec.new()
+            one.push(path.clone())
+            one
+        }
+        if paths.len() == 0 {
+            std.sys.Stdio.eprintln("frame-blood: no supported images found in '$path'")
+            return 1
+        }
+
         let host = frame_blood.win.live_create()
         if host == 0 {
             std.sys.Stdio.eprintln("frame-blood: could not attach a window behind the desktop icons")
             return 1
         }
-        let rc = frame_blood.win.live_present(host, path)
-        if rc != 0 {
-            std.sys.Stdio.eprintln("frame-blood: could not load image '$path' (error $rc)")
-            frame_blood.win.live_destroy(host)
-            return 1
+        let monitors = frame_blood.win.live_count(host)
+        let idx: u64 = 0
+        let running = true
+        while running {
+            let m: u64 = 0
+            while m < monitors {
+                let pi = frame_blood.playlist.monitor_index(idx, m, paths.len())
+                let rc = frame_blood.win.live_present(host, m.to_u32(), paths[pi])
+                if rc != 0 {
+                    std.sys.Stdio.eprintln("frame-blood: could not show '${paths[pi]}' on monitor ${m + 1} (error $rc)")
+                    frame_blood.win.live_destroy(host)
+                    return 1
+                }
+                m += 1
+            }
+            if every_secs == 0 || paths.len() == 1 {
+                while frame_blood.win.live_pump(host, 250) != 0 { }
+                running = false
+            } else {
+                let interval_ns = every_secs * 1_000_000_000
+                let start = std.perf.now_ns()
+                let waiting = true
+                while waiting {
+                    if std.perf.now_ns() - start >= interval_ns {
+                        waiting = false
+                        idx = frame_blood.playlist.next_index(idx, paths.len())
+                    } else if frame_blood.win.live_pump(host, 200) == 0 {
+                        waiting = false
+                        running = false
+                    }
+                }
+            }
         }
-        std.sys.Stdio.eprintln("frame-blood: live wallpaper running; press Ctrl+C to stop")
-        while frame_blood.win.live_pump(host, 250) != 0 { }
         frame_blood.win.live_destroy(host)
         0
     } else {
-        std.sys.Stdio.eprintln("frame-blood: live mode is Windows-only in M1; use 'apply' on Linux")
+        std.sys.Stdio.eprintln("frame-blood: live mode is Windows-only in M1/M2; use 'apply' on Linux")
         1
     }
 }
@@ -117,7 +166,7 @@ fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs
         .Version => write_line(frame_blood.cli.version_text())
         .Doctor => doctor()
         .Apply { path } => apply_wallpaper(path)
-        .Live { path } => run_live(path)
+        .Live { path, every_secs, shuffle } => run_live(path, every_secs, shuffle)
         .Unknown { arg } => {
             std.sys.Stdio.eprintln("frame-blood: unknown command or missing argument: $arg")
             let _ = write_line(frame_blood.cli.help_text())

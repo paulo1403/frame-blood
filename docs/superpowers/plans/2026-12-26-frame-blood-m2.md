@@ -1,0 +1,57 @@
+# frame-blood M2 Implementation Plan (part 1: playlists + multi-monitor)
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** `frame-blood live <image|folder> [--every SECONDS] [--shuffle]` with playlist rotation in Blood and one host window per monitor (Windows).
+
+**Architecture:** Pure playlist module (`playlist.blood`) filters/joins/shuffles image entries and computes next/monitor indexes, all VM-testable. Windows host (`c/win_desktop.cpp`) enumerates monitors with `EnumDisplayMonitors`/`GetMonitorInfoW` and creates one `FbMonitor` (window + DirectComposition swapchain on raised desktop, GDI child on classic) per monitor; each is positioned in parent client coordinates via `ScreenToClient`. Blood `run_live` presents one image per monitor using `playlist.monitor_index(idx, m, count)` and rotates every `--every` seconds via `std.perf.now_ns()`.
+
+**Tech Stack:** Blood 0.0.23, C++20 Win32/D3D11/DXGI/DComp, stb_image.
+
+**Spec:** `docs/specs/2026-12-26-frame-blood-design.md`
+
+## Global Constraints
+
+- Blood 0.0.23; `blood check`, `blood lint`, `blood test --engine vm` clean (21 tests at end of part 1).
+- GPL-3.0-only; no frame-rust code.
+- Tests must stay VM-runnable (no host Fs/Random services in tested paths; shuffle uses `std.rand.seeded(seed)`).
+- Windows two-monitor layout: DISPLAY2 at -2560..0, DISPLAY1 (primary) at 0..2560.
+
+## Review Focus
+
+- Both monitors get their own window and cover-fit image (no stretching across the seam).
+- Folder without `--every` errors with a hint; empty folder errors.
+- Bad `--every` values (missing, 0, non-numeric) are rejected as `Unknown`.
+- Hidden files, directories and non-image extensions are skipped.
+- Shuffle is deterministic per seed and keeps every image.
+
+---
+
+### Task 1: Playlist module
+
+**Files:** `playlist.blood`
+
+**Interfaces:** `is_image_name(str) -> bool`; `next_index(current, count) -> u64`; `monitor_index(base, monitor, count) -> u64`; `fill_images(dir, entries, shuffle, seed) -> Vec<str>`; `images_in_folder(dir, shuffle, seed) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError }`.
+
+- [x] Tests: extension filter case-insensitive; next_index wrap; monitor_index offsets; fill_images hides dirs/hidden/non-images; shuffle deterministic + complete (all VM).
+- [x] Implement pure functions; `images_in_folder` wraps `Fs.list` + `fill_images` using `std.rand.seeded(seed)`.
+
+### Task 2: CLI `live` options
+
+**Files:** `cli.blood` (0.3.0)
+
+- [x] Extend `Command.Live { path, every_secs, shuffle }`; parse `--every N` (N > 0) and `--shuffle`; reject bad options as `Unknown`.
+- [x] Update help/version text; tests for all cases.
+
+### Task 3: Multi-monitor Windows host
+
+**Files:** `c/win_desktop.cpp`, `win.blood`, `main.blood`, `package.blood`
+
+- [x] `FbDesktop` owns `FbMonitor *mon[]`; enumerate monitors; create one window per monitor with per-monitor `FbDcomp`/GDI; local coords via `ScreenToClient(parent)`.
+- [x] FFI: `fb_win_desktop_count`, `fb_win_desktop_present(handle, monitor, path)`.
+- [x] `run_live`: per-monitor present with `monitor_index(idx, m, count)`; interval loop with `std.perf.now_ns()`; folder requires `--every > 0`; friendly errors.
+
+### Task 4: Verify + docs + push
+
+- [x] Local: two-screen screenshot — secondary DISPLAY2 shows `01-horizon`, primary DISPLAY1 shows `02-peak`, icons visible; rotation confirmed with 2s interval.
+- [x] Update README/spec; commit; push; CI green on ubuntu-latest + windows-latest.

@@ -1,14 +1,14 @@
 /// Command-line parsing for frame-blood. Pure functions, testable in the VM.
 namespace frame_blood.cli
 
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.3.0"
 
 pub enum Command {
     Help
     Version
     Doctor
     Apply { path: str }
-    Live { path: str }
+    Live { path: str, every_secs: u64, shuffle: bool }
     Unknown { arg: str }
 }
 
@@ -19,16 +19,37 @@ pub fn parse(args: Vec<str>) -> Command {
     if first == "--version" || first == "-V" || first == "version" { return .Version }
     if first == "doctor" { return .Doctor }
     if first == "apply" && args.len() >= 2 { return .Apply { path: args[1].clone() } }
-    if first == "live" && args.len() >= 2 { return .Live { path: args[1].clone() } }
+    if first == "live" && args.len() >= 2 {
+        let path = args[1].clone()
+        let every: u64 = 0
+        let shuffle = false
+        let i: u64 = 2
+        while i < args.len() {
+            let a = args[i]
+            if a == "--shuffle" {
+                shuffle = true
+                i += 1
+            } else if a == "--every" {
+                if i + 1 >= args.len() { return .Unknown { arg: "--every" } }
+                let secs = std.num.parse_u64(args[i + 1]) ?? 0
+                if secs == 0 { return .Unknown { arg: args[i + 1].clone() } }
+                every = secs
+                i += 2
+            } else {
+                return .Unknown { arg: a.clone() }
+            }
+        }
+        return .Live { path: path, every_secs: every, shuffle: shuffle }
+    }
     .Unknown { arg: first.clone() }
 }
 
 pub fn version_text() -> str {
-    "frame-blood 0.2.0\n"
+    "frame-blood 0.3.0\n"
 }
 
 pub fn help_text() -> str {
-    "frame-blood 0.2.0 - experimental live wallpaper engine in Blood\n\nUsage:\n  frame-blood --help          Show this help\n  frame-blood --version       Show the version\n  frame-blood doctor          Show the detected platform and backend\n  frame-blood apply <image>   Set a static wallpaper image\n  frame-blood live <image>    Show an image behind desktop icons until Ctrl+C (Windows, M1)\n\nM0: static images on Windows (SystemParametersInfoW) and Linux (GNOME, KDE, Sway, X11/feh).\nM1: live host window behind desktop icons on Windows.\n"
+    "frame-blood 0.3.0 - experimental live wallpaper engine in Blood\n\nUsage:\n  frame-blood --help                    Show this help\n  frame-blood --version                 Show the version\n  frame-blood doctor                    Show the detected platform and backend\n  frame-blood apply <image>             Set a static wallpaper image\n  frame-blood live <image|folder> [--every SECONDS] [--shuffle]\n                                        Show behind desktop icons until Ctrl+C (Windows, M1/M2)\n\nM0: static images on Windows (SystemParametersInfoW) and Linux (GNOME, KDE, Sway, X11/feh).\nM1: live host window behind desktop icons on Windows.\nM2: folder playlists in live mode (--every, --shuffle).\n"
 }
 
 test "no arguments shows help" {
@@ -50,12 +71,20 @@ test "apply without path is unknown" {
 }
 
 test "live takes the image path" {
-    let c = parse(["live", "wall.png"])
-    assert c is .Live { path: "wall.png" }
+    assert parse(["live", "wall.png"]) is .Live { path: "wall.png", every_secs: 0, shuffle: false }
 }
 
-test "live without path is unknown" {
+test "live parses --every and --shuffle" {
+    assert parse(["live", "pics", "--every", "30", "--shuffle"]) is .Live { path: "pics", every_secs: 30, shuffle: true }
+    assert parse(["live", "pics", "--shuffle", "--every", "5"]) is .Live { path: "pics", every_secs: 5, shuffle: true }
+}
+
+test "live rejects bad options" {
     assert parse(["live"]) is .Unknown { arg: "live" }
+    assert parse(["live", "pics", "--every"]) is .Unknown { arg: "--every" }
+    assert parse(["live", "pics", "--every", "abc"]) is .Unknown { arg: "abc" }
+    assert parse(["live", "pics", "--every", "0"]) is .Unknown { arg: "0" }
+    assert parse(["live", "pics", "--nope"]) is .Unknown { arg: "--nope" }
 }
 
 test "unknown command keeps the argument" {
@@ -66,8 +95,10 @@ test "doctor is doctor" {
     assert parse(["doctor"]) is .Doctor
 }
 
-test "help mentions apply and live" {
+test "help mentions apply, live and options" {
     assert help_text().contains("apply <image>")
-    assert help_text().contains("live <image>")
-    assert help_text().contains("0.2.0")
+    assert help_text().contains("live <image|folder>")
+    assert help_text().contains("--every")
+    assert help_text().contains("--shuffle")
+    assert help_text().contains("0.3.0")
 }

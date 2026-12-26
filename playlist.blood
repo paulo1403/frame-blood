@@ -1,0 +1,116 @@
+/// Playlist helpers for live wallpapers: image filtering, ordering and rotation.
+namespace frame_blood.playlist
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn ends_with_ci(s: str, suffix: str) -> bool {
+    if suffix.len() > s.len() { return false }
+    let off = s.len() - suffix.len()
+    let i: u64 = 0
+    while i < suffix.len() {
+        if ascii_lower(s.byte(off + i)) != ascii_lower(suffix.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+/// True for file names with an extension stb_image decodes and frame-blood hosts.
+pub fn is_image_name(name: str) -> bool {
+    ends_with_ci(name, ".png") || ends_with_ci(name, ".jpg") || ends_with_ci(name, ".jpeg") ||
+        ends_with_ci(name, ".bmp") || ends_with_ci(name, ".gif")
+}
+
+/// Next playlist position, wrapping around.
+pub fn next_index(current: u64, count: u64) -> u64 {
+    if count == 0 { 0 } else { (current + 1) % count }
+}
+
+/// Image index for `monitor` when the rotation starts at `base` (monitors show
+/// different images from the same playlist).
+pub fn monitor_index(base: u64, monitor: u64, count: u64) -> u64 {
+    if count == 0 { 0 } else { (base + monitor) % count }
+}
+
+/// Filters directory entries to visible image files, joins them to `dir`,
+/// and optionally shuffles with a deterministic seed. Pure (no filesystem access).
+pub fn fill_images(dir: str, entries: Vec<std.sys.DirEntry>, shuffle: bool, seed: u64) -> Vec<str> {
+    let out = Vec.new()
+    for entry in entries {
+        if entry.kind is .File && !entry.hidden && is_image_name(entry.name) {
+            out.push(std.path.join(dir, entry.name))
+        }
+    }
+    if shuffle && out.len() > 1 {
+        let rng = std.rand.seeded(seed)
+        rng.shuffle(mut out)
+    }
+    out
+}
+
+/// Image paths in `dir` (Fs.list order, which is sorted by name), optionally shuffled.
+pub fn images_in_folder(dir: str, shuffle: bool, seed: u64) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    fill_images(dir, entries, shuffle, seed)
+}
+
+priv fn test_entry(name: str, kind: std.sys.FileKind) -> std.sys.DirEntry {
+    std.sys.DirEntry { name: name.clone(), kind: kind, hidden: false }
+}
+
+test "is_image_name is case-insensitive and extension based" {
+    assert is_image_name("a.png")
+    assert is_image_name("A.JPG")
+    assert is_image_name("photo.jpeg")
+    assert is_image_name("scan.BMP")
+    assert is_image_name("anim.gif")
+    assert !is_image_name("readme.txt")
+    assert !is_image_name("png")
+    assert !is_image_name("archive.png.zip")
+}
+
+test "next_index wraps around" {
+    assert next_index(0, 3) == 1
+    assert next_index(2, 3) == 0
+    assert next_index(0, 0) == 0
+    assert next_index(0, 1) == 0
+}
+
+test "monitor_index offsets per monitor" {
+    assert monitor_index(0, 0, 2) == 0
+    assert monitor_index(0, 1, 2) == 1
+    assert monitor_index(1, 1, 2) == 0
+    assert monitor_index(5, 3, 4) == 0
+    assert monitor_index(0, 0, 0) == 0
+}
+
+test "fill_images keeps only visible image files in order" {
+    let entries = Vec.new()
+    entries.push(test_entry("b.jpg", .File))
+    entries.push(test_entry("a.png", .File))
+    entries.push(test_entry("readme.txt", .File))
+    entries.push(test_entry("sub", .Dir))
+    entries.push(test_entry("hidden.png", .File))
+    entries[4].hidden = true
+    let imgs = fill_images("pics", entries, false, 0)
+    assert imgs.len() == 2
+    assert imgs[0].ends_with("b.jpg")
+    assert imgs[1].ends_with("a.png")
+}
+
+test "shuffle keeps every image and is deterministic" {
+    let entries = Vec.new()
+    entries.push(test_entry("a.png", .File))
+    entries.push(test_entry("b.png", .File))
+    entries.push(test_entry("c.png", .File))
+    let one = fill_images("pics", entries, true, 7)
+    let two = fill_images("pics", entries, true, 7)
+    assert one.len() == 3
+    assert one[0] == two[0]
+    assert one[1] == two[1]
+    assert one[2] == two[2]
+    assert one.contains(std.path.join("pics", "a.png"))
+    assert one.contains(std.path.join("pics", "b.png"))
+    assert one.contains(std.path.join("pics", "c.png"))
+}
