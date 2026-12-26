@@ -1,18 +1,36 @@
-/* frame-blood static Wallpaper Engine scene renderer (M3.0).
+/* frame-blood static Wallpaper Engine scene renderer (M3.0 / M3.0.1 parallax).
  *
  * Clean-room implementation from the format notes in docs/m3-scenes-research.md:
  *   - PKG container (scene.pkg) or loose files relative to the project directory
  *   - .tex textures (RGBA8888, RG88, R8, BC1/BC2/BC3, raw LZ4 block mips)
  *   - scene.json + model JSON + material JSON (minimal JSON parser)
- *   - static CPU compositor: solid fills and textured quads with origin / size / scale /
+ *   - CPU compositor: solid fills and textured quads with origin / size / scale /
  *     z-rotation / alpha / color / parent transforms, drawn in object order over the
  *     scene clear color, cover-fitted to the output.
+ *   - cursor parallax: objects with `parallaxDepth` shift by depth * camera amplitude *
+ *     normalized cursor; layers without parallaxDepth never move.
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes
  * centered on `origin`; `angles[2]` is a counter-clockwise rotation in radians (WE stores
  * radians). The projection is scaled uniformly to cover the output and centered; +Y is
  * flipped to screen space.
+ *
+ * Parallax calibration (frame-blood's own constants, not pixel parity with WE):
+ *   cursor_nx, cursor_ny are normalized to [-0.5, 0.5]: (0, 0) = monitor center,
+ *   (+0.5, 0) = right edge, (0, +0.5) = bottom edge (Win32 screen cursor direction).
+ *   layer offset in scene units (before rotation/scale/parent transforms, i.e. added to
+ *   the composed world translation):
+ *     dx = clamp(parallaxDepth.x * kParallaxAmplitudeUnits * cameraScale * cursor_nx)
+ *     dy = -clamp(parallaxDepth.y * kParallaxAmplitudeUnits * cameraScale * cursor_ny)
+ *   (negative Y because cursor +ny is screen-down while scene +Y is up).
+ *   parallaxDepth is [x, y] (third component ignored) or a single number (both axes),
+ *   clamped to +/-16; default [0, 0].
+ *   cameraScale = clamp(cameraparallaxamount * cameraparallaxmouseinfluence, 0, 4),
+ *   defaults 1 and 1. cameraparallaxdelay (seconds, default 0, max 5) applies an
+ *   exponential cursor smoothing in fb_win_scene_compose; 0 = instant/deterministic.
+ *   kParallaxAmplitudeUnits = 100 scene units; per-axis offset is clamped to
+ *   +/-kMaxParallaxOffsetUnits = 200 scene units.
  *
  * No Wallpaper Engine assets are bundled; missing stock assets are reported in `diag`
  * and the affected layer is skipped.
@@ -25,25 +43,46 @@
 extern "C" {
 #endif
 
+/* Opaque decoded scene (layers + decoded textures); open once, compose many times. */
+typedef struct FbScene FbScene;
+
 /*
- * Renders the static scene in the project directory `project_dir` (UTF-8 bytes, length
- * `dir_len`, not NUL-terminated) into `out_bgra` (top-down premultiplied BGRA,
- * out_w * out_h * 4 bytes, alpha forced to 255; the scene background is opaque).
+ * Opens and decodes the scene in project directory `project_dir` (UTF-8 bytes, length
+ * `dir_len`, not NUL-terminated). On success stores a new handle in `*out_scene`
+ * (release with fb_win_scene_close) and returns 0.
  *
- * `diag` (optional, `diag_len` bytes) receives a NUL-terminated '; '-separated list of
- * human-readable notes about skipped layers, unsupported features and missing assets.
- * Diagnostics never make the call fail: layers are skipped and the rest is rendered.
- *
- * Returns 0 on success (including partial renders with diagnostics), or a negative fatal
- * error code:
- *   -1 invalid arguments / output too large
+ * `diag` (optional) receives the same NUL-terminated '; '-separated notes as
+ * fb_win_scene_render_bgra; diagnostics never make the call fail. On failure
+ * `*out_scene` is NULL and a negative error code is returned:
+ *   -1 invalid arguments
  *   -2 project directory not found or unreadable
  *   -3 scene.pkg malformed, scene.json missing or unreadable
  *   -4 scene.json invalid JSON / not an object
  *   -5 out of memory / internal error
+ */
+int32_t fb_win_scene_open(const uint8_t *project_dir, size_t dir_len, FbScene **out_scene,
+                          char *diag, size_t diag_len);
+
+/* Frees a scene handle from fb_win_scene_open (NULL is a no-op). */
+void fb_win_scene_close(FbScene *scene);
+
+/*
+ * Composites a cached scene into `out_bgra` (top-down premultiplied BGRA,
+ * out_w * out_h * 4 bytes, alpha forced to 255; the scene background is opaque) for the
+ * normalized cursor position (cursor_nx, cursor_ny in [-0.5, 0.5], see parallax notes
+ * above; values outside are clamped). Cheap enough for ~30 fps recomposition: layer
+ * transforms and textures are cached, only the canvas is redrawn.
  *
- * Debug hook: if the environment variable FRAME_BLOOD_SCENE_DUMP names a file, the
- * composited frame is also written there as a binary PPM (P6) for automated pixel checks.
+ * Returns 0 on success, -1 invalid arguments / output too large, -5 out of memory.
+ * Debug hook: if FRAME_BLOOD_SCENE_DUMP names a file, the composited frame is written
+ * there as a binary PPM (P6) for automated pixel checks.
+ */
+int32_t fb_win_scene_compose(FbScene *scene, double cursor_nx, double cursor_ny,
+                             uint8_t *out_bgra, int32_t out_w, int32_t out_h);
+
+/*
+ * Compatibility one-shot: opens the scene, composites it at cursor (0, 0) and closes it.
+ * Same arguments, diagnostics, return codes and FRAME_BLOOD_SCENE_DUMP hook as before.
  */
 int32_t fb_win_scene_render_bgra(const uint8_t *project_dir, size_t dir_len,
                                  uint8_t *out_bgra, int32_t out_w, int32_t out_h,

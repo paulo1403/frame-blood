@@ -2,6 +2,6 @@
   "type": "scene",
   "file": "scene.json",
   "title": "frame-blood synthetic scene fixture",
-  "description": "Synthetic M3.0 test scene (solid fills, BC1+LZ4, RGBA8888, rotation, parent transform, one skipped particle layer, one missing asset). No Wallpaper Engine assets.",
+  "description": "Synthetic M3.0.1 test scene (solid fills, BC1+LZ4, RGBA8888, rotation, parent transform, one parallax layer, one skipped particle layer, one missing asset). No Wallpaper Engine assets.",
   "version": 1
 }

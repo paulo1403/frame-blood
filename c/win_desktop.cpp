@@ -50,8 +50,15 @@ typedef struct FbMonitor {
     int img_h;
     int width;
     int height;
+    int mon_left;
+    int mon_top;
     int has_image;
     FbDcomp *dcomp; /* non-NULL on the raised-desktop path */
+    /* Wallpaper Engine scene (M3.0.1): cached handle + parallax cursor state */
+    FbScene *scene;
+    double scene_cursor_x; /* last composited normalized cursor (-0.5..0.5) */
+    double scene_cursor_y;
+    double scene_last_ms;  /* fb_now_ms() of last recomposite, 0 = none yet */
     /* video playback (Media Foundation) */
     FbVideo *video;
     unsigned char *frame; /* top-down BGRA, frame_w x frame_h */
@@ -139,6 +146,13 @@ static void fb_free_pixels(FbMonitor *h) {
         h->pixels = NULL;
     }
     h->has_image = 0;
+}
+
+static void fb_close_scene(FbMonitor *h) {
+    if (h && h->scene) {
+        fb_win_scene_close(h->scene);
+        h->scene = NULL;
+    }
 }
 
 static void fb_cover_rect(FbMonitor *h, int *sx, int *sy, int *sw, int *sh) {
@@ -440,6 +454,8 @@ static FbMonitor *fb_create_monitor(FbDesktop *d, const RECT *mr) {
     if (!m) return NULL;
     m->width = w;
     m->height = h;
+    m->mon_left = mr->left;
+    m->mon_top = mr->top;
 
     POINT pt = {mr->left, mr->top};
     ScreenToClient(d->parent, &pt);
@@ -484,6 +500,7 @@ static FbMonitor *fb_create_monitor(FbDesktop *d, const RECT *mr) {
 
 static void fb_free_monitor(FbMonitor *m) {
     if (!m) return;
+    fb_close_scene(m);
     if (m->video) {
         fb_video_close(m->video);
         m->video = NULL;
@@ -706,7 +723,7 @@ extern "C" int32_t fb_win_desktop_present(uint64_t handle, uint32_t monitor_inde
     if (!d || !path || monitor_index >= (uint32_t)d->count) return -1;
     FbMonitor *h = d->mon[monitor_index];
 
-    /* Switching from video to an image stops the decoder on this monitor. */
+    /* Switching from video/scene to an image stops the decoder/scene on this monitor. */
     if (h->video) {
         fb_video_close(h->video);
         h->video = NULL;
@@ -715,6 +732,7 @@ extern "C" int32_t fb_win_desktop_present(uint64_t handle, uint32_t monitor_inde
         free(h->frame);
         h->frame = NULL;
     }
+    fb_close_scene(h);
 
     char *cpath = (char *)malloc(path_len + 1);
     if (!cpath) return -1;
@@ -751,7 +769,8 @@ extern "C" int32_t fb_win_desktop_present(uint64_t handle, uint32_t monitor_inde
     return 0;
 }
 
-/* Renders a static Wallpaper Engine scene (c/win_scene.cpp) at monitor size and presents it.
+/* Opens a Wallpaper Engine scene (c/win_scene.cpp) on a monitor, caches it for cursor
+ * parallax recomposition and presents the cursor-centered first frame.
  * Returns 0 on success, negative for scene errors (see win_scene.h), -1 for host errors. */
 extern "C" int32_t fb_win_desktop_scene_show(uint64_t handle, uint32_t monitor_index,
                                              const uint8_t *dir, size_t dir_len) {
@@ -759,7 +778,27 @@ extern "C" int32_t fb_win_desktop_scene_show(uint64_t handle, uint32_t monitor_i
     if (!d || !dir || monitor_index >= (uint32_t)d->count) return -1;
     FbMonitor *m = d->mon[monitor_index];
 
-    /* Switching from video to a scene stops the decoder on this monitor. */
+    int w = m->width, hgt = m->height;
+    if (w <= 0 || hgt <= 0) return -1;
+    FbScene *scene = NULL;
+    char diag[2048];
+    diag[0] = '\0';
+    int32_t rc = fb_win_scene_open(dir, dir_len, &scene, diag, sizeof(diag));
+    if (diag[0] != '\0') fprintf(stderr, "frame-blood: scene: %s\n", diag);
+    if (rc != 0) return rc;
+    unsigned char *pixels = (unsigned char *)malloc((size_t)w * (size_t)hgt * 4);
+    if (!pixels) {
+        fb_win_scene_close(scene);
+        return -1;
+    }
+    rc = fb_win_scene_compose(scene, 0.0, 0.0, pixels, w, hgt);
+    if (rc != 0) {
+        free(pixels);
+        fb_win_scene_close(scene);
+        return rc;
+    }
+
+    /* Switching from video/image to a scene stops the previous source on this monitor. */
     if (m->video) {
         fb_video_close(m->video);
         m->video = NULL;
@@ -768,30 +807,36 @@ extern "C" int32_t fb_win_desktop_scene_show(uint64_t handle, uint32_t monitor_i
         free(m->frame);
         m->frame = NULL;
     }
-
-    int w = m->width, hgt = m->height;
-    if (w <= 0 || hgt <= 0) return -1;
-    unsigned char *pixels = (unsigned char *)malloc((size_t)w * (size_t)hgt * 4);
-    if (!pixels) return -1;
-    char diag[2048];
-    diag[0] = '\0';
-    int32_t rc = fb_win_scene_render_bgra(dir, dir_len, pixels, w, hgt, diag, sizeof(diag));
-    if (diag[0] != '\0') fprintf(stderr, "frame-blood: scene: %s\n", diag);
-    if (rc != 0) {
-        free(pixels);
-        return rc;
-    }
+    fb_close_scene(m);
     fb_free_pixels(m);
+    m->scene = scene;
     m->pixels = pixels;
     m->img_w = w;
     m->img_h = hgt;
     m->has_image = 1;
+    m->scene_cursor_x = 0.0;
+    m->scene_cursor_y = 0.0;
+    m->scene_last_ms = 0.0;
     if (m->dcomp) {
         return fb_dcomp_present(m);
     }
     InvalidateRect(m->hwnd, NULL, FALSE);
     UpdateWindow(m->hwnd);
     return 0;
+}
+
+/* Recomposites the monitor's cached scene for the current cursor and presents it. */
+static void fb_present_scene(FbMonitor *m, double nx, double ny) {
+    if (!m->scene || !m->pixels) return;
+    int rc = fb_win_scene_compose(m->scene, nx, ny, m->pixels, m->width, m->height);
+    if (rc != 0) return;
+    m->has_image = 1;
+    if (m->dcomp) {
+        fb_dcomp_present(m);
+        return;
+    }
+    InvalidateRect(m->hwnd, NULL, FALSE);
+    UpdateWindow(m->hwnd);
 }
 
 /* Pumps messages for up to timeout_ms. Returns 0 once the host should exit, 1 otherwise. */
@@ -852,6 +897,7 @@ extern "C" int32_t fb_win_desktop_video_open(uint64_t handle, uint32_t monitor_i
     }
     if (m->video) fb_video_close(m->video);
     if (m->frame) free(m->frame);
+    fb_close_scene(m);
     m->video = v;
     m->frame = frame;
     m->frame_w = w;
@@ -869,7 +915,21 @@ extern "C" int32_t fb_win_desktop_video_open(uint64_t handle, uint32_t monitor_i
     return 0;
 }
 
-/* One event-loop + video-present step. Returns 0 when the host should exit, 1 otherwise. */
+static const double FB_SCENE_FRAME_MS = 33.0; /* ~30 fps cap for parallax recomposition */
+
+/* Normalized cursor relative to a monitor: (0,0) center, +x right, +y down, [-0.5, 0.5]. */
+static void fb_cursor_normalized(const FbMonitor *m, const POINT *pt, double *nx, double *ny) {
+    double x = (double)(pt->x - m->mon_left) / (double)m->width - 0.5;
+    double y = (double)(pt->y - m->mon_top) / (double)m->height - 0.5;
+    if (x < -0.5) x = -0.5;
+    if (x > 0.5) x = 0.5;
+    if (y < -0.5) y = -0.5;
+    if (y > 0.5) y = 0.5;
+    *nx = x;
+    *ny = y;
+}
+
+/* One event-loop + video/scene-present step. Returns 0 when the host should exit, 1 otherwise. */
 extern "C" int32_t fb_win_desktop_tick(uint64_t handle, uint32_t timeout_ms) {
     FbDesktop *d = (FbDesktop *)(uintptr_t)handle;
     if (!d) return 0;
@@ -883,9 +943,29 @@ extern "C" int32_t fb_win_desktop_tick(uint64_t handle, uint32_t timeout_ms) {
     double now = fb_now_ms();
     double wait = (double)timeout_ms;
     int any_video = 0;
+    int any_scene = 0;
+    POINT cursor;
+    cursor.x = 0;
+    cursor.y = 0;
+    int have_cursor = 0;
     for (int i = 0; i < d->count; i++) {
         FbMonitor *m = d->mon[i];
-        if (!m->video) continue;
+        if (!m->video) {
+            if (!m->scene) continue;
+            any_scene = 1;
+            if (paused) continue; /* paused scenes cost no CPU; messages still pump */
+            if (!have_cursor) {
+                GetCursorPos(&cursor);
+                have_cursor = 1;
+            }
+            double nx = 0, ny = 0;
+            fb_cursor_normalized(m, &cursor, &nx, &ny);
+            if (fabs(nx - m->scene_cursor_x) > 1e-4 || fabs(ny - m->scene_cursor_y) > 1e-4) {
+                double due = m->scene_last_ms > 0.0 ? m->scene_last_ms + FB_SCENE_FRAME_MS : now;
+                if (due < wait) wait = due;
+            }
+            continue;
+        }
         fb_video_audio_pause(m->video, paused ? 1 : 0);
         if (paused) {
             if (!m->was_paused) {
@@ -917,8 +997,9 @@ extern "C" int32_t fb_win_desktop_tick(uint64_t handle, uint32_t timeout_ms) {
             DispatchMessageW(&msg);
         }
     }
-    if (!any_video) return 1;
+    if (!any_video && !any_scene) return 1;
     if (paused) return 1;
+    have_cursor = 0;
     for (int i = 0; i < d->count; i++) {
         FbMonitor *m = d->mon[i];
         if (!m->video) continue;
@@ -996,6 +1077,24 @@ extern "C" int32_t fb_win_desktop_tick(uint64_t handle, uint32_t timeout_ms) {
         }
         /* At video EOF stop feeding audio tail too; the loop restart resets both. */
         if (!m->eof_pending) fb_video_audio_feed(m->video);
+    }
+    /* Scene parallax: recomposite at most ~30 fps and only when the cursor moved. */
+    for (int i = 0; i < d->count; i++) {
+        FbMonitor *m = d->mon[i];
+        if (!m->scene) continue;
+        if (!have_cursor) {
+            GetCursorPos(&cursor);
+            have_cursor = 1;
+        }
+        double nx = 0, ny = 0;
+        fb_cursor_normalized(m, &cursor, &nx, &ny);
+        if (fabs(nx - m->scene_cursor_x) <= 1e-4 && fabs(ny - m->scene_cursor_y) <= 1e-4) continue;
+        double t = fb_now_ms();
+        if (m->scene_last_ms > 0.0 && t - m->scene_last_ms < FB_SCENE_FRAME_MS) continue;
+        m->scene_cursor_x = nx;
+        m->scene_cursor_y = ny;
+        m->scene_last_ms = t;
+        fb_present_scene(m, nx, ny);
     }
     return 1;
 }

@@ -6,6 +6,7 @@
 #include "win_scene.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -26,6 +27,16 @@ constexpr uint32_t kMaxDimension = 16384;
 constexpr uint64_t kMaxPixels = 32ull * 1024 * 1024;
 constexpr size_t kMaxJsonDepth = 64;
 constexpr size_t kMaxDiag = 4000;
+
+/* Parallax calibration (see win_scene.h; frame-blood's own, not WE pixel parity). */
+constexpr double kParallaxAmplitudeUnits = 100.0;
+constexpr double kMaxParallaxOffsetUnits = 200.0;
+constexpr double kDefaultCameraParallaxAmount = 1.0;
+constexpr double kDefaultCameraParallaxDelay = 0.0;
+constexpr double kDefaultCameraParallaxMouseInfluence = 1.0;
+constexpr double kMaxCameraParallaxScale = 4.0;
+constexpr double kMaxCameraParallaxDelay = 5.0;
+constexpr double kMaxParallaxDepth = 16.0;
 
 struct Diag {
     std::string text;
@@ -901,6 +912,8 @@ struct Layer {
     double w = 0, h = 0;   /* box size in scene units */
     double alpha = 1;
     double cr = 1, cg = 1, cb = 1;
+    double parallax_x = 0, parallax_y = 0; /* parallaxDepth, scene-unit factor per cursor */
+    bool skip = false;                     /* invalid transform detected at open */
     std::shared_ptr<Texture> tex;
     Mat2 local;
     Mat2 world;
@@ -912,6 +925,24 @@ struct TexCache {
     std::map<std::string, std::shared_ptr<Texture>> ok;
     std::map<std::string, std::string> bad;
 };
+
+} // namespace
+
+/* Cached decoded scene state; composited on demand with a cursor parallax offset. */
+struct FbScene {
+    double ortho_w = 1920.0, ortho_h = 1080.0;
+    double clear_r = 0.0, clear_g = 0.0, clear_b = 0.0;
+    double cam_amount = kDefaultCameraParallaxAmount;
+    double cam_delay = kDefaultCameraParallaxDelay;
+    double cam_mouse = kDefaultCameraParallaxMouseInfluence;
+    std::vector<Layer> layers;
+    std::vector<float> canvas; /* reusable scratch buffer (npix * 4 floats) */
+    double smooth_x = 0.0, smooth_y = 0.0;
+    bool have_smooth = false;
+    double last_ms = 0.0;
+};
+
+namespace {
 
 static std::shared_ptr<Texture> fb_load_texture(TexCache &cache, const std::string &raw,
                                                 const std::string &material_path, std::string &err) {
@@ -967,7 +998,7 @@ static void fb_parse_color(const Json *v, double color[3]) {
     for (int k = 0; k < 3; k++) color[k] = c[k];
 }
 
-static int32_t fb_render_scene(const std::string &dir, uint8_t *out, int ow, int oh, Diag &diag) {
+static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
     Vfs vfs;
     int err_code = 0;
     if (!fb_vfs_open(dir, vfs, diag, err_code)) return err_code;
@@ -989,9 +1020,12 @@ static int32_t fb_render_scene(const std::string &dir, uint8_t *out, int ow, int
         return -4;
     }
 
-    /* general: projection + clear color */
+    /* general: projection + clear color + camera parallax */
     double ortho_w = 1920.0, ortho_h = 1080.0;
     double clear_r = 0.0, clear_g = 0.0, clear_b = 0.0;
+    double cam_amount = kDefaultCameraParallaxAmount;
+    double cam_delay = kDefaultCameraParallaxDelay;
+    double cam_mouse = kDefaultCameraParallaxMouseInfluence;
     if (const Json *general = root.get("general")) {
         if (general->type == Json::Obj) {
             if (const Json *op = general->get("orthogonalprojection")) {
@@ -1019,9 +1053,25 @@ static int32_t fb_render_scene(const std::string &dir, uint8_t *out, int ow, int
                     clear_b = std::clamp(c[2], 0.0, 1.0);
                 }
             }
+            double cv = 0;
+            if (general->get("cameraparallaxamount") && fb_json_num(general->get("cameraparallaxamount"), cv))
+                cam_amount = std::clamp(cv, 0.0, kMaxCameraParallaxScale);
+            if (general->get("cameraparallaxdelay") && fb_json_num(general->get("cameraparallaxdelay"), cv))
+                cam_delay = std::clamp(cv, 0.0, kMaxCameraParallaxDelay);
+            if (general->get("cameraparallaxmouseinfluence") &&
+                fb_json_num(general->get("cameraparallaxmouseinfluence"), cv))
+                cam_mouse = std::clamp(cv, 0.0, kMaxCameraParallaxScale);
         }
     }
     const double ortho_w_orig = ortho_w, ortho_h_orig = ortho_h;
+    sc.ortho_w = ortho_w_orig;
+    sc.ortho_h = ortho_h_orig;
+    sc.clear_r = clear_r;
+    sc.clear_g = clear_g;
+    sc.clear_b = clear_b;
+    sc.cam_amount = cam_amount;
+    sc.cam_delay = cam_delay;
+    sc.cam_mouse = cam_mouse;
 
     std::vector<Layer> layers;
     TexCache cache;
@@ -1105,6 +1155,26 @@ static int32_t fb_render_scene(const std::string &dir, uint8_t *out, int ow, int
                         for (int k = 0; k < 3 && k < n; k++) angles[k] = t[k];
                 }
             }
+            double parallax[2] = {0, 0};
+            if (obj.get("parallaxDepth")) {
+                const Json *pd = obj.get("parallaxDepth");
+                double one = 0;
+                if (fb_json_num(pd, one)) {
+                    parallax[0] = one;
+                    parallax[1] = one;
+                } else {
+                    double pv[2] = {0, 0};
+                    int n = fb_json_vec(pd, pv, 2);
+                    if (n > 0) {
+                        parallax[0] = pv[0];
+                        if (n > 1) parallax[1] = pv[1];
+                    } else {
+                        diag.add("%s: invalid parallaxDepth ignored", label.c_str());
+                    }
+                }
+                for (int k = 0; k < 2; k++)
+                    parallax[k] = std::isfinite(parallax[k]) ? std::clamp(parallax[k], -kMaxParallaxDepth, kMaxParallaxDepth) : 0.0;
+            }
 
             /* solid: true, or a solid descriptor object with its own color/size */
             const Json *solidv = obj.get("solid");
@@ -1159,6 +1229,8 @@ static int32_t fb_render_scene(const std::string &dir, uint8_t *out, int ow, int
             L.cr = color[0];
             L.cg = color[1];
             L.cb = color[2];
+            L.parallax_x = parallax[0];
+            L.parallax_y = parallax[1];
             if (obj.get("id")) {
                 double idv = 0;
                 if (fb_json_num(obj.get("id"), idv) && idv >= -2147483648.0 && idv <= 2147483647.0) {
@@ -1385,38 +1457,98 @@ static int32_t fb_render_scene(const std::string &dir, uint8_t *out, int ow, int
         }
     }
 
-    /* compositor: opaque RGBA float canvas, premultiplied source-over */
-    const size_t npix = (size_t)ow * (size_t)oh;
-    std::vector<float> canvas(npix * 4);
-    for (size_t i = 0; i < npix; i++) {
-        canvas[i * 4 + 0] = (float)clear_r;
-        canvas[i * 4 + 1] = (float)clear_g;
-        canvas[i * 4 + 2] = (float)clear_b;
-        canvas[i * 4 + 3] = 1.0f;
-    }
-    const double cover = std::max((double)ow / ortho_w_orig, (double)oh / ortho_h_orig);
-    const double vis_w = (double)ow / cover, vis_h = (double)oh / cover;
-    const double scene_left = ortho_w_orig * 0.5 - vis_w * 0.5;
-    const double scene_top = ortho_h_orig * 0.5 + vis_h * 0.5;
-
-    for (const Layer &L : layers) {
+    /* Pre-validate composed world transforms once so recomposition stays cheap. */
+    for (Layer &L : layers) {
         if (!fb_mat_finite(L.world)) {
             diag.add("%s: non-finite transform; layer skipped", L.label.c_str());
+            L.skip = true;
             continue;
         }
         const double det = L.world.a * L.world.d - L.world.b * L.world.c;
         if (!std::isfinite(det) || std::fabs(det) < 1e-12) {
             diag.add("%s: degenerate transform; layer skipped", L.label.c_str());
-            continue;
+            L.skip = true;
         }
+    }
+    sc.layers = std::move(layers);
+    return 0;
+}
+
+static double fb_mono_ms() {
+    using namespace std::chrono;
+    return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+}
+
+static void fb_parallax_offset(const FbScene &sc, const Layer &L, double cx, double cy,
+                               double &ox, double &oy) {
+    const double cam_scale = std::clamp(sc.cam_amount * sc.cam_mouse, 0.0, kMaxCameraParallaxScale);
+    const double amp = kParallaxAmplitudeUnits * cam_scale;
+    ox = std::clamp(L.parallax_x * amp * cx, -kMaxParallaxOffsetUnits, kMaxParallaxOffsetUnits);
+    oy = -std::clamp(L.parallax_y * amp * cy, -kMaxParallaxOffsetUnits, kMaxParallaxOffsetUnits);
+}
+
+/* Composites cached layers over the clear color, premultiplied source-over. */
+static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out, int ow, int oh) {
+    if (!out || ow <= 0 || oh <= 0) return -1;
+    if ((uint64_t)ow * (uint64_t)oh > 64ull * 1024 * 1024) return -1;
+    if (!std::isfinite(nx)) nx = 0.0;
+    if (!std::isfinite(ny)) ny = 0.0;
+    nx = std::clamp(nx, -0.5, 0.5);
+    ny = std::clamp(ny, -0.5, 0.5);
+    double cx = nx, cy = ny;
+    if (sc.cam_delay > 0.0) {
+        /* cameraparallaxdelay = lag time constant in seconds (exponential smoothing). */
+        double now = fb_mono_ms();
+        if (!sc.have_smooth) {
+            sc.smooth_x = nx;
+            sc.smooth_y = ny;
+            sc.have_smooth = true;
+        } else {
+            double dt = std::clamp(now - sc.last_ms, 0.0, 250.0);
+            double a = 1.0 - std::exp(-dt / (sc.cam_delay * 1000.0));
+            sc.smooth_x += (nx - sc.smooth_x) * a;
+            sc.smooth_y += (ny - sc.smooth_y) * a;
+        }
+        sc.last_ms = now;
+        cx = sc.smooth_x;
+        cy = sc.smooth_y;
+    } else {
+        sc.have_smooth = false;
+    }
+    const size_t npix = (size_t)ow * (size_t)oh;
+    std::vector<float> &canvas = sc.canvas;
+    canvas.resize(npix * 4);
+    for (size_t i = 0; i < npix; i++) {
+        canvas[i * 4 + 0] = (float)sc.clear_r;
+        canvas[i * 4 + 1] = (float)sc.clear_g;
+        canvas[i * 4 + 2] = (float)sc.clear_b;
+        canvas[i * 4 + 3] = 1.0f;
+    }
+    const double cover = std::max((double)ow / sc.ortho_w, (double)oh / sc.ortho_h);
+    const double vis_w = (double)ow / cover, vis_h = (double)oh / cover;
+    const double scene_left = sc.ortho_w * 0.5 - vis_w * 0.5;
+    const double scene_top = sc.ortho_h * 0.5 + vis_h * 0.5;
+
+    for (const Layer &L : sc.layers) {
+        if (L.skip) continue;
         if (L.w <= 0 || L.h <= 0) continue;
+        /* Cursor parallax: shift the composed world translation for layers with a non-zero
+         * parallaxDepth; layers without it (0, 0) never move. */
+        double off_x = 0.0, off_y = 0.0;
+        fb_parallax_offset(sc, L, cx, cy, off_x, off_y);
+        Mat2 W = L.world;
+        W.tx += off_x;
+        W.ty += off_y;
+        if (!fb_mat_finite(W)) continue;
+        const double det = W.a * W.d - W.b * W.c;
+        if (!std::isfinite(det) || std::fabs(det) < 1e-12) continue;
         const double hw = L.w * 0.5, hh = L.h * 0.5;
         const double cdx[4] = {-hw, hw, hw, -hw};
         const double cdy[4] = {-hh, -hh, hh, hh};
         double minx = 1e300, maxx = -1e300, miny = 1e300, maxy = -1e300;
         for (int k = 0; k < 4; k++) {
-            double sxp = L.world.a * cdx[k] + L.world.b * cdy[k] + L.world.tx;
-            double syp = L.world.c * cdx[k] + L.world.d * cdy[k] + L.world.ty;
+            double sxp = W.a * cdx[k] + W.b * cdy[k] + W.tx;
+            double syp = W.c * cdx[k] + W.d * cdy[k] + W.ty;
             double pxf = (sxp - scene_left) * cover;
             double pyf = (scene_top - syp) * cover;
             minx = std::min(minx, pxf);
@@ -1434,10 +1566,10 @@ static int32_t fb_render_scene(const std::string &dir, uint8_t *out, int ow, int
         if (x0 >= x1 || y0 >= y1) continue;
 
         const double inv_det = 1.0 / det;
-        const double ia = L.world.d * inv_det, ib = -L.world.b * inv_det;
-        const double ic = -L.world.c * inv_det, id = L.world.a * inv_det;
-        const double itx = -(ia * L.world.tx + ib * L.world.ty);
-        const double ity = -(ic * L.world.tx + id * L.world.ty);
+        const double ia = W.d * inv_det, ib = -W.b * inv_det;
+        const double ic = -W.c * inv_det, id = W.a * inv_det;
+        const double itx = -(ia * W.tx + ib * W.ty);
+        const double ity = -(ic * W.tx + id * W.ty);
         const bool solid = (L.kind == LayerKind::Solid);
         const Texture *tex = solid ? nullptr : L.tex.get();
         if (!solid && (!tex || tex->w <= 0 || tex->h <= 0)) continue;
@@ -1554,30 +1686,66 @@ static void fb_dump_ppm(const uint8_t *bgra, int w, int h) {
 
 } // namespace
 
-extern "C" int32_t fb_win_scene_render_bgra(const uint8_t *project_dir, size_t dir_len, uint8_t *out_bgra,
-                                            int32_t out_w, int32_t out_h, char *diag, size_t diag_len) {
+extern "C" int32_t fb_win_scene_open(const uint8_t *project_dir, size_t dir_len, FbScene **out_scene,
+                                     char *diag, size_t diag_len) {
+    if (out_scene) *out_scene = nullptr;
     Diag d;
     auto finish = [&](int32_t rc) {
         fb_finish_diag(d, diag, diag_len);
         return rc;
     };
-    if (!project_dir || dir_len == 0 || dir_len > 32768 || !out_bgra) return finish(-1);
+    if (!out_scene) return finish(-1);
+    if (!project_dir || dir_len == 0 || dir_len > 32768) return finish(-1);
     if (memchr(project_dir, '\0', dir_len) != nullptr) return finish(-1);
-    if (out_w <= 0 || out_h <= 0) return finish(-1);
-    if ((uint64_t)out_w * (uint64_t)out_h > 64ull * 1024 * 1024) return finish(-1);
     std::string dir(reinterpret_cast<const char *>(project_dir), dir_len);
     int32_t rc = -5;
     try {
-        rc = fb_render_scene(dir, out_bgra, out_w, out_h, d);
-        if (rc == 0) fb_dump_ppm(out_bgra, out_w, out_h);
+        std::unique_ptr<FbScene> sc(new FbScene());
+        rc = fb_open_scene(dir, *sc, d);
+        if (rc == 0) *out_scene = sc.release();
     } catch (const std::bad_alloc &) {
         d.add("out of memory");
         rc = -5;
     } catch (...) {
-        d.add("internal error while rendering scene");
+        d.add("internal error while opening scene");
         rc = -5;
     }
     return finish(rc);
+}
+
+extern "C" void fb_win_scene_close(FbScene *scene) {
+    delete scene;
+}
+
+extern "C" int32_t fb_win_scene_compose(FbScene *scene, double cursor_nx, double cursor_ny,
+                                        uint8_t *out_bgra, int32_t out_w, int32_t out_h) {
+    if (!scene || !out_bgra) return -1;
+    int32_t rc = -5;
+    try {
+        rc = fb_compose_scene(*scene, cursor_nx, cursor_ny, out_bgra, out_w, out_h);
+        if (rc == 0) fb_dump_ppm(out_bgra, out_w, out_h);
+    } catch (const std::bad_alloc &) {
+        rc = -5;
+    } catch (...) {
+        rc = -5;
+    }
+    return rc;
+}
+
+extern "C" int32_t fb_win_scene_render_bgra(const uint8_t *project_dir, size_t dir_len, uint8_t *out_bgra,
+                                            int32_t out_w, int32_t out_h, char *diag, size_t diag_len) {
+    if (!out_bgra || out_w <= 0 || out_h <= 0 ||
+        (uint64_t)out_w * (uint64_t)out_h > 64ull * 1024 * 1024) {
+        Diag d;
+        fb_finish_diag(d, diag, diag_len);
+        return -1;
+    }
+    FbScene *scene = nullptr;
+    int32_t rc = fb_win_scene_open(project_dir, dir_len, &scene, diag, diag_len);
+    if (rc != 0) return rc;
+    rc = fb_win_scene_compose(scene, 0.0, 0.0, out_bgra, out_w, out_h);
+    fb_win_scene_close(scene);
+    return rc;
 }
 
 extern "C" int32_t fb_win_scene_selftest(void) {
@@ -1705,6 +1873,29 @@ extern "C" int32_t fb_win_scene_selftest(void) {
         /* unsupported format must be reported, not guessed */
         tex = mk_tex(99, 1, 1, 1, std::vector<uint8_t>{0, 0, 0, 0});
         if (fb_decode_tex(tex.data(), tex.size(), t, e)) return -26;
+    }
+    /* parallax formula: depth * 100 units * cameraScale * cursor, screen-down cursor maps
+     * to -Y in scene units, zero depth never moves, large offsets clamp at +/-200 */
+    {
+        FbScene sc;
+        Layer L;
+        double ox = 0, oy = 0;
+        L.parallax_x = 0.2;
+        L.parallax_y = 0.1;
+        fb_parallax_offset(sc, L, 0.5, 0.5, ox, oy);
+        if (std::fabs(ox - 10.0) > 1e-9 || std::fabs(oy + 5.0) > 1e-9) return -27;
+        fb_parallax_offset(sc, L, 0.0, 0.0, ox, oy);
+        if (ox != 0.0 || oy != 0.0) return -28;
+        Layer Z;
+        fb_parallax_offset(sc, Z, 0.5, -0.5, ox, oy);
+        if (ox != 0.0 || oy != 0.0) return -29;
+        L.parallax_x = 10.0;
+        L.parallax_y = -10.0;
+        fb_parallax_offset(sc, L, 0.5, 0.5, ox, oy);
+        if (ox != 200.0 || oy != 200.0) return -30;
+        sc.cam_amount = 0.0;
+        fb_parallax_offset(sc, L, 0.5, 0.5, ox, oy);
+        if (ox != 0.0 || oy != 0.0) return -31;
     }
     return 0;
 }
