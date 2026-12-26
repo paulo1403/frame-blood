@@ -33,6 +33,12 @@ pub extern service Desktop {
     fn fb_win_desktop_poll_action(handle: u64) -> i32 = "fb_win_desktop_poll_action";
     @target(os: "windows")
     fn fb_win_desktop_toggle_pause(handle: u64) = "fb_win_desktop_toggle_pause";
+    @target(os: "windows")
+    fn fb_win_autostart_on() -> i32 = "fb_win_autostart_on";
+    @target(os: "windows")
+    fn fb_win_autostart_off() -> i32 = "fb_win_autostart_off";
+    @target(os: "windows")
+    fn fb_win_autostart_query(mut buf: [u8]) -> i32 = "fb_win_autostart_query";
 }
 
 /// Sets the desktop wallpaper to `path` (absolute). Returns false on failure or non-Windows.
@@ -98,4 +104,25 @@ pub fn poll_action(handle: u64) -> i32 needs { frame_blood.win.Desktop } {
 /// Toggles the user pause state (tray icon). Video playback is skipped while paused.
 pub fn toggle_pause(handle: u64) needs { frame_blood.win.Desktop } {
     if std.os.target() is .Windows { Desktop.fb_win_desktop_toggle_pause(handle) }
+}
+
+/// Registers frame-blood under HKCU\...\Run with the quoted current exe path. Returns 0 on success.
+pub fn autostart_on() -> i32 needs { frame_blood.win.Desktop } {
+    if std.os.target() is .Windows { Desktop.fb_win_autostart_on() } else { -1 }
+}
+
+/// Removes the HKCU\...\Run entry (missing entry is fine). Returns 0 on success.
+pub fn autostart_off() -> i32 needs { frame_blood.win.Desktop } {
+    if std.os.target() is .Windows { Desktop.fb_win_autostart_off() } else { -1 }
+}
+
+/// Run key value: `.None` on error, `.Some("")` when off, `.Some(value)` when on.
+pub fn autostart_status() -> Option<str> needs { frame_blood.win.Desktop } {
+    if !(std.os.target() is .Windows) { return .None }
+    let b: buf<u8> = std.buf.filled(4096, 0)
+    let bufview = std.buf.view_of_mut(mut b)
+    let n = Desktop.fb_win_autostart_query(mut bufview)
+    if n < 0 { return .None }
+    if n == 0 { return .Some("") }
+    .Some(std.text.from_utf8_lossy(std.buf.view_of(b)[0..n.to_u64()]))
 }

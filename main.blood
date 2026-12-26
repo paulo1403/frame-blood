@@ -427,6 +427,42 @@ fn run_scene(raw_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, frame_blood
     }
 }
 
+fn autostart(action: str) -> u8 needs { std.sys.Stdio, frame_blood.win.Desktop } {
+    if !(std.os.target() is .Windows) {
+        std.sys.Stdio.eprintln("frame-blood: autostart is Windows-only for now")
+        return 1
+    }
+    if action == "on" {
+        let rc = frame_blood.win.autostart_on()
+        if rc != 0 {
+            std.sys.Stdio.eprintln("frame-blood: could not enable autostart (error $rc)")
+            return 1
+        }
+        write_line("autostart: on\n")
+    } else if action == "off" {
+        let rc = frame_blood.win.autostart_off()
+        if rc != 0 {
+            std.sys.Stdio.eprintln("frame-blood: could not disable autostart (error $rc)")
+            return 1
+        }
+        write_line("autostart: off\n")
+    } else {
+        match frame_blood.win.autostart_status() {
+            .Some(value) => {
+                if value == "" {
+                    write_line("autostart: off\n")
+                } else {
+                    write_line("autostart: on ($value)\n")
+                }
+            }
+            .None => {
+                std.sys.Stdio.eprintln("frame-blood: could not read autostart status")
+                1
+            }
+        }
+    }
+}
+
 fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, frame_blood.win.User32, frame_blood.win.Desktop, frame_blood.linux_host.Desktop } {
     match frame_blood.cli.parse(args) {
         .Help => write_line(frame_blood.cli.help_text())
@@ -438,6 +474,7 @@ fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs
         .Video { path, volume } => run_video(path, volume)
         .ResumeVideo => run_video_resume()
         .Scene { path } => run_scene(path)
+        .Autostart { action } => autostart(action)
         .Unknown { arg } => {
             std.sys.Stdio.eprintln("frame-blood: unknown command or missing argument: $arg")
             let _ = write_line(frame_blood.cli.help_text())

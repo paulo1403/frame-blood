@@ -13,6 +13,7 @@ pub enum Command {
     Video { path: str, volume: u64 }
     ResumeVideo
     Scene { path: str }
+    Autostart { action: str }
     Unknown { arg: str }
 }
 
@@ -46,6 +47,13 @@ pub fn parse(args: Vec<str>) -> Command {
         return .Video { path: path, volume: volume }
     }
     if first == "scene" && args.len() >= 2 { return .Scene { path: args[1].clone() } }
+    if first == "autostart" {
+        if args.len() < 2 { return .Unknown { arg: first.clone() } }
+        let action = args[1]
+        if action != "on" && action != "off" && action != "status" { return .Unknown { arg: action.clone() } }
+        if args.len() > 2 { return .Unknown { arg: args[2].clone() } }
+        return .Autostart { action: action.clone() }
+    }
     if first == "live" && args.len() == 2 && args[1] == "--resume" { return .Resume }
     if first == "live" && args.len() >= 2 {
         let path = args[1].clone()
@@ -84,7 +92,7 @@ pub fn version_text() -> str {
 }
 
 pub fn help_text() -> str {
-    "frame-blood 0.11.0 - experimental live wallpaper engine in Blood\n\nUsage:\n  frame-blood --help                    Show this help\n  frame-blood --version                 Show the version\n  frame-blood doctor                    Show the detected platform and backend\n  frame-blood apply <image>             Set a static wallpaper image\n  frame-blood live <image|video|folder> [--every SECONDS] [--shuffle] [--volume 0-100]\n                                        Show behind desktop icons until Ctrl+C (Windows; Linux X11)\n  frame-blood live --resume             Resume the last saved live playlist or image/video\n  frame-blood video <file|project-dir> [--volume 0-100]\n                                        Play a looping video behind desktop icons, muted by default (Windows, M2)\n  frame-blood video --resume             Resume the last saved video with its volume\n  frame-blood scene <project-dir>       Show a static Wallpaper Engine scene behind desktop icons (Windows, M3.0)\n\nWindows live/video/scene show a tray icon: left-click pauses/resumes, right-click for Pause/Next/Quit.\n\nM0: static images on Windows (SystemParametersInfoW) and Linux (GNOME, KDE, Sway, X11/feh).\nM1: live host window behind desktop icons on Windows.\nM2: mixed image+video playlists, multi-monitor, Linux X11 host, video wallpapers (Windows via Media Foundation), auto-pause (fullscreen/battery), optional audio, persistent config.\nM3.0: static Wallpaper Engine scenes (PKG/TEX/LZ4/BC, CPU compositor; needs a user-provided scene, no WE shaders).\n"
+    "frame-blood 0.11.0 - experimental live wallpaper engine in Blood\n\nUsage:\n  frame-blood --help                    Show this help\n  frame-blood --version                 Show the version\n  frame-blood doctor                    Show the detected platform and backend\n  frame-blood apply <image>             Set a static wallpaper image\n  frame-blood live <image|video|folder> [--every SECONDS] [--shuffle] [--volume 0-100]\n                                        Show behind desktop icons until Ctrl+C (Windows; Linux X11)\n  frame-blood live --resume             Resume the last saved live playlist or image/video\n  frame-blood video <file|project-dir> [--volume 0-100]\n                                        Play a looping video behind desktop icons, muted by default (Windows, M2)\n  frame-blood video --resume             Resume the last saved video with its volume\n  frame-blood scene <project-dir>       Show a static Wallpaper Engine scene behind desktop icons (Windows, M3.0)\n  frame-blood autostart on|off|status   Enable, disable or query launch at sign-in (Windows)\n\nWindows live/video/scene show a tray icon: left-click pauses/resumes, right-click for Pause/Next/Quit.\n\nM0: static images on Windows (SystemParametersInfoW) and Linux (GNOME, KDE, Sway, X11/feh).\nM1: live host window behind desktop icons on Windows.\nM2: mixed image+video playlists, multi-monitor, Linux X11 host, video wallpapers (Windows via Media Foundation), auto-pause (fullscreen/battery), optional audio, persistent config.\nM3.0: static Wallpaper Engine scenes (PKG/TEX/LZ4/BC, CPU compositor; needs a user-provided scene, no WE shaders).\n"
 }
 
 test "no arguments shows help" {
@@ -176,6 +184,22 @@ test "scene takes the project directory" {
 
 test "scene without path is unknown" {
     assert parse(["scene"]) is .Unknown { arg: "scene" }
+}
+
+test "autostart takes on, off or status" {
+    assert parse(["autostart", "on"]) is .Autostart { action: "on" }
+    assert parse(["autostart", "off"]) is .Autostart { action: "off" }
+    assert parse(["autostart", "status"]) is .Autostart { action: "status" }
+}
+
+test "autostart rejects missing or bad action" {
+    assert parse(["autostart"]) is .Unknown { arg: "autostart" }
+    assert parse(["autostart", "maybe"]) is .Unknown { arg: "maybe" }
+    assert parse(["autostart", "on", "extra"]) is .Unknown { arg: "extra" }
+}
+
+test "help mentions autostart" {
+    assert help_text().contains("autostart on|off|status")
 }
 
 test "help mentions scene" {
