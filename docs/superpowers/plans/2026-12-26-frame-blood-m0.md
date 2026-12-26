@@ -96,6 +96,6 @@
 
 ### Task 6: GitHub + CI verification
 
-- [ ] **Step 1:** Create public repo `paulo1403/frame-blood`, push `main`.
-- [ ] **Step 2:** Wait for GitHub Actions on ubuntu-latest and windows-latest: check/test/build must pass.
-- [ ] **Step 3:** Fix any Linux compile/prune/link issues reported by CI, then commit and push.
+- [x] **Step 1:** Create public repo `paulo1403/frame-blood`, push `main`.
+- [x] **Step 2:** Wait for GitHub Actions on ubuntu-latest and windows-latest: check/test/build must pass.
+- [x] **Step 3:** Fix any Linux compile/prune/link issues reported by CI, then commit and push.
