@@ -9,17 +9,32 @@ pub struct Config {
     volume: u64 = 0
 }
 
-/// `%APPDATA%\frame-blood\config.json` on Windows, else `$HOME/.config/frame-blood/config.json`.
-fn config_path() -> str needs { std.sys.Env } {
+@derive(std.Json)
+pub struct VideoConfig {
+    path: str
+    volume: u64 = 0
+}
+
+/// `%APPDATA%\frame-blood\<name>` on Windows, else `$HOME/.config/frame-blood/<name>`.
+fn config_file(name: str) -> str needs { std.sys.Env } {
     let appdata = std.sys.Env.var("APPDATA") ?? ""
     if !appdata.is_empty() {
-        return std.path.join(std.path.join(appdata, "frame-blood"), "config.json")
+        return std.path.join(std.path.join(appdata, "frame-blood"), name)
     }
     let home = std.sys.Env.var("HOME") ?? ""
     if !home.is_empty() {
-        return std.path.join(std.path.join(std.path.join(home, ".config"), "frame-blood"), "config.json")
+        return std.path.join(std.path.join(std.path.join(home, ".config"), "frame-blood"), name)
     }
-    std.path.join("frame-blood", "config.json")
+    std.path.join("frame-blood", name)
+}
+
+/// `%APPDATA%\frame-blood\config.json` on Windows, else `$HOME/.config/frame-blood/config.json`.
+fn config_path() -> str needs { std.sys.Env } {
+    config_file("config.json")
+}
+
+fn video_path() -> str needs { std.sys.Env } {
+    config_file("video.json")
 }
 
 /// Writes `cfg` as JSON, creating the config directory if needed.
@@ -44,6 +59,51 @@ pub fn load() -> Option<Config> needs { std.sys.Fs, std.sys.Env } {
         std.json.Bad { .. } => .None
     }
     loaded
+}
+
+/// Writes the last standalone video as JSON, creating the config directory if needed.
+pub fn save_video(cfg: VideoConfig) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let path = video_path()
+    let dir = std.path.parent(path) ?? "."
+    std.sys.Fs.make_dir_all(dir)?
+    let text = std.json.encode(cfg)
+    std.sys.write_text(path, text)?
+}
+
+/// Loads the saved video config, or `.None` if missing, unreadable or invalid.
+pub fn load_video() -> Option<VideoConfig> needs { std.sys.Fs, std.sys.Env } {
+    let path = video_path()
+    let exists = std.sys.Fs.exists(path) ?? false
+    if !exists { return .None }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => { return .None }
+        std.Malformed { .. } => { return .None }
+    }
+    let loaded: Option<VideoConfig> = try { .Some(std.json.decode<VideoConfig>(text)?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    loaded
+}
+
+test "video config json round-trip" {
+    let cfg = VideoConfig { path: "C:/clips/a.mp4", volume: 30 }
+    let text = std.json.encode(cfg)
+    let back = std.json.decode<VideoConfig>(text) ?? VideoConfig { path: "" }
+    assert back.path == "C:/clips/a.mp4"
+    assert back.volume == 30
+}
+
+test "video config json decode accepts missing volume" {
+    let old = std.json.decode<VideoConfig>("{\"path\":\"C:/clips/a.mp4\"}") ?? VideoConfig { path: "" }
+    assert old.path == "C:/clips/a.mp4"
+    assert old.volume == 0
+}
+
+test "video config json decode rejects invalid text" {
+    let bad: Option<bool> = (try { std.json.decode<VideoConfig>("not json")?; .Some(true) } catch {
+        std.json.Bad { .. } => .None
+    })
+    assert bad is .None
 }
 
 test "config json round-trip" {
