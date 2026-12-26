@@ -210,6 +210,12 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 48: M3.3g SceneScript modules WEMath/WEColor/WEVector (0.47.0)
+
+- [x] import parsing/binding, export var top-level, WEMath/WEColor/WEVector functions and constants.
+- [x] Fixture tools/make_modules_fixture.ps1 + tests/fixtures/we-modules selftest -240..-244; WEMath import in we-input hover GPU compare.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smokes; docs+version 0.47.0; commit+push+CI.
+
 ### Task 47: M3.3f SceneScript shared + localStorage (0.46.0)
 
 - [x] shared object (read/write/compound/index, reset per open) + localStorage get/set/delete/clear with screen/global locations and file persistence + 100 KB limit + storage dir override API.

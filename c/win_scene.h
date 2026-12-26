@@ -92,6 +92,9 @@
  *     resynchronisation on release.
  *   - M3.3f shared + localStorage: scene-wide `shared` object (reset per open) and persisted
  *     `localStorage.get/set/delete/clear` (screen/global locations, JSON file per project).
+ *   - M3.3g modules: `import * as X from 'WEMath'|'WEColor'|'WEVector'` built-in modules
+ *     (smoothStep/mix/deg2rad/rad2deg, rgb2hsv/hsv2rgb/normalizeColor/expandColor,
+ *     angleVector2/vectorAngle2) and top-level `export let/const/var`.
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes

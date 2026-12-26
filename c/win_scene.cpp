@@ -2706,6 +2706,8 @@ struct ScriptProgram {
     ScriptFn cursor_enter;  /* export function cursorEnter(event) */
     ScriptFn cursor_leave;  /* export function cursorLeave(event) */
     ScriptFn cursor_move;   /* export function cursorMove(event) */
+    /* M3.3g ES module imports: alias -> module name (WEMath / WEColor / WEVector). */
+    std::vector<std::pair<std::string, std::string>> imports;
 };
 
 static bool fb_js_tokenize(const std::string &src, std::vector<JsTok> &out, std::string &err) {
@@ -2841,8 +2843,41 @@ static bool fb_js_extract_update(const std::vector<JsTok> &all, ScriptProgram &o
     bool have_any = false;
     size_t i = 0;
     while (i < all.size() && all[i].kind != JsTok::End) {
+        if (all[i].kind == JsTok::Id && all[i].s == "import") {
+            /* M3.3g: import * as Alias from 'WEMath'|'WEColor'|'WEVector'; (default alias too). */
+            size_t j = i + 1;
+            std::string alias;
+            if (j + 2 < all.size() && all[j].kind == JsTok::Sym && all[j].s == "*" && all[j + 1].kind == JsTok::Id &&
+                all[j + 1].s == "as" && all[j + 2].kind == JsTok::Id) {
+                alias = all[j + 2].s;
+                j += 3;
+            } else if (j < all.size() && all[j].kind == JsTok::Id) {
+                alias = all[j].s;
+                j += 1;
+            } else {
+                err = "malformed import";
+                return false;
+            }
+            if (j + 1 >= all.size() || all[j].kind != JsTok::Id || all[j].s != "from" ||
+                all[j + 1].kind != JsTok::Str) {
+                err = "malformed import";
+                return false;
+            }
+            const std::string mod = all[j + 1].s;
+            if (mod != "WEMath" && mod != "WEColor" && mod != "WEVector") {
+                err = "unsupported import '" + mod + "'";
+                return false;
+            }
+            out.imports.push_back({alias, mod});
+            j += 2;
+            if (j < all.size() && all[j].kind == JsTok::Sym && all[j].s == ";") j++;
+            i = j;
+            continue;
+        }
         if (all[i].kind == JsTok::Id && all[i].s == "export" && i + 1 < all.size() &&
-            all[i + 1].kind == JsTok::Id && all[i + 1].s == "function") {
+            all[i + 1].kind == JsTok::Id &&
+            (all[i + 1].s == "function" || all[i + 1].s == "let" || all[i + 1].s == "const" ||
+             all[i + 1].s == "var")) {
             i++;
             continue;
         }
@@ -3429,6 +3464,15 @@ struct JsInterp {
 
     ScriptValue call_builtin(const std::string &obj, const std::string &fn, std::vector<ScriptValue> &args) {
         auto arg = [&](size_t i) { return i < args.size() ? to_num(args[i]) : std::nan(""); };
+        auto vec_arg = [&](size_t idx, double *dst, int n) -> bool {
+            if (idx >= args.size() || args[idx].type != ScriptValue::Arr || args[idx].arr.empty()) return false;
+            const auto &a = args[idx].arr;
+            for (int k = 0; k < n; k++) dst[k] = to_num(a[(size_t)std::min((size_t)k, a.size() - 1)]);
+            return true;
+        };
+        auto vec_rgb = [](double x, double y, double z) {
+            return ScriptValue::array({ScriptValue::number(x), ScriptValue::number(y), ScriptValue::number(z)});
+        };
         if (obj == "localStorage") {
             /* M3.3f: localStorage.get/set/delete/clear with optional location ("screen"/"global"). */
             if (!ctx || !ctx->fb) {
@@ -3530,11 +3574,82 @@ struct JsInterp {
             fail("unsupported Math." + fn);
             return ScriptValue();
         }
-        if (obj == "WEMath") {
-            double a = arg(0);
+        if (obj == "WEMath" || obj == "module:WEMath") {
+            /* M3.3g: WEMath module (deg/rad conversion constants live in get_builtin_prop). */
+            const double a = arg(0), b = arg(1), c = arg(2);
             if (fn == "degToRad") return ScriptValue::number(a * 3.14159265358979323846 / 180.0);
             if (fn == "radToDeg") return ScriptValue::number(a * 180.0 / 3.14159265358979323846);
+            if (fn == "smoothStep") {
+                double t;
+                if (std::fabs(b - a) < 1e-12) t = c >= b ? 1.0 : 0.0;
+                else t = std::clamp((c - a) / (b - a), 0.0, 1.0);
+                return ScriptValue::number(t * t * (3.0 - 2.0 * t));
+            }
+            if (fn == "mix") return ScriptValue::number(a + (b - a) * c);
             fail("unsupported WEMath." + fn);
+            return ScriptValue();
+        }
+        if (obj == "WEColor" || obj == "module:WEColor") {
+            /* M3.3g: WEColor module (rgb2hsv / hsv2rgb / normalizeColor / expandColor). */
+            double v[3] = {0.0, 0.0, 0.0};
+            if (fn == "rgb2hsv" || fn == "hsv2rgb" || fn == "normalizeColor" || fn == "expandColor") {
+                if (!vec_arg(0, v, 3)) {
+                    fail("WEColor." + fn + " needs a vec3");
+                    return ScriptValue();
+                }
+            }
+            if (fn == "rgb2hsv") {
+                const double r = v[0], g = v[1], b = v[2];
+                const double mx = std::max(r, std::max(g, b)), mn = std::min(r, std::min(g, b));
+                const double d = mx - mn;
+                double h = 0.0;
+                const double s = mx > 1e-12 ? d / mx : 0.0;
+                if (d > 1e-12) {
+                    if (mx == r) h = (g - b) / d;
+                    else if (mx == g) h = (b - r) / d + 2.0;
+                    else h = (r - g) / d + 4.0;
+                    h /= 6.0;
+                    if (h < 0.0) h += 1.0;
+                }
+                return vec_rgb(h, s, mx);
+            }
+            if (fn == "hsv2rgb") {
+                double h = v[0], s = v[1], val = v[2];
+                h = h - std::floor(h);
+                const double hh = h * 6.0;
+                const int i = ((int)std::floor(hh)) % 6;
+                const double f = hh - std::floor(hh);
+                const double p = val * (1.0 - s), q = val * (1.0 - f * s), t = val * (1.0 - (1.0 - f) * s);
+                switch (i) {
+                case 0: return vec_rgb(val, t, p);
+                case 1: return vec_rgb(q, val, p);
+                case 2: return vec_rgb(p, val, t);
+                case 3: return vec_rgb(p, q, val);
+                case 4: return vec_rgb(t, p, val);
+                default: return vec_rgb(val, p, q);
+                }
+            }
+            if (fn == "normalizeColor") return vec_rgb(v[0] / 255.0, v[1] / 255.0, v[2] / 255.0);
+            if (fn == "expandColor") return vec_rgb(v[0] * 255.0, v[1] * 255.0, v[2] * 255.0);
+            fail("unsupported WEColor." + fn);
+            return ScriptValue();
+        }
+        if (obj == "WEVector" || obj == "module:WEVector") {
+            /* M3.3g: WEVector module (angleVector2 / vectorAngle2, degrees). */
+            if (fn == "angleVector2") {
+                const double r = arg(0) * 3.14159265358979323846 / 180.0;
+                return ScriptValue::array({ScriptValue::number(std::cos(r)), ScriptValue::number(std::sin(r))});
+            }
+            if (fn == "vectorAngle2") {
+                double v2[2] = {0.0, 0.0};
+                if (!vec_arg(0, v2, 2)) {
+                    fail("WEVector.vectorAngle2 needs a vec2");
+                    return ScriptValue();
+                }
+                if (std::fabs(v2[0]) < 1e-12 && std::fabs(v2[1]) < 1e-12) return ScriptValue::number(0.0);
+                return ScriptValue::number(std::atan2(v2[1], v2[0]) * 180.0 / 3.14159265358979323846);
+            }
+            fail("unsupported WEVector." + fn);
             return ScriptValue();
         }
         if (obj == "engine") {
@@ -3762,6 +3877,12 @@ struct JsInterp {
             if (prop == "x") return ScriptValue::number(ctx ? ctx->view_w : 0.0);
             if (prop == "y") return ScriptValue::number(ctx ? ctx->view_h : 0.0);
             fail("unsupported engine.screenResolution." + prop);
+            return ScriptValue();
+        }
+        if (obj == "WEMath" || obj == "module:WEMath") {
+            if (prop == "deg2rad") return ScriptValue::number(3.14159265358979323846 / 180.0);
+            if (prop == "rad2deg") return ScriptValue::number(180.0 / 3.14159265358979323846);
+            fail("unsupported WEMath." + prop);
             return ScriptValue();
         }
         if (obj == "shared") {
@@ -4685,6 +4806,9 @@ static bool fb_script_lifecycle(const PropScript &ps, double now, const ScriptCt
     ScriptValue dummy;
     if (!rt.loaded) {
         rt.loaded = true;
+        /* M3.3g: imported modules are bound as globals for this script instance. */
+        for (const auto &im : ps.prog->imports)
+            rt.globals[im.first] = ScriptValue::builtin("module:" + im.second);
         if (!fb_js_run_body(ps, ps.prog->top, now, ctx, {}, true, false, dummy)) {
             rt.failed = true;
             return false;
@@ -12338,6 +12462,56 @@ extern "C" int32_t fb_win_scene_selftest(void) {
             std::filesystem::remove_all(sdir, sec);
             fb_win_scene_set_storage_dir(nullptr);
             if (rc != 0) return rc;
+        }
+        /* M3.3g SceneScript ES modules: import * as X from 'WEMath'/'WEColor'/'WEVector',
+         * module functions/constants + top-level `export let __workshopId`. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-modules";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "ignored") != nullptr || strstr(diag, "unsupported") != nullptr ||
+                    !fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -240;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -240;
+                }
+                /* math @ (10,18): smoothStep=0.15625 (40), mix=0.35 (89), deg/rad constants 0.6 (153). */
+                if (at(10, 18, 2) < 37 || at(10, 18, 2) > 43 || at(10, 18, 1) < 86 || at(10, 18, 1) > 92 ||
+                    at(10, 18, 0) < 150 || at(10, 18, 0) > 156) {
+                    fb_win_scene_close(fx);
+                    return -241;
+                }
+                /* color @ (30,18): normalizeColor+rgb2hsv+hsv2rgb round trip [1,0.4,0] -> (255,102,51). */
+                if (at(30, 18, 2) < 250 || at(30, 18, 1) < 99 || at(30, 18, 1) > 105 || at(30, 18, 0) < 48 ||
+                    at(30, 18, 0) > 54) {
+                    fb_win_scene_close(fx);
+                    return -242;
+                }
+                /* wrap @ (50,18): hsv2rgb negative hue wrap + expandColor -> (51,204,138). */
+                if (at(50, 18, 2) < 48 || at(50, 18, 2) > 54 || at(50, 18, 1) < 201 || at(50, 18, 1) > 207 ||
+                    at(50, 18, 0) < 135 || at(50, 18, 0) > 141) {
+                    fb_win_scene_close(fx);
+                    return -243;
+                }
+                /* vec @ (40,22) [world (40,14)]: angleVector2(60)/vectorAngle2 -> (64,110,51). */
+                if (at(40, 22, 2) < 61 || at(40, 22, 2) > 67 || at(40, 22, 1) < 107 || at(40, 22, 1) > 113 ||
+                    at(40, 22, 0) < 48 || at(40, 22, 0) > 54) {
+                    fb_win_scene_close(fx);
+                    return -244;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -240;
+            }
         }
         return 0;
     }

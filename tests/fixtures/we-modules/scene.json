@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "math", "solid": true, "origin": "10 18 0", "size": "4 4", "alpha": 1.0, "visible": true,
+      "color": { "value": "1 1 1", "script": "'use strict';\nimport * as WEMath from 'WEMath';\nexport let __workshopId = '1234567890';\nexport function update(value) {\n  const step = WEMath.smoothStep(0, 10, 2.5);\n  const mixed = WEMath.mix(0.2, 0.8, 0.25);\n  const deg = WEMath.deg2rad * 180 / Math.PI * 0.4 + WEMath.rad2deg * Math.PI / 180 * 0.2;\n  return [step, mixed, deg];\n}" } },
+    { "id": 2, "name": "color", "solid": true, "origin": "30 18 0", "size": "4 4", "alpha": 1.0, "visible": true,
+      "color": { "value": "1 1 1", "script": "'use strict';\nimport * as WEColor from 'WEColor';\nexport function update(value) {\n  const norm = WEColor.normalizeColor([255, 102, 0]);\n  const hsv = WEColor.rgb2hsv(norm);\n  const back = WEColor.hsv2rgb(hsv);\n  return [back[0], back[1], hsv[0] * 3];\n}" } },
+    { "id": 3, "name": "wrap", "solid": true, "origin": "50 18 0", "size": "4 4", "alpha": 1.0, "visible": true,
+      "color": { "value": "1 1 1", "script": "'use strict';\nimport * as WEColor from 'WEColor';\nexport function update(value) {\n  const back = WEColor.hsv2rgb([-0.25, 1.0, 1.0]);\n  const exp = WEColor.expandColor([0.2, 0.4, 0.6]);\n  return [back[0] * 0.4, back[2] * 0.8, exp[2] / 255 * 0.9];\n}" } },
+    { "id": 4, "name": "vec", "solid": true, "origin": "40 14 0", "size": "4 4", "alpha": 1.0, "visible": true,
+      "color": { "value": "1 1 1", "script": "'use strict';\nimport * as WEVector from 'WEVector';\nexport function update(value) {\n  const d = WEVector.angleVector2(60);\n  const ang = WEVector.vectorAngle2(d);\n  return [d[0] * 0.5, d[1] * 0.5, ang / 300];\n}" } }
+  ]
+}

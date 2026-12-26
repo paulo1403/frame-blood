@@ -65,6 +65,7 @@ export function update(value) {
 '@
 $es = ConvertTo-Json $eventScript -Compress
 $hoverScript = @'
+import * as WEMath from 'WEMath';
 let enter = 0;
 let leave = 0;
 let moves = 0;
@@ -80,7 +81,7 @@ export function cursorMove(event) {
 export function update(value) {
   shared.enters = enter;
   const e = shared.enters || 0;
-  return [e / 10, leave / 10, moves / 20];
+  return [WEMath.mix(0, 1, e / 10), leave / 10, moves / 20];
 }
 '@
 $hvs = ConvertTo-Json $hoverScript -Compress

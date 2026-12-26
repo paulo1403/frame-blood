@@ -267,9 +267,12 @@ deferred (`docs/linux-status.md`).
   `localStorage` (get/set/delete/clear, screen/global locations, 100 KB limit, per-project JSON
   file); fixture we-storage (-235..-239) incl. reopen persistence; shared write/read in we-input
   GPU-vs-CPU compare.
+- **M3.3g ES module imports WEMath/WEColor/WEVector (DONE, 0.47.0)**: import * as alias
+  from built-in modules, module functions/constants, export let top-level; fixture we-modules
+  (-240..-244); WEMath import in we-input hover GPU-vs-CPU compare.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
   user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
-  SceneScript (embedded QuickJS; full JS/closure semantics, modules/import,
+  SceneScript (embedded QuickJS; full JS/closure semantics, user/local module imports,
   scene-global scripts, engine.animate); puppet `.mdl`
   skinning; 3D models/lighting; audio reactivity (WASAPI loopback + FFT); MP4-in-TEX textures;
   real-scene validation corpus (20-30 Workshop scenes on the owner machine, log skipped
