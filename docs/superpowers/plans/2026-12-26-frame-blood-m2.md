@@ -60,6 +60,15 @@
 - [x] CI Ubuntu: `libx11-dev libxrandr-dev xvfb`, link `X11`/`Xrandr`, Xvfb smoke test (`timeout 3 ... live tests/fixtures/tiny.png`, expects 124).
 - [x] Pushed commit `bfdc9ca`; CI run `51959186531` green on ubuntu-latest + windows-latest.
 
+### Task 6: Windows video wallpapers (Media Foundation)
+
+**Files:** `c/win_video.h`, `c/win_video.cpp`, `c/win_desktop.cpp`, `win.blood`, `main.blood`, `cli.blood` (0.5.0), `package.blood`
+
+- [x] `FbVideo` decoder: `MFStartup`, `MFCreateSourceReaderFromURL` with `MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING`, RGB32 output, copy frames top-down BGRA with alpha 255, stride-sign handling, seek-to-0 restart for looping.
+- [x] Host: per-monitor `video_open`, `tick(handle, timeout_ms)` pacing by fps via QPC, presenting via existing `fb_dcomp_present`/GDI; cleanup in `fb_free_monitor`.
+- [x] CLI `video <file>`; tests for parse/help; version 0.5.0; link `mfplat`, `mfreadwrite`, `mfuuid`.
+- [x] Local verification with sample MP4 on two monitors (motion + loop + color order); docs; push; CI green.
+
 ### Task 4: Verify + docs + push
 
 - [x] Local: two-screen screenshot — secondary DISPLAY2 shows `01-horizon`, primary DISPLAY1 shows `02-peak`, icons visible; rotation confirmed with 2s interval.

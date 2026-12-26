@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "stb_image.h"
+#include "win_video.h"
 
 #define FB_MAX_MONITORS 8
 
@@ -49,6 +50,13 @@ typedef struct FbMonitor {
     int height;
     int has_image;
     FbDcomp *dcomp; /* non-NULL on the raised-desktop path */
+    /* video playback (Media Foundation) */
+    FbVideo *video;
+    unsigned char *frame; /* top-down BGRA, frame_w x frame_h */
+    int frame_w;
+    int frame_h;
+    double frame_period_ms;
+    double next_due_ms;
 } FbMonitor;
 
 typedef struct FbDesktop {
@@ -61,6 +69,13 @@ typedef struct FbDesktop {
 
 static const wchar_t *FB_CLASS = L"FrameBloodHost";
 static int fb_registered = 0;
+
+static double fb_now_ms(void) {
+    LARGE_INTEGER c, f;
+    QueryPerformanceCounter(&c);
+    QueryPerformanceFrequency(&f);
+    return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
+}
 
 static void fb_free_pixels(FbMonitor *h) {
     if (h->pixels) {
@@ -413,6 +428,14 @@ static FbMonitor *fb_create_monitor(FbDesktop *d, const RECT *mr) {
 
 static void fb_free_monitor(FbMonitor *m) {
     if (!m) return;
+    if (m->video) {
+        fb_video_close(m->video);
+        m->video = NULL;
+    }
+    if (m->frame) {
+        free(m->frame);
+        m->frame = NULL;
+    }
     if (m->dcomp) {
         fb_dcomp_cleanup(m->dcomp);
         m->dcomp = NULL;
@@ -537,6 +560,112 @@ extern "C" int32_t fb_win_desktop_pump(uint64_t handle, uint32_t timeout_ms) {
         }
         if (pass == 0) {
             MsgWaitForMultipleObjects(0, NULL, FALSE, timeout_ms, QS_ALLINPUT);
+        }
+    }
+    return 1;
+}
+
+/* ---------------- video playback (Media Foundation frames -> host) ---------------- */
+
+static void fb_present_video_frame(FbMonitor *m, const unsigned char *frame, int fw, int fh) {
+    FbMonitor tmp = *m; /* shallow copy: reuse scaling/present paths with the frame as image */
+    tmp.pixels = (unsigned char *)frame;
+    tmp.img_w = fw;
+    tmp.img_h = fh;
+    tmp.has_image = 1;
+    if (m->dcomp) {
+        fb_dcomp_present(&tmp);
+    } else {
+        HDC hdc = GetDC(m->hwnd);
+        fb_draw_gdi(&tmp, hdc);
+        ReleaseDC(m->hwnd, hdc);
+    }
+}
+
+extern "C" int32_t fb_win_desktop_video_open(uint64_t handle, uint32_t monitor_index,
+                                             const uint8_t *path, size_t path_len) {
+    FbDesktop *d = (FbDesktop *)(uintptr_t)handle;
+    if (!d || !path || monitor_index >= (uint32_t)d->count) return -1;
+    FbMonitor *m = d->mon[monitor_index];
+    char *cpath = (char *)malloc(path_len + 1);
+    if (!cpath) return -1;
+    memcpy(cpath, path, path_len);
+    cpath[path_len] = '\0';
+    FbVideo *v = NULL;
+    int rc = fb_video_open(&v, cpath);
+    free(cpath);
+    if (rc != 0 || !v) return rc != 0 ? rc : -30;
+    int w = fb_video_width(v);
+    int h = fb_video_height(v);
+    unsigned char *frame = (unsigned char *)malloc((size_t)w * (size_t)h * 4);
+    if (!frame) {
+        fb_video_close(v);
+        return -31;
+    }
+    if (m->video) fb_video_close(m->video);
+    if (m->frame) free(m->frame);
+    m->video = v;
+    m->frame = frame;
+    m->frame_w = w;
+    m->frame_h = h;
+    double fps = fb_video_fps(v);
+    if (fps < 1.0) fps = 30.0;
+    m->frame_period_ms = 1000.0 / fps;
+    m->next_due_ms = fb_now_ms();
+    return 0;
+}
+
+/* One event-loop + video-present step. Returns 0 when the host should exit, 1 otherwise. */
+extern "C" int32_t fb_win_desktop_tick(uint64_t handle, uint32_t timeout_ms) {
+    FbDesktop *d = (FbDesktop *)(uintptr_t)handle;
+    if (!d) return 0;
+    MSG msg;
+    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+        if (msg.message == WM_QUIT) return 0;
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    double now = fb_now_ms();
+    double wait = (double)timeout_ms;
+    int any_video = 0;
+    for (int i = 0; i < d->count; i++) {
+        FbMonitor *m = d->mon[i];
+        if (!m->video) continue;
+        any_video = 1;
+        double due = m->next_due_ms - now;
+        if (due < wait) wait = due;
+    }
+    if (!any_video) return 1;
+    if (wait < 0) wait = 0;
+    if (wait > (double)timeout_ms) wait = (double)timeout_ms;
+    if (wait > 0) {
+        MsgWaitForMultipleObjects(0, NULL, FALSE, (DWORD)(wait + 0.5), QS_ALLINPUT);
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) return 0;
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    for (int i = 0; i < d->count; i++) {
+        FbMonitor *m = d->mon[i];
+        if (!m->video) continue;
+        int guard = 0;
+        while (fb_now_ms() >= m->next_due_ms && guard < 3) {
+            int r = fb_video_read_frame(m->video, m->frame);
+            if (r < 0) {
+                fprintf(stderr, "frame-blood: video decode error (%d)\n", r);
+                return 0;
+            }
+            if (r == 1) {
+                fb_video_restart(m->video);
+                m->next_due_ms = fb_now_ms();
+                break;
+            }
+            fb_present_video_frame(m, m->frame, m->frame_w, m->frame_h);
+            m->next_due_ms += m->frame_period_ms;
+            double t = fb_now_ms();
+            if (m->next_due_ms < t) m->next_due_ms = t + m->frame_period_ms;
+            guard += 1;
         }
     }
     return 1;

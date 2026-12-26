@@ -72,6 +72,12 @@ Every invocation must exit zero; otherwise the error names the program and its s
   - Classic layout (Win10 / Win11 ≤ 23H2): GDI child of the top-level `WorkerW` behind `SHELLDLL_DefView`.
   - `0x052C` is sent to `Progman` with `(0xD, 1)` and `(0, 0)` to make Explorer rebuild the wallpaper layer.
   - Pixel convention: decode RGBA → premultiplied BGRA for both DIB and swapchain; cover crop centered.
+- **Windows video wallpapers (`video <file>`, `c/win_video.cpp`)**:
+  - `fb_video_open`: Media Foundation `MFCreateSourceReaderFromURL` with `MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING=TRUE`, selects first video stream, negotiates `MFVideoFormat_RGB32`, reads frame size/stride/fps from the current media type.
+  - `fb_video_read_frame`: first video stream samples → contiguous buffer → copies rows to top-down BGRA (handles negative or positive stride from MF), forces alpha 255. `fb_video_restart` seeks to 0 on EOF for looping.
+  - Host: `fb_win_desktop_video_open(handle, monitor, path)` opens one decoder per monitor; `fb_win_desktop_tick(handle, timeout_ms)` pumps messages, sleeps until the earliest frame deadline, paces frames by `fps` (`frame_period_ms` via QueryPerformanceCounter), and presents through the same DirectComposition swapchain (or GDI for classic).
+  - CLI: `frame-blood video <file>`; Windows-only (Linux prints pending mpv/GStreamer).
+  - Verified locally with Big Buck Bunny 360p MP4: motion, colors (BGR order correct), icons above video, both monitors, loop past 10s, no decode errors. Link libs added: `mfplat`, `mfreadwrite`, `mfuuid`.
 - **Linux X11 live host (`c/linux_desktop.cpp`, Linux only)**:
   - One override-redirect window per XRandR monitor (`XRRGetMonitors`, fallback single root-size monitor), `_NET_WM_WINDOW_TYPE_DESKTOP`, lowered; image cover-scaled bilinearly into `XImage` pixels packed from the visual's RGB masks, put into a `Pixmap` set as window background (repaints on Expose).
   - FFI: `fb_linux_desktop_create/count/present/pump/destroy`; Blood wrappers in `linux_host.blood` (namespace `frame_blood.linux_host`, service `Desktop`, `@target(os: "linux")`).

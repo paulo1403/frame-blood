@@ -16,6 +16,7 @@ fn doctor() -> u8 needs { std.sys.Stdio, std.sys.Env } {
         out.push("os: windows\n")
         out.push("backend: SystemParametersInfoW (static images)\n")
         out.push("live: one WorkerW/DirectComposition host window per monitor (M1/M2)\n")
+        out.push("video: Media Foundation video wallpapers via the same host (M2)\n")
     } else if std.os.target() is .Linux {
         let desktop = std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? ""
         let session = std.sys.Env.var("XDG_SESSION_TYPE") ?? ""
@@ -209,6 +210,39 @@ fn run_live(raw_path: str, every_secs: u64, shuffle: bool) -> u8 needs { std.sys
     }
 }
 
+fn run_video(raw_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, frame_blood.win.Desktop } {
+    if std.os.target() is .Windows {
+        let exists = std.sys.Fs.exists(raw_path) ?? false
+        if !exists {
+            std.sys.Stdio.eprintln("frame-blood: video not found: $raw_path")
+            return 1
+        }
+        let path = std.path.resolve(raw_path) ?? raw_path
+        let host = frame_blood.win.live_create()
+        if host == 0 {
+            std.sys.Stdio.eprintln("frame-blood: could not attach a window behind the desktop icons")
+            return 1
+        }
+        let monitors = frame_blood.win.live_count(host)
+        let m: u64 = 0
+        while m < monitors {
+            let rc = frame_blood.win.video_open(host, m.to_u32(), path)
+            if rc != 0 {
+                std.sys.Stdio.eprintln("frame-blood: could not open video '$path' on monitor ${m + 1} (error $rc)")
+                frame_blood.win.live_destroy(host)
+                return 1
+            }
+            m += 1
+        }
+        while frame_blood.win.tick(host, 16) != 0 { }
+        frame_blood.win.live_destroy(host)
+        0
+    } else {
+        std.sys.Stdio.eprintln("frame-blood: video wallpapers are Windows-only for now (Linux pending mpv/GStreamer); use 'apply' or 'live' on Linux")
+        1
+    }
+}
+
 fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, frame_blood.win.User32, frame_blood.win.Desktop, frame_blood.linux_host.Desktop } {
     match frame_blood.cli.parse(args) {
         .Help => write_line(frame_blood.cli.help_text())
@@ -216,6 +250,7 @@ fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs
         .Doctor => doctor()
         .Apply { path } => apply_wallpaper(path)
         .Live { path, every_secs, shuffle } => run_live(path, every_secs, shuffle)
+        .Video { path } => run_video(path)
         .Unknown { arg } => {
             std.sys.Stdio.eprintln("frame-blood: unknown command or missing argument: $arg")
             let _ = write_line(frame_blood.cli.help_text())

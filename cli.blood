@@ -1,7 +1,7 @@
 /// Command-line parsing for frame-blood. Pure functions, testable in the VM.
 namespace frame_blood.cli
 
-pub const VERSION: str = "0.4.0"
+pub const VERSION: str = "0.5.0"
 
 pub enum Command {
     Help
@@ -9,6 +9,7 @@ pub enum Command {
     Doctor
     Apply { path: str }
     Live { path: str, every_secs: u64, shuffle: bool }
+    Video { path: str }
     Unknown { arg: str }
 }
 
@@ -19,6 +20,7 @@ pub fn parse(args: Vec<str>) -> Command {
     if first == "--version" || first == "-V" || first == "version" { return .Version }
     if first == "doctor" { return .Doctor }
     if first == "apply" && args.len() >= 2 { return .Apply { path: args[1].clone() } }
+    if first == "video" && args.len() >= 2 { return .Video { path: args[1].clone() } }
     if first == "live" && args.len() >= 2 {
         let path = args[1].clone()
         let every: u64 = 0
@@ -45,11 +47,11 @@ pub fn parse(args: Vec<str>) -> Command {
 }
 
 pub fn version_text() -> str {
-    "frame-blood 0.4.0\n"
+    "frame-blood 0.5.0\n"
 }
 
 pub fn help_text() -> str {
-    "frame-blood 0.4.0 - experimental live wallpaper engine in Blood\n\nUsage:\n  frame-blood --help                    Show this help\n  frame-blood --version                 Show the version\n  frame-blood doctor                    Show the detected platform and backend\n  frame-blood apply <image>             Set a static wallpaper image\n  frame-blood live <image|folder> [--every SECONDS] [--shuffle]\n                                        Show behind desktop icons until Ctrl+C (Windows; Linux X11)\n\nM0: static images on Windows (SystemParametersInfoW) and Linux (GNOME, KDE, Sway, X11/feh).\nM1: live host window behind desktop icons on Windows.\nM2: folder playlists in live mode (--every, --shuffle), multi-monitor, Linux X11 host.\n"
+    "frame-blood 0.5.0 - experimental live wallpaper engine in Blood\n\nUsage:\n  frame-blood --help                    Show this help\n  frame-blood --version                 Show the version\n  frame-blood doctor                    Show the detected platform and backend\n  frame-blood apply <image>             Set a static wallpaper image\n  frame-blood live <image|folder> [--every SECONDS] [--shuffle]\n                                        Show behind desktop icons until Ctrl+C (Windows; Linux X11)\n  frame-blood video <file>              Play a looping video behind desktop icons (Windows, M2)\n\nM0: static images on Windows (SystemParametersInfoW) and Linux (GNOME, KDE, Sway, X11/feh).\nM1: live host window behind desktop icons on Windows.\nM2: folder playlists, multi-monitor, Linux X11 host, video wallpapers (Windows via Media Foundation).\n"
 }
 
 test "no arguments shows help" {
@@ -68,6 +70,14 @@ test "apply takes the image path" {
 
 test "apply without path is unknown" {
     assert parse(["apply"]) is .Unknown { arg: "apply" }
+}
+
+test "video takes the file path" {
+    assert parse(["video", "clip.mp4"]) is .Video { path: "clip.mp4" }
+}
+
+test "video without path is unknown" {
+    assert parse(["video"]) is .Unknown { arg: "video" }
 }
 
 test "live takes the image path" {
@@ -95,11 +105,11 @@ test "doctor is doctor" {
     assert parse(["doctor"]) is .Doctor
 }
 
-test "help mentions apply, live and options" {
+test "help mentions apply, live, video and options" {
     assert help_text().contains("apply <image>")
     assert help_text().contains("live <image|folder>")
+    assert help_text().contains("video <file>")
     assert help_text().contains("--every")
     assert help_text().contains("--shuffle")
-    assert help_text().contains("0.4.0")
+    assert help_text().contains("0.5.0")
 }
-
