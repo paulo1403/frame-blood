@@ -24,6 +24,8 @@ pub extern service Desktop {
     @target(os: "windows")
     fn fb_win_desktop_video_open(handle: u64, monitor: u32, path: [u8], volume: u32) -> i32 = "fb_win_desktop_video_open";
     @target(os: "windows")
+    fn fb_win_desktop_scene_show(handle: u64, monitor: u32, dir: [u8]) -> i32 = "fb_win_desktop_scene_show";
+    @target(os: "windows")
     fn fb_win_desktop_tick(handle: u64, timeout_ms: u32) -> i32 = "fb_win_desktop_tick";
     @target(os: "windows")
     fn fb_win_desktop_destroy(handle: u64) = "fb_win_desktop_destroy";
@@ -61,6 +63,11 @@ pub fn live_count(handle: u64) -> u64 needs { frame_blood.win.Desktop } {
 /// Decodes and paints `path` on `monitor` (0-based). Returns 0 on success.
 pub fn live_present(handle: u64, monitor: u32, path: str) -> i32 needs { frame_blood.win.Desktop } {
     if std.os.target() is .Windows { Desktop.fb_win_desktop_present(handle, monitor, path) } else { -1 }
+}
+
+/// Renders a static Wallpaper Engine scene project on `monitor` (0-based). Returns 0 on success.
+pub fn scene_show(handle: u64, monitor: u32, path: str) -> i32 needs { frame_blood.win.Desktop } {
+    if std.os.target() is .Windows { Desktop.fb_win_desktop_scene_show(handle, monitor, path) } else { -1 }
 }
 
 /// Pumps window messages for up to `timeout_ms`. Returns 0 when the host should exit.

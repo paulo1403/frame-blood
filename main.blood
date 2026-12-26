@@ -17,6 +17,7 @@ fn doctor() -> u8 needs { std.sys.Stdio, std.sys.Env } {
         out.push("backend: SystemParametersInfoW (static images)\n")
         out.push("live: one WorkerW/DirectComposition host window per monitor (M1/M2)\n")
         out.push("video: Media Foundation video wallpapers via the same host (M2)\n")
+        out.push("scene: static Wallpaper Engine scenes rendered by the host (M3.0)\n")
     } else if std.os.target() is .Linux {
         let desktop = std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? ""
         let session = std.sys.Env.var("XDG_SESSION_TYPE") ?? ""
@@ -221,7 +222,9 @@ fn run_live(raw_path: str, every_secs: u64, shuffle: bool, volume: u64) -> u8 ne
         return 1
     }
     let paths = if is_dir {
-        if frame_blood.we.load_project(path).is_some() {
+        let project = frame_blood.we.load_project(path)
+        if project is .Some(p) {
+            if p.kind is .Scene { return run_scene(path) }
             return run_video(path, volume)
         }
         if every_secs == 0 {
@@ -297,7 +300,7 @@ fn run_video(raw_path: str, volume: u64) -> u8 needs { std.sys.Fs, std.sys.Env, 
                             }
                         }
                     } else {
-                        std.sys.Stdio.eprintln("frame-blood: Wallpaper Engine ${frame_blood.we.kind_name(p.kind)} projects are not supported yet (M3); only video projects are supported")
+                        std.sys.Stdio.eprintln("frame-blood: Wallpaper Engine ${frame_blood.we.kind_name(p.kind)} projects are not video projects (use 'scene' for scene projects; other kinds are unsupported)")
                         return 1
                     }
                 }
@@ -364,6 +367,66 @@ fn run_video_resume() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, fram
     }
 }
 
+fn run_scene(raw_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, frame_blood.win.Desktop } {
+    if std.os.target() is .Windows {
+        let exists = std.sys.Fs.exists(raw_path) ?? false
+        if !exists {
+            std.sys.Stdio.eprintln("frame-blood: scene project not found: $raw_path")
+            return 1
+        }
+        let resolved = std.path.resolve(raw_path) ?? raw_path
+        let stat = try { std.sys.Fs.lstat(resolved)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("frame-blood: cannot read '$resolved'")
+                return 1
+            }
+        }
+        if !(stat.kind is .Dir) {
+            std.sys.Stdio.eprintln("frame-blood: scene project is not a directory: $resolved")
+            return 1
+        }
+        let project = match frame_blood.we.load_project(resolved) {
+            .Some(p) => p,
+            .None => {
+                std.sys.Stdio.eprintln("frame-blood: not a Wallpaper Engine project (missing or invalid project.json): $resolved")
+                return 1
+            }
+        }
+        if !(project.kind is .Scene) {
+            std.sys.Stdio.eprintln("frame-blood: Wallpaper Engine ${frame_blood.we.kind_name(project.kind)} project is not a scene: $resolved")
+            return 1
+        }
+        let host = frame_blood.win.live_create()
+        if host == 0 {
+            std.sys.Stdio.eprintln("frame-blood: could not attach a window behind the desktop icons")
+            return 1
+        }
+        let monitors = frame_blood.win.live_count(host)
+        let m: u64 = 0
+        while m < monitors {
+            let rc = frame_blood.win.scene_show(host, m.to_u32(), resolved)
+            if rc != 0 {
+                std.sys.Stdio.eprintln("frame-blood: could not show scene '$resolved' on monitor ${m + 1} (error $rc)")
+                frame_blood.win.live_destroy(host)
+                return 1
+            }
+            m += 1
+        }
+        while frame_blood.win.tick(host, 200) != 0 {
+            let action = frame_blood.win.poll_action(host)
+            if action == 3 {
+                frame_blood.win.live_destroy(host)
+                return 0
+            }
+        }
+        frame_blood.win.live_destroy(host)
+        0
+    } else {
+        std.sys.Stdio.eprintln("frame-blood: scene projects are Windows-only for now")
+        1
+    }
+}
+
 fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, frame_blood.win.User32, frame_blood.win.Desktop, frame_blood.linux_host.Desktop } {
     match frame_blood.cli.parse(args) {
         .Help => write_line(frame_blood.cli.help_text())
@@ -374,6 +437,7 @@ fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs
         .Resume => run_resume()
         .Video { path, volume } => run_video(path, volume)
         .ResumeVideo => run_video_resume()
+        .Scene { path } => run_scene(path)
         .Unknown { arg } => {
             std.sys.Stdio.eprintln("frame-blood: unknown command or missing argument: $arg")
             let _ = write_line(frame_blood.cli.help_text())
