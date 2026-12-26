@@ -251,10 +251,14 @@ deferred (`docs/linux-status.md`).
   vec-like array `value.x/.y/.z/.w` reads/writes; `fb_scene_set_view` maps screen cursor to
   world in compose + GPU draw; host feeds cursor/left button via `fb_win_scene_set_input`;
   fixture we-input (-203..-208) + GPU-vs-CPU compare on we-input.
+- **M3.3c SceneScript lifecycle events + module state (DONE, 0.43.0)**: multi-function scripts
+  (top-level + update/init/applyUserProperties), persistent ScriptRuntime globals, locals per
+  call, event argument object with hasOwnProperty, console.log no-op; fixture we-events
+  (-209..-212) and we-input events layer in GPU-vs-CPU compare.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
   user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
-  SceneScript (embedded QuickJS; full language, init/applyUserProperties/cursor events,
-  timers, localStorage, scene-global scripts); puppet `.mdl`
+  SceneScript (embedded QuickJS; full language/closures, timers setTimeout/setInterval,
+  cursor events, localStorage/shared, modules, scene-global scripts); puppet `.mdl`
   skinning; 3D models/lighting; audio reactivity (WASAPI loopback + FFT); MP4-in-TEX textures;
   real-scene validation corpus (20-30 Workshop scenes on the owner machine, log skipped
   features).

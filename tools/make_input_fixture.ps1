@@ -30,6 +30,28 @@ export function update(value) {
 '@
 $fs = ConvertTo-Json $followScript -Compress
 $ss = ConvertTo-Json $screenScript -Compress
+$eventScript = @'
+let x = 0;
+let y = 0;
+function init() {
+  x = engine.userProperties.px;
+  y = engine.userProperties.py;
+}
+export function applyUserProperties(changedUserProperties) {
+  if (changedUserProperties.hasOwnProperty('px')) {
+    x = changedUserProperties.px;
+  }
+  if (changedUserProperties.hasOwnProperty('py')) {
+    y = changedUserProperties.py;
+  }
+}
+export function update(value) {
+  value.x = x;
+  value.y = y;
+  return value;
+}
+'@
+$es = ConvertTo-Json $eventScript -Compress
 $scene = @"
 {
   "version": 1,
@@ -42,11 +64,13 @@ $scene = @"
     { "id": 1, "name": "follower", "solid": true, "size": "4 4", "color": "1 0 0", "alpha": 1.0, "visible": true,
       "origin": { "value": "10 10 0", "script": $fs } },
     { "id": 2, "name": "screen", "solid": true, "size": "4 4", "color": "0 1 0", "alpha": 1.0, "visible": true,
-      "origin": { "value": "6 31 0", "script": $ss } }
+      "origin": { "value": "6 31 0", "script": $ss } },
+    { "id": 3, "name": "events", "solid": true, "size": "4 4", "color": "0 0 1", "alpha": 1.0, "visible": true,
+      "origin": { "value": "56 8 0", "script": $es } }
   ]
 }
 "@
-$projectJson = '{ "type": "scene", "file": "scene.json", "title": "frame-blood synthetic SceneScript input fixture" }'
+$projectJson = '{ "type": "scene", "file": "scene.json", "title": "frame-blood synthetic SceneScript input fixture", "general": { "properties": { "px": { "value": 56 }, "py": { "value": 8 } } } }'
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 function Write-File([string]$rel, [byte[]]$bytes) {
     $full = Join-Path $OutDir $rel

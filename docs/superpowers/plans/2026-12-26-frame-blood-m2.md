@@ -210,6 +210,13 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 44: M3.3c SceneScript lifecycle events + module state (0.43.0)
+
+- [x] Multi-function extraction (top-level tokens + update/init/applyUserProperties), ScriptRuntime persistent globals, local/module scope in JsInterp.
+- [x] init + applyUserProperties(changedUserProperties) one-shot lifecycle, changedProperties.hasOwnProperty/property lookup, console.log no-op.
+- [x] Fixture tools/make_events_fixture.ps1 + tests/fixtures/we-events selftest -209..-212; events layer in we-input for GPU-vs-CPU pixel assertion.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smoke; docs+version 0.43.0; commit+push+CI.
+
 ### Task 43: M3.3b SceneScript cursor input + engine.screenResolution (0.42.0)
 
 - [x] input global (cursorScreenPosition/cursorWorldPosition/cursorLeftDown), engine.screenResolution, vec-like value.x/.y/.z/.w read/write.

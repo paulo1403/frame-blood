@@ -1799,8 +1799,18 @@ struct ScriptPropBinding {
     ScriptValue value;
     std::string user; /* optional project user-property key (overrides value at run time) */
 };
+/* M3.3c: persistent per-script module state (top-level globals + one-shot lifecycle events). */
+struct ScriptRuntime {
+    std::map<std::string, ScriptValue> globals;
+    bool loaded = false;         /* top-level module statements executed */
+    bool init_done = false;      /* init() executed */
+    bool apply_user_done = false; /* applyUserProperties() executed with all user properties */
+    bool failed = false;         /* a lifecycle/update error disabled this script */
+};
+
 struct PropScript {
     std::shared_ptr<ScriptProgram> prog;
+    std::shared_ptr<ScriptRuntime> rt; /* M3.3c persistent module state */
     std::vector<ScriptPropBinding> props;
     bool has() const { return prog != nullptr; }
 };
@@ -2629,9 +2639,17 @@ struct JsTok {
     std::string s;
 };
 
+struct ScriptFn {
+    std::vector<JsTok> body; /* tokens inside { ... } followed by End */
+    std::vector<std::string> params;
+};
 struct ScriptProgram {
-    std::vector<JsTok> body;
+    std::vector<JsTok> body; /* update() body (legacy field used by fb_script_eval) */
     int nparams = 1;
+    std::vector<JsTok> top; /* M3.3c: top-level module statements outside functions */
+    ScriptFn init;          /* export function init() */
+    ScriptFn apply_user;    /* export function applyUserProperties(props) */
+    std::string apply_param;
 };
 
 static bool fb_js_tokenize(const std::string &src, std::vector<JsTok> &out, std::string &err) {
@@ -2760,54 +2778,94 @@ static bool fb_js_tokenize(const std::string &src, std::vector<JsTok> &out, std:
     return true;
 }
 
+/* M3.3c: scans a script into top-level module statements and named event functions
+ * (update, init, applyUserProperties). Other functions are parsed over but not callable. */
 static bool fb_js_extract_update(const std::vector<JsTok> &all, ScriptProgram &out, std::string &err) {
-    for (size_t i = 0; i + 1 < all.size(); i++) {
-        if (all[i].kind == JsTok::Id && all[i].s == "function" && all[i + 1].kind == JsTok::Id &&
-            all[i + 1].s == "update") {
+    std::vector<JsTok> top;
+    bool have_any = false;
+    size_t i = 0;
+    while (i < all.size() && all[i].kind != JsTok::End) {
+        if (all[i].kind == JsTok::Id && all[i].s == "export" && i + 1 < all.size() &&
+            all[i + 1].kind == JsTok::Id && all[i + 1].s == "function") {
+            i++;
+            continue;
+        }
+        if (all[i].kind == JsTok::Id && all[i].s == "function") {
+            if (i + 1 >= all.size() || all[i + 1].kind != JsTok::Id) {
+                err = "malformed function";
+                return false;
+            }
+            const std::string fname = all[i + 1].s;
             size_t j = i + 2;
             if (j >= all.size() || all[j].kind != JsTok::Sym || all[j].s != "(") {
-                err = "malformed update parameters";
+                err = "malformed " + fname + " parameters";
                 return false;
             }
             j++;
-            int params = 0;
+            ScriptFn fn;
             while (j < all.size() && all[j].kind != JsTok::End &&
                    !(all[j].kind == JsTok::Sym && all[j].s == ")")) {
-                if (all[j].kind == JsTok::Id) params++;
+                if (all[j].kind == JsTok::Id) fn.params.push_back(all[j].s);
                 j++;
             }
             if (j >= all.size() || all[j].kind == JsTok::End) {
-                err = "unterminated update parameters";
+                err = "unterminated " + fname + " parameters";
                 return false;
             }
             j++; /* ) */
             if (j >= all.size() || all[j].kind != JsTok::Sym || all[j].s != "{") {
-                err = "update has no body";
+                err = fname + " has no body";
                 return false;
             }
             int depth = 0;
             size_t start = j + 1;
+            bool closed = false;
             for (size_t k = j; k < all.size(); k++) {
                 if (all[k].kind != JsTok::Sym) continue;
                 if (all[k].s == "{") depth++;
                 else if (all[k].s == "}") {
                     depth--;
                     if (depth == 0) {
-                        out.nparams = std::max(1, params);
-                        out.body.assign(all.begin() + (ptrdiff_t)start, all.begin() + (ptrdiff_t)k);
+                        fn.body.assign(all.begin() + (ptrdiff_t)start, all.begin() + (ptrdiff_t)k);
                         JsTok e;
                         e.kind = JsTok::End;
-                        out.body.push_back(e);
-                        return true;
+                        fn.body.push_back(e);
+                        i = k + 1;
+                        closed = true;
+                        break;
                     }
                 }
             }
-            err = "unterminated update body";
-            return false;
+            if (!closed) {
+                err = "unterminated " + fname + " body";
+                return false;
+            }
+            if (fname == "update") {
+                out.body = fn.body;
+                out.nparams = std::max(1, (int)fn.params.size());
+                have_any = true;
+            } else if (fname == "init") {
+                out.init = std::move(fn);
+                have_any = true;
+            } else if (fname == "applyUserProperties") {
+                out.apply_param = fn.params.empty() ? "changedUserProperties" : fn.params[0];
+                out.apply_user = std::move(fn);
+                have_any = true;
+            }
+            continue;
         }
+        top.push_back(all[i]);
+        i++;
     }
-    err = "no update() function";
-    return false;
+    JsTok e;
+    e.kind = JsTok::End;
+    top.push_back(e);
+    out.top = std::move(top);
+    if (!have_any) {
+        err = "no update() function";
+        return false;
+    }
+    return true;
 }
 
 static ScriptValue fb_js_from_json(const Json *v) {
@@ -2837,6 +2895,7 @@ static const Json *fb_prop_script_src(const Json *prop) {
 static bool fb_compile_script(const Json *prop, const std::string &label, const char *propname, PropScript &out,
                               Diag &diag) {
     out.prog.reset();
+    out.rt.reset();
     out.props.clear();
     const Json *src = fb_prop_script_src(prop);
     if (!src) return false;
@@ -2868,6 +2927,7 @@ static bool fb_compile_script(const Json *prop, const std::string &label, const 
         }
     }
     out.prog = prog;
+    out.rt = std::make_shared<ScriptRuntime>();
     return true;
 }
 
@@ -2934,6 +2994,8 @@ struct JsInterp {
     const std::vector<JsTok> *toks = nullptr;
     size_t pos = 0;
     std::map<std::string, ScriptValue> vars;
+    std::map<std::string, ScriptValue> *globals = nullptr; /* M3.3c persistent module variables */
+    bool module_scope = false;                             /* top-level run: declarations go to globals */
     const ScriptCtx *ctx = nullptr;
     double now = 0.0;
     int steps = 0;
@@ -3017,7 +3079,23 @@ struct JsInterp {
     }
     ScriptValue get_var(const std::string &name) const {
         auto it = vars.find(name);
-        return it == vars.end() ? ScriptValue() : it->second;
+        if (it != vars.end()) return it->second;
+        if (globals) {
+            auto g = globals->find(name);
+            if (g != globals->end()) return g->second;
+        }
+        return ScriptValue();
+    }
+    /* M3.3c: mutable binding lookup (local -> persistent module global -> new local). */
+    ScriptValue *slot(const std::string &name) {
+        if (module_scope && globals) return &(*globals)[name];
+        auto it = vars.find(name);
+        if (it != vars.end()) return &it->second;
+        if (globals) {
+            auto g = globals->find(name);
+            if (g != globals->end()) return &g->second;
+        }
+        return &vars[name];
     }
     ScriptValue binary(const std::string &op, const ScriptValue &a, const ScriptValue &b) {
         if (op == "+") {
@@ -3090,6 +3168,32 @@ struct JsInterp {
 
     ScriptValue call_builtin(const std::string &obj, const std::string &fn, std::vector<ScriptValue> &args) {
         auto arg = [&](size_t i) { return i < args.size() ? to_num(args[i]) : std::nan(""); };
+        if (obj == "changedProperties") {
+            /* M3.3c: applyUserProperties(changedUserProperties) event argument object. */
+            if (fn == "hasOwnProperty") {
+                bool has = false;
+                if (!args.empty() && ctx && ctx->user) has = ctx->user->find(to_str(args[0])) != ctx->user->end();
+                return ScriptValue::boolean(has);
+            }
+            fail("unsupported changedUserProperties." + fn);
+            return ScriptValue();
+        }
+        if (obj == "console") {
+            /* M3.3c: console.log/warn/error are no-ops unless FB_SCRIPT_DEBUG is set. */
+            if (fn == "log" || fn == "warn" || fn == "error") {
+                if (std::getenv("FB_SCRIPT_DEBUG")) {
+                    std::string msg;
+                    for (size_t i = 0; i < args.size(); i++) {
+                        if (i) msg += " ";
+                        msg += to_str(args[i]);
+                    }
+                    std::fprintf(stderr, "console.%s: %s\n", fn.c_str(), msg.c_str());
+                }
+                return ScriptValue();
+            }
+            fail("unsupported console." + fn);
+            return ScriptValue();
+        }
         if (obj == "Math") {
             double a = arg(0);
             if (fn == "abs") return ScriptValue::number(std::fabs(a));
@@ -3362,6 +3466,11 @@ struct JsInterp {
             fail("unsupported audio." + prop);
             return ScriptValue();
         }
+        if (obj == "changedProperties") {
+            /* M3.3c: property lookup on the applyUserProperties event argument object. */
+            if (!ctx) return ScriptValue();
+            return lookup_map(ctx->user, prop);
+        }
         if (obj == "thisLayer" || obj == "thisScene" || obj == "userProperties") {
             if (prop == "userProperties") return ScriptValue::builtin("userProperties");
             if (!ctx) return ScriptValue();
@@ -3476,7 +3585,8 @@ struct JsInterp {
                 return name == "NaN" ? ScriptValue::number(std::nan("")) : ScriptValue();
             }
             if (name == "Math" || name == "engine" || name == "WEMath" || name == "thisLayer" ||
-                name == "thisScene" || name == "userProperties" || name == "audio" || name == "input") {
+                name == "thisScene" || name == "userProperties" || name == "audio" || name == "input" ||
+                name == "console") {
                 pos++;
                 return ScriptValue::builtin(name);
             }
@@ -3524,7 +3634,7 @@ struct JsInterp {
             bool inc = peek().s == "++";
             pos += 2;
             double old = to_num(get_var(name));
-            vars[name] = ScriptValue::number(old + (inc ? 1.0 : -1.0));
+            *slot(name) = ScriptValue::number(old + (inc ? 1.0 : -1.0));
             return ScriptValue::number(old);
         }
         ScriptValue base = primary();
@@ -3565,6 +3675,7 @@ struct JsInterp {
                 double iv = to_num(idx);
                 if (base.type == ScriptValue::Builtin && idx.type == ScriptValue::Str) {
                     if (base.s == "userProperties") base = lookup_map(ctx ? ctx->user : nullptr, idx.s);
+                    else if (base.s == "changedProperties") base = lookup_map(ctx ? ctx->user : nullptr, idx.s);
                     else if (base.s == "thisLayer") base = lookup_map(ctx ? ctx->layer : nullptr, idx.s);
                     else if (base.s == "thisScene") base = lookup_map(ctx ? ctx->scene : nullptr, idx.s);
                     else if (base.s == "audio") {
@@ -3613,7 +3724,7 @@ struct JsInterp {
                 std::string name = cur().s;
                 pos++;
                 double v = to_num(get_var(name)) + (inc ? 1.0 : -1.0);
-                vars[name] = ScriptValue::number(v);
+                *slot(name) = ScriptValue::number(v);
                 return ScriptValue::number(v);
             }
             fail("++/-- needs a variable");
@@ -3710,7 +3821,7 @@ struct JsInterp {
                 const size_t ai = prop == "x" ? 0 : prop == "y" ? 1 : prop == "z" ? 2 : 3;
                 if (base.arr.size() <= ai) base.arr.resize(ai + 1);
                 base.arr[ai] = rhs;
-                vars[objname] = base;
+                *slot(objname) = base;
             } else {
                 set_builtin_prop(base, prop, rhs);
             }
@@ -3724,12 +3835,12 @@ struct JsInterp {
             pos += 2;
             ScriptValue rhs = assignment();
             if (op == "=") {
-                vars[name] = rhs;
+                *slot(name) = rhs;
                 return rhs;
             }
             ScriptValue old = get_var(name);
             ScriptValue out = binary(op.substr(0, 1), old, rhs);
-            vars[name] = out;
+            *slot(name) = out;
             return out;
         }
         return ternary();
@@ -3784,11 +3895,12 @@ struct JsInterp {
             }
             std::string name = cur().s;
             pos++;
+            ScriptValue *sl = slot(name);
             if (eat_sym("=")) {
                 ScriptValue v = assignment();
-                vars[name] = v;
+                *sl = v;
             } else {
-                vars[name] = ScriptValue();
+                *sl = ScriptValue();
             }
             if (eat_sym(",")) continue;
             expect_sym(";");
@@ -3964,28 +4076,19 @@ struct JsInterp {
     }
 };
 
-static bool fb_script_eval(const PropScript &ps, const ScriptValue &arg, double now, ScriptValue &out,
-                            const ScriptCtx *ctx = nullptr) {
-    if (!ps.prog) return false;
+/* M3.3c: executes one script body with fresh locals seeded by `seed` and the persistent module
+ * globals from ps.rt. `module_scope` routes top-level declarations into the globals map. */
+static bool fb_js_run_body(const PropScript &ps, const std::vector<JsTok> &toks, double now, const ScriptCtx *ctx,
+                           std::map<std::string, ScriptValue> seed, bool module_scope, bool require_return,
+                           ScriptValue &ret) {
+    if (!ps.rt || toks.empty()) return false;
     JsInterp in;
-    in.toks = &ps.prog->body;
+    in.toks = &toks;
     in.now = now;
     in.ctx = ctx;
-    in.vars["value"] = arg;
-    if (ctx && ctx->user) {
-        for (const auto &kv : *ctx->user) in.vars[kv.first] = kv.second;
-    }
-    for (const auto &p : ps.props) {
-        if (!p.user.empty() && ctx && ctx->user) {
-            auto it = ctx->user->find(p.user);
-            if (it != ctx->user->end()) {
-                in.vars[p.name] = it->second;
-                continue;
-            }
-        }
-        in.vars[p.name] = p.value;
-    }
-    ScriptValue ret;
+    in.globals = &ps.rt->globals;
+    in.module_scope = module_scope;
+    in.vars = std::move(seed);
     JsInterp::Flow flow = JsInterp::FlNormal;
     while (!in.failed && in.cur().kind != JsTok::End) {
         flow = in.exec_stmt(ret);
@@ -3996,8 +4099,63 @@ static bool fb_script_eval(const PropScript &ps, const ScriptValue &arg, double 
         if (std::getenv("FB_SCRIPT_DEBUG")) std::fprintf(stderr, "script error: %s\n", in.err.c_str());
         return false;
     }
-    if (in.failed || flow == JsInterp::FlBreak || flow == JsInterp::FlContinue) return false;
-    if (flow != JsInterp::FlReturn) return false;
+    if (flow == JsInterp::FlBreak || flow == JsInterp::FlContinue) return false;
+    if (require_return && flow != JsInterp::FlReturn) return false;
+    return true;
+}
+
+static bool fb_script_eval(const PropScript &ps, const ScriptValue &arg, double now, ScriptValue &out,
+                            const ScriptCtx *ctx = nullptr) {
+    if (!ps.prog || !ps.rt) return false;
+    ScriptRuntime &rt = *ps.rt;
+    if (rt.failed) return false;
+    ScriptValue dummy;
+    /* One-shot lifecycle in WE order: module top-level, init(), applyUserProperties(all). */
+    if (!rt.loaded) {
+        rt.loaded = true;
+        if (!fb_js_run_body(ps, ps.prog->top, now, ctx, {}, true, false, dummy)) {
+            rt.failed = true;
+            return false;
+        }
+    }
+    if (!rt.init_done) {
+        rt.init_done = true;
+        if (!ps.prog->init.body.empty() &&
+            !fb_js_run_body(ps, ps.prog->init.body, now, ctx, {}, false, false, dummy)) {
+            rt.failed = true;
+            return false;
+        }
+    }
+    if (!rt.apply_user_done) {
+        rt.apply_user_done = true;
+        if (!ps.prog->apply_user.body.empty()) {
+            std::map<std::string, ScriptValue> seed;
+            seed[ps.prog->apply_param.empty() ? "changedUserProperties" : ps.prog->apply_param] =
+                ScriptValue::builtin("changedProperties");
+            if (!fb_js_run_body(ps, ps.prog->apply_user.body, now, ctx, std::move(seed), false, false, dummy)) {
+                rt.failed = true;
+                return false;
+            }
+        }
+    }
+    if (ps.prog->body.empty()) return false;
+    std::map<std::string, ScriptValue> seed;
+    seed["value"] = arg;
+    if (ctx && ctx->user) {
+        for (const auto &kv : *ctx->user) seed[kv.first] = kv.second;
+    }
+    for (const auto &p : ps.props) {
+        if (!p.user.empty() && ctx && ctx->user) {
+            auto it = ctx->user->find(p.user);
+            if (it != ctx->user->end()) {
+                seed[p.name] = it->second;
+                continue;
+            }
+        }
+        seed[p.name] = p.value;
+    }
+    ScriptValue ret;
+    if (!fb_js_run_body(ps, ps.prog->body, now, ctx, std::move(seed), false, true, ret)) return false;
     if (ret.type == ScriptValue::Undef) return false;
     out = ret;
     return true;
@@ -11031,6 +11189,58 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -203;
             }
         }
+        /* M3.3c SceneScript lifecycle: top-level module state, init(), applyUserProperties(props),
+         * hasOwnProperty, persistent vars across calls and console.log. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-events";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "ignored") != nullptr || strstr(diag, "unsupported") != nullptr ||
+                    !fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -209;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                fb_win_scene_set_time(fx, 0.0);
+                /* first update: frames = 100 + speed(2) = 102 -> color [1, 0.51, 0.2]: R255 G130 B51. */
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -209;
+                }
+                const int r1 = at(20, 18, 2), g1 = at(20, 18, 1), b1 = at(20, 18, 0);
+                if (r1 < 245 || g1 < 126 || g1 > 134 || b1 < 46 || b1 > 56) {
+                    fb_win_scene_close(fx);
+                    return -210;
+                }
+                /* second update uses the persisted `frames` (104) and `speed` (2): G ~133. */
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -209;
+                }
+                const int g2 = at(20, 18, 1);
+                if (g2 < g1 + 2 || g2 > g1 + 4) {
+                    fb_win_scene_close(fx);
+                    return -211;
+                }
+                /* third update: +2 again (106 -> G ~135). */
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -209;
+                }
+                const int g3 = at(20, 18, 1);
+                if (g3 < g2 + 2 || g3 > g2 + 4) {
+                    fb_win_scene_close(fx);
+                    return -212;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -209;
+            }
+        }
         return 0;
     }
     return 0;
@@ -12434,6 +12644,21 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                                             "tolerance (max diff %d)\n",
                                             bad, W * H, max_diff);
                                     result = -36;
+                                } else {
+                                    /* The lifecycle-driven `events` layer (init + applyUserProperties)
+                                     * must be visible at world (56,8) -> pixel (224,112) on both paths. */
+                                    const uint8_t *grow =
+                                        reinterpret_cast<const uint8_t *>(mapped.pData) + (size_t)112 * mapped.RowPitch;
+                                    const uint8_t *crow = cpu.data() + (size_t)112 * (size_t)W * 4;
+                                    /* GPU staging is RGBA (B at +2), the CPU compose buffer is BGRA (B at +0). */
+                                    if (grow[224 * 4 + 2] < 230 || grow[224 * 4 + 0] > 40 ||
+                                        crow[224 * 4 + 0] < 230 || crow[224 * 4 + 2] > 40) {
+                                        fprintf(stderr, "gpu_selftest events pixel: gpu=(%d,%d,%d,%d) cpu=(%d,%d,%d,%d)\n",
+                                                grow[224 * 4 + 0], grow[224 * 4 + 1], grow[224 * 4 + 2],
+                                                grow[224 * 4 + 3], crow[224 * 4 + 0], crow[224 * 4 + 1],
+                                                crow[224 * 4 + 2], crow[224 * 4 + 3]);
+                                        result = -37;
+                                    }
                                 }
                             }
                             ctx->Unmap(staging, 0);

@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "banner", "solid": true, "size": "4 4", "alpha": 1.0, "visible": true,
+      "origin": "20 18 0",
+      "color": { "value": "1 1 1", "script": "'use strict';\nlet frames = 0;\nlet accent = false;\nlet speed = 0;\nfunction init() {\n  frames = 100;\n  speed = engine.userProperties.speed;\n}\nfunction applyUserProperties(changedUserProperties) {\n  if (changedUserProperties.hasOwnProperty('flag')) {\n    accent = changedUserProperties.flag;\n  }\n  if (changedUserProperties.hasOwnProperty('speed')) {\n    speed = changedUserProperties.speed;\n  }\n  if (changedUserProperties.hasOwnProperty('missing')) {\n    frames = -9999;\n  }\n  console.log('applied', accent, speed);\n}\nfunction update(value) {\n  frames = frames + speed;\n  if (accent) {\n    return [1, frames / 200, 0.2];\n  }\n  return [0, 0, 0];\n}" } }
+  ]
+}

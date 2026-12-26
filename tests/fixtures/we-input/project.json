@@ -1,1 +1,1 @@
-{ "type": "scene", "file": "scene.json", "title": "frame-blood synthetic SceneScript input fixture" }
+{ "type": "scene", "file": "scene.json", "title": "frame-blood synthetic SceneScript input fixture", "general": { "properties": { "px": { "value": 56 }, "py": { "value": 8 } } } }

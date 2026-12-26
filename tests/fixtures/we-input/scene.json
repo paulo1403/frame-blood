@@ -9,6 +9,8 @@
     { "id": 1, "name": "follower", "solid": true, "size": "4 4", "color": "1 0 0", "alpha": 1.0, "visible": true,
       "origin": { "value": "10 10 0", "script": "export function update(value) {\n  if (input.cursorLeftDown) {\n    value.x = input.cursorWorldPosition.x;\n    value.y = input.cursorWorldPosition.y;\n  }\n  return value;\n}" } },
     { "id": 2, "name": "screen", "solid": true, "size": "4 4", "color": "0 1 0", "alpha": 1.0, "visible": true,
-      "origin": { "value": "6 31 0", "script": "export function update(value) {\n  value.x = input.cursorScreenPosition.x * thisScene.width / engine.screenResolution.x + 6;\n  value.y = thisScene.height - input.cursorScreenPosition.y * thisScene.height / engine.screenResolution.y - 5;\n  return value;\n}" } }
+      "origin": { "value": "6 31 0", "script": "export function update(value) {\n  value.x = input.cursorScreenPosition.x * thisScene.width / engine.screenResolution.x + 6;\n  value.y = thisScene.height - input.cursorScreenPosition.y * thisScene.height / engine.screenResolution.y - 5;\n  return value;\n}" } },
+    { "id": 3, "name": "events", "solid": true, "size": "4 4", "color": "0 0 1", "alpha": 1.0, "visible": true,
+      "origin": { "value": "56 8 0", "script": "let x = 0;\nlet y = 0;\nfunction init() {\n  x = engine.userProperties.px;\n  y = engine.userProperties.py;\n}\nexport function applyUserProperties(changedUserProperties) {\n  if (changedUserProperties.hasOwnProperty('px')) {\n    x = changedUserProperties.px;\n  }\n  if (changedUserProperties.hasOwnProperty('py')) {\n    y = changedUserProperties.py;\n  }\n}\nexport function update(value) {\n  value.x = x;\n  value.y = y;\n  return value;\n}" } }
   ]
 }

@@ -81,6 +81,9 @@
  *     cursorLeftDown + engine.screenResolution, vec-like value.x/.y/.z/.w reads/writes;
  *     fb_win_scene_set_input feeds screen pixels + left button from the host; world cursor
  *     is derived from the cover-fit view in both CPU compose and GPU draw.
+ *   - M3.3c SceneScript lifecycle: top-level module variables persist per script, init()
+ *     and applyUserProperties(changedUserProperties) run once before the first update(),
+ *     event-argument objects support property access + hasOwnProperty(); console.log no-op.
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes
