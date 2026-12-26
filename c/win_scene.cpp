@@ -6504,6 +6504,7 @@ struct GlslStmt {
 struct GlslUniformDecl {
     std::string type, name;
     int comps = 1;
+    int array_size = 1; /* M3.4g: uniform arrays (e.g. float u_Kernel[3]) */
 };
 struct GlslProgram {
     std::vector<std::string> samplers; /* M3.4c: sampler2D uniform names in declaration order */
@@ -6519,6 +6520,12 @@ struct ShaderUniform {
     Timeline anim;   /* M3.4b optional timeline on the uniform value (c0..) */
     PropScript script; /* M3.4b optional SceneScript binding returning the value */
 };
+struct ShaderArrayUniform {
+    std::string name;
+    int comps = 1;
+    int count = 1;
+    std::vector<float> data; /* count * 4 floats (x,y,z,w per element) */
+};
 struct ShaderExtraTex {
     std::string sampler;          /* sampler2D uniform name (e.g. g_Texture1) */
     std::shared_ptr<Texture> tex; /* extra texture bound to that sampler */
@@ -6528,6 +6535,7 @@ struct ShaderFx {
     std::string hlsl;
     std::string sampler_name; /* primary sampler (first declared) = layer / previous pass */
     std::vector<ShaderUniform> uniforms;
+    std::vector<ShaderArrayUniform> array_uniforms; /* M3.4g uniform arrays (constant) */
     std::shared_ptr<GlslProgram> prog;
     std::vector<ShaderExtraTex> extra_tex; /* M3.4c extra sampler textures */
 };
@@ -7043,7 +7051,22 @@ static bool glsl_parse(const std::string &src, GlslProgram &prog, std::string &e
             }
             const std::string name = p.cur().s;
             p.pos++;
+            int array_size = 1;
+            if (p.is_sym("[")) {
+                p.pos++;
+                if (p.cur().kind != GlslTok::Num || p.cur().num < 1.0 || p.cur().num > 32.0) {
+                    err = "expected uniform array size";
+                    return false;
+                }
+                array_size = (int)p.cur().num;
+                p.pos++;
+                if (!p.expect("]")) break;
+            }
             if (type == "sampler2D") {
+                if (array_size > 1) {
+                    err = "sampler2D arrays are not supported";
+                    return false;
+                }
                 if (prog.samplers.size() >= 4) {
                     err = "too many sampler2D uniforms (max 4)";
                     return false;
@@ -7062,6 +7085,7 @@ static bool glsl_parse(const std::string &src, GlslProgram &prog, std::string &e
                 u.type = type;
                 u.name = name;
                 u.comps = comps;
+                u.array_size = array_size;
                 prog.uniforms.push_back(u);
             }
             if (!p.expect(";")) break;
@@ -7192,6 +7216,8 @@ static void glsl_emit_expr(const GlslExpr &e, std::string &out, const GlslProgra
         else if (name == "vec4") name = "float4";
         else if (name == "mix") name = "lerp";
         else if (name == "fract") name = "frac";
+        else if (name == "mod") name = "fb_mod";
+        else if (name == "atan" && e.args.size() >= 2) name = "atan2";
         out += name;
         out += '(';
         for (size_t i = 0; i < e.args.size(); i++) {
@@ -7326,28 +7352,56 @@ static bool glsl_compile_shaderfx(const std::string &src, ShaderFx &fx, std::str
     ShaderFx out;
     out.sampler_name = prog.samplers[0];
     for (const auto &u : prog.uniforms) {
-        ShaderUniform su;
-        su.name = u.name;
-        su.comps = u.comps;
-        out.uniforms.push_back(su);
+        if (u.array_size > 1) {
+            ShaderArrayUniform au;
+            au.name = u.name;
+            au.comps = u.comps;
+            au.count = u.array_size;
+            au.data.assign((size_t)au.count * 4, 0.0f);
+            out.array_uniforms.push_back(std::move(au));
+        } else {
+            ShaderUniform su;
+            su.name = u.name;
+            su.comps = u.comps;
+            out.uniforms.push_back(su);
+        }
+    }
+    int slots = (int)out.uniforms.size();
+    for (const ShaderArrayUniform &au : out.array_uniforms) slots += au.count;
+    if (slots > 16) {
+        err = "too many uniform slots (max 16)";
+        return false;
     }
     std::string h;
     h += "cbuffer ShaderParams : register(b0) {\n";
-    for (size_t i = 0; i < out.uniforms.size(); i++) h += "    float4 shu" + std::to_string(i) + ";\n";
+    for (int i = 0; i < slots; i++) h += "    float4 shu" + std::to_string(i) + ";\n";
     h += "};\n";
     if (!prog.samplers.empty()) {
         for (size_t i = 0; i < prog.samplers.size(); i++)
             h += "Texture2D " + prog.samplers[i] + " : register(t" + std::to_string(i) + ");\n";
     }
     h += "SamplerState smp0 : register(s0);\n";
+    h += "float fb_mod(float x, float y) { return x - y * floor(x / y); }\n";
+    h += "float2 fb_mod(float2 x, float2 y) { return x - y * floor(x / y); }\n";
+    h += "float3 fb_mod(float3 x, float3 y) { return x - y * floor(x / y); }\n";
+    h += "float4 fb_mod(float4 x, float4 y) { return x - y * floor(x / y); }\n";
     h += "struct PSIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 col : COLOR0; };\n";
     h += "float4 main(PSIn i) : SV_Target {\n";
     for (const auto &v : prog.varyings) h += "    float2 " + v.second + " = i.uv;\n";
+    int slot = 0;
     for (size_t i = 0; i < out.uniforms.size(); i++) {
         const ShaderUniform &u = out.uniforms[i];
         const char *sw = u.comps == 1 ? ".x" : u.comps == 2 ? ".xy" : u.comps == 3 ? ".xyz" : "";
         const std::string type = u.comps == 1 ? "float" : u.comps == 2 ? "float2" : u.comps == 3 ? "float3" : "float4";
-        h += "    " + type + " " + u.name + " = shu" + std::to_string(i) + sw + ";\n";
+        h += "    " + type + " " + u.name + " = shu" + std::to_string(slot++) + sw + ";\n";
+    }
+    for (const ShaderArrayUniform &au : out.array_uniforms) {
+        const char *sw = au.comps == 1 ? ".x" : au.comps == 2 ? ".xy" : au.comps == 3 ? ".xyz" : "";
+        const std::string type =
+            au.comps == 1 ? "float" : au.comps == 2 ? "float2" : au.comps == 3 ? "float3" : "float4";
+        h += "    " + type + " " + au.name + "[" + std::to_string(au.count) + "];\n";
+        for (int e = 0; e < au.count; e++)
+            h += "    " + au.name + "[" + std::to_string(e) + "] = shu" + std::to_string(slot++) + sw + ";\n";
     }
     h += "    float4 gl_FragCoord = float4(i.pos.xy, 0.0, 1.0);\n";
     h += "    float4 fb_out = float4(0.0, 0.0, 0.0, 0.0);\n";
@@ -7707,6 +7761,59 @@ static bool glsl_eval_expr(const GlslExpr &e, GlslEvalEnv &env, GlslVal &out) {
         if (e.s == "sin") return unary([](float x) { return std::sin(x); });
         if (e.s == "cos") return unary([](float x) { return std::cos(x); });
         if (e.s == "sqrt") return unary([](float x) { return x > 0.0f ? std::sqrt(x) : 0.0f; });
+        if (e.s == "exp") return unary([](float x) { return std::exp(x); });
+        if (e.s == "exp2") return unary([](float x) { return std::exp2(x); });
+        if (e.s == "log") return unary([](float x) { return std::log(x); });
+        if (e.s == "log2") return unary([](float x) { return std::log2(x); });
+        if (e.s == "tan") return unary([](float x) { return std::tan(x); });
+        if (e.s == "asin") return unary([](float x) { return std::asin(x); });
+        if (e.s == "acos") return unary([](float x) { return std::acos(x); });
+        if (e.s == "sign")
+            return unary([](float x) { return x > 0.0f ? 1.0f : (x < 0.0f ? -1.0f : 0.0f); });
+        if (e.s == "round") return unary([](float x) { return std::round(x); });
+        if (e.s == "atan") {
+            if (a.size() >= 2) {
+                out.n = std::max(a[0].n, a[1].n);
+                for (int i = 0; i < out.n; i++) out.v[i] = std::atan2(glsl_comp(a[0], i), glsl_comp(a[1], i));
+                return true;
+            }
+            return unary([](float x) { return std::atan(x); });
+        }
+        if (e.s == "mod" && a.size() >= 2) {
+            out.n = std::max(a[0].n, a[1].n);
+            for (int i = 0; i < out.n; i++) {
+                const float x = glsl_comp(a[0], i), y = glsl_comp(a[1], i);
+                out.v[i] = x - y * std::floor(x / y);
+            }
+            return true;
+        }
+        if (e.s == "normalize" && a.size() >= 1) {
+            float s = 0.0f;
+            for (int i = 0; i < a[0].n; i++) s += a[0].v[i] * a[0].v[i];
+            const float len = std::sqrt(s);
+            out = a[0];
+            if (len > 1e-12f)
+                for (int i = 0; i < out.n; i++) out.v[i] /= len;
+            return true;
+        }
+        if (e.s == "distance" && a.size() >= 2) {
+            const int n = std::max(a[0].n, a[1].n);
+            float s = 0.0f;
+            for (int i = 0; i < n; i++) {
+                const float d = glsl_comp(a[0], i) - glsl_comp(a[1], i);
+                s += d * d;
+            }
+            out = glsl_vnum(std::sqrt(s));
+            return true;
+        }
+        if (e.s == "reflect" && a.size() >= 2) {
+            const int n = a[0].n;
+            float dp = 0.0f;
+            for (int i = 0; i < n; i++) dp += glsl_comp(a[1], i) * glsl_comp(a[0], i);
+            out.n = n;
+            for (int i = 0; i < n; i++) out.v[i] = glsl_comp(a[0], i) - 2.0f * dp * glsl_comp(a[1], i);
+            return true;
+        }
         if (e.s == "length" && a.size() >= 1) {
             float s = 0.0f;
             for (int i = 0; i < a[0].n; i++) s += a[0].v[i] * a[0].v[i];
@@ -7781,6 +7888,16 @@ static void fb_shaderfx_apply_cpu(const float *src, float *dst, int w, int h, co
     }
     const std::vector<ShaderUniform> &uvals = uniform_values ? *uniform_values : fx.uniforms;
     GlslEvalEnv env;
+    for (const ShaderArrayUniform &au : fx.array_uniforms) {
+        std::vector<GlslVal> arr((size_t)au.count);
+        for (int e = 0; e < au.count; e++) {
+            GlslVal v;
+            v.n = std::max(1, std::min(4, au.comps));
+            for (int c = 0; c < 4; c++) v.v[c] = au.data[(size_t)e * 4 + (size_t)c];
+            arr[(size_t)e] = v;
+        }
+        env.arrays[au.name] = std::move(arr);
+    }
     {
         GlslSampler primary;
         primary.f = src;
@@ -8195,6 +8312,31 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &tex
                         }
                         if (fb_prop_script_src(raw))
                             (void)fb_compile_script(raw, label, u.name.c_str(), u.script, diag);
+                    }
+                    /* M3.4g: constant array uniforms from constantshadervalues (JSON array). */
+                    for (ShaderArrayUniform &au : fx->array_uniforms) {
+                        const std::string alt = "ui_editor_properties_" + au.name;
+                        const char *keys[2] = {au.name.c_str(), alt.c_str()};
+                        const Json *raw = nullptr;
+                        for (int pass_sel = 0; pass_sel < 2 && !raw; pass_sel++) {
+                            const Json *ps = pass_sel == 0 ? inst_passes : def_passes;
+                            for (int ki = 0; ki < 2 && !raw; ki++) raw = fb_passes_const_raw(ps, keys[ki]);
+                        }
+                        const Json *d = raw ? fb_dyn_value(raw) : nullptr;
+                        if (!d || d->type != Json::Arr) continue;
+                        for (int e = 0; e < au.count && e < (int)d->a.size(); e++) {
+                            double t[4] = {0.0, 0.0, 0.0, 0.0};
+                            int got = fb_json_vec(&d->a[e], t, au.comps);
+                            if (got <= 0) {
+                                double s = 0.0;
+                                if (fb_json_num(&d->a[e], s)) {
+                                    got = 1;
+                                    t[0] = s;
+                                }
+                            }
+                            for (int k = 0; k < au.comps && k < 4 && k < got; k++)
+                                au.data[(size_t)e * 4 + (size_t)k] = (float)t[k];
+                        }
                     }
                     if (fx->prog && fx->prog->samplers.size() > 1) {
                         const Json *ptex = p.get("textures");
@@ -15210,6 +15352,43 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -281;
             }
         }
+        /* M3.4g uniform arrays + math builtins (atan/mod/normalize/distance/reflect/...). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-shaderlib";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "ignored") != nullptr || strstr(diag, "unsupported") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -285;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                    return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                           std::abs(at(x, y, 0) - B) <= tol;
+                };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -285;
+                }
+                /* weighted kernel sum 0.1+0.4+0.9=1.4 times math factor 1.0 on (0.4,0.3,0.2) -> (143,107,71). */
+                if (!near3(32, 18, 143, 107, 71, 5)) {
+                    fb_win_scene_close(fx);
+                    return -286;
+                }
+                if (!near3(20, 18, 25, 51, 76, 4)) {
+                    fb_win_scene_close(fx);
+                    return -287;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -285;
+            }
+        }
         return 0;
     }
     return 0;
@@ -16522,8 +16701,13 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                         float *ud = reinterpret_cast<float *>(scm.pData);
                         const std::vector<ShaderUniform> &suv =
                             pl.uniforms.empty() ? pfx.uniforms : pl.uniforms;
-                        for (size_t ui = 0; ui < suv.size() && ui < 16; ui++)
-                            for (int c = 0; c < 4; c++) ud[ui * 4 + (size_t)c] = suv[ui].val[c];
+                        size_t uslot = 0;
+                        for (size_t ui = 0; ui < suv.size() && uslot < 16; ui++, uslot++)
+                            for (int c = 0; c < 4; c++) ud[uslot * 4 + (size_t)c] = suv[ui].val[c];
+                        for (const ShaderArrayUniform &au : pfx.array_uniforms)
+                            for (int e = 0; e < au.count && uslot < 16; e++, uslot++)
+                                for (int c = 0; c < 4; c++)
+                                    ud[uslot * 4 + (size_t)c] = au.data[(size_t)e * 4 + (size_t)c];
                         ctx->Unmap(g->cb_shader, 0);
                         ctx->PSSetConstantBuffers(0, 1, &g->cb_shader);
                         ctx->PSSetSamplers(0, 1, &clamp_s);
@@ -17418,6 +17602,62 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(fs);
                 fb_win_scene_close(fs);
+            }
+        }
+        /* M3.4g: uniform arrays + math builtins GPU vs CPU at 256x144. */
+        if (result == 0) {
+            const char *bedir = "tests/fixtures/we-shaderlib";
+            FbScene *bs = nullptr;
+            if (fb_win_scene_open((const uint8_t *)bedir, strlen(bedir), &bs, nullptr, 0) != 0 || !bs) {
+                result = -89;
+            } else {
+                if (fb_win_scene_gpu_prepare(bs, dev, ctx, nullptr, 0) != 0) {
+                    result = -89;
+                } else {
+                    fb_win_scene_set_time(bs, 0.0);
+                    if (fb_win_scene_gpu_draw(bs, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -90;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mC = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mC);
+                        if (FAILED(hr) || !mC.pData) {
+                            result = -90;
+                        } else {
+                            if (fb_win_scene_compose(bs, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -91;
+                            } else {
+                                size_t badC = 0;
+                                int mdC = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mC.pData), mC.RowPitch,
+                                                    cpu.data(), W, H, &badC, &mdC)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-shaderlib: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badC, W * H, mdC);
+                                    result = -92;
+                                } else {
+                                    /* layer world (32,18) -> pixel (128,72): expected (143,107,71). */
+                                    const uint8_t *gr =
+                                        reinterpret_cast<const uint8_t *>(mC.pData) + (size_t)72 * mC.RowPitch;
+                                    const uint8_t *crr = cpu.data() + (size_t)72 * (size_t)W * 4;
+                                    auto close_to = [](int v, int e) { return v >= e - 8 && v <= e + 8; };
+                                    if (!close_to(gr[128 * 4 + 0], 143) || !close_to(gr[128 * 4 + 1], 107) ||
+                                        !close_to(gr[128 * 4 + 2], 71) || !close_to(crr[128 * 4 + 2], 143) ||
+                                        !close_to(crr[128 * 4 + 1], 107) || !close_to(crr[128 * 4 + 0], 71)) {
+                                        fprintf(stderr, "gpu_selftest shaderlib pixel: gpu=(%d,%d,%d) cpu=(%d,%d,%d)\n",
+                                                gr[128 * 4 + 0], gr[128 * 4 + 1], gr[128 * 4 + 2], crr[128 * 4 + 2],
+                                                crr[128 * 4 + 1], crr[128 * 4 + 0]);
+                                        result = -93;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(bs);
+                fb_win_scene_close(bs);
             }
         }
     } while (0);

@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "lib", "solid": true, "origin": "32 18 0", "size": "8 8", "color": "0.4 0.3 0.2", "alpha": 1.0, "visible": true,
+      "effects": [ { "file": "effects/fxlib/effect.json", "passes": [ { "constantshadervalues": { "u_Kernel": [0.1, 0.2, 0.3] } } ] } ] }
+  ]
+}

@@ -1,0 +1,1 @@
+{ "name": "fxlib", "passes": [ { "shader": "shaders/fxlib.frag", "blending": "normal" } ] }

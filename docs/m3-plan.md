@@ -301,6 +301,9 @@ deferred (`docs/linux-status.md`).
 - **M3.4f shader control flow (DONE, 0.56.0)**: while loops, break/continue, discard
   (cleared pass targets + CPU zero output), gl_FragCoord; fixture we-shaderflow
   (-281..-284) and GPU compare (-84..-88).
+- **M3.4g uniform arrays + math builtins (DONE, 0.57.0)**: constant uniform arrays from
+  JSON arrays + extra math builtins (atan2/mod/normalize/distance/reflect/exp/log/...);
+  fixture we-shaderlib (-285..-287) and GPU compare (-89..-93).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

@@ -115,6 +115,8 @@
  *     and float()/int() scalar casts in the custom shader subset (HLSL + CPU reference).
  *   - M3.4f shader control flow: while loops, break/continue, discard and gl_FragCoord in
  *     the custom shader subset (cleared pass targets make discard transparent on GPU/CPU).
+ *   - M3.4g uniform arrays (constantshadervalues JSON arrays) and extra math builtins
+ *     (atan/atan2, mod, normalize, distance, reflect, exp/exp2/log/log2, tan/asin/acos, sign, round).
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes
