@@ -23,6 +23,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -1804,6 +1805,8 @@ struct ScriptCtx {
     /* M3.3d cursor event argument (CursorEvent worldPosition / localPosition). */
     double ev_wx = 0.0, ev_wy = 0.0; /* worldPosition.x / y (z = 0) */
     double ev_lx = 0.0, ev_ly = 0.0; /* localPosition.x / y (0..size, from top-left) */
+    /* M3.3f shared + localStorage access (owned by the current FbScene). */
+    FbScene *fb = nullptr;
 };
 struct ScriptPropBinding {
     std::string name;
@@ -2649,6 +2652,12 @@ struct FbScene {
     double cursor_prev_wx = 0.0, cursor_prev_wy = 0.0; /* last cursor world position */
     bool cursor_have_prev = false;  /* cursor_prev_* is valid */
     double ev_wx = 0.0, ev_wy = 0.0, ev_lx = 0.0, ev_ly = 0.0; /* CursorEvent values */
+    /* M3.3f SceneScript shared object + persistent localStorage (per scene handle). */
+    std::shared_ptr<std::map<std::string, ScriptValue>> shared_vars =
+        std::make_shared<std::map<std::string, ScriptValue>>();
+    std::map<std::string, ScriptValue> ls_screen, ls_global;
+    std::string ls_path;
+    bool ls_loaded = false;
     std::mutex audio_mutex;
     std::vector<float> audio_pending; /* mono samples awaiting a 1024-sample window */
     double audio_cur[4] = {0.0, 0.0, 0.0, 0.0}; /* smoothed band values under audio_mutex */
@@ -2951,6 +2960,190 @@ static ScriptValue fb_js_from_json(const Json *v) {
     return ScriptValue();
 }
 
+/* ---- M3.3f SceneScript shared + localStorage backing store ----
+ * localStorage: two JSON-value maps per scene handle ("screen" default, "global") persisted to
+ * a per-project JSON file (<storage dir>/<fnv1a(project dir)>.json, each location <= 100,000
+ * bytes of JSON text). shared: a process-wide-per-scene object started empty on every open. */
+static const size_t kSceneStorageLimit = 100000;
+static std::string g_fb_scene_storage_dir; /* test/tool override for the storage directory */
+
+static void fb_json_escape_str(const std::string &s, std::string &out) {
+    out += '"';
+    for (unsigned char c : s) {
+        switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20) {
+                char b[8];
+                snprintf(b, sizeof(b), "\\u%04x", (unsigned)c);
+                out += b;
+            } else {
+                out += (char)c;
+            }
+            break;
+        }
+    }
+    out += '"';
+}
+
+static bool fb_js_to_json_text(const ScriptValue &v, std::string &out, std::string &err) {
+    switch (v.type) {
+    case ScriptValue::Num:
+        if (!std::isfinite(v.num)) {
+            err = "non-finite number";
+            return false;
+        }
+        {
+            char b[48];
+            snprintf(b, sizeof(b), "%.17g", v.num);
+            out += b;
+        }
+        return true;
+    case ScriptValue::Bool: out += v.b ? "true" : "false"; return true;
+    case ScriptValue::Str: fb_json_escape_str(v.s, out); return true;
+    case ScriptValue::Undef: out += "null"; return true;
+    case ScriptValue::Arr: {
+        out += '[';
+        for (size_t i = 0; i < v.arr.size(); i++) {
+            if (i) out += ',';
+            if (!fb_js_to_json_text(v.arr[i], out, err)) return false;
+        }
+        out += ']';
+        return true;
+    }
+    default:
+        err = "value is not JSON-serializable";
+        return false;
+    }
+}
+
+static bool fb_storage_map_json(const std::map<std::string, ScriptValue> &m, std::string &out, std::string &err) {
+    out += '{';
+    bool first = true;
+    for (const auto &kv : m) {
+        if (!first) out += ',';
+        first = false;
+        fb_json_escape_str(kv.first, out);
+        out += ':';
+        if (!fb_js_to_json_text(kv.second, out, err)) return false;
+    }
+    out += '}';
+    return true;
+}
+
+static std::string fb_scene_storage_dir_path() {
+    if (!g_fb_scene_storage_dir.empty()) return g_fb_scene_storage_dir;
+    const char *la = std::getenv("LOCALAPPDATA");
+    std::string base = (la && *la) ? std::string(la) : std::string(".");
+    return base + "/frame-blood/scene-storage";
+}
+
+static std::string fb_scene_storage_path(const std::string &project_dir) {
+    uint64_t h = 1469598103934665603ull;
+    for (unsigned char c : project_dir) {
+        h ^= (uint64_t)c;
+        h *= 1099511628211ull;
+    }
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%016llx.json", (unsigned long long)h);
+    return fb_scene_storage_dir_path() + "/" + buf;
+}
+
+static void fb_storage_ensure(FbScene &sc) {
+    if (sc.ls_loaded) return;
+    sc.ls_loaded = true;
+    if (sc.ls_path.empty()) return;
+    std::ifstream f(sc.ls_path, std::ios::binary);
+    if (!f) return;
+    std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (text.empty()) return;
+    Json root;
+    std::string jerr;
+    if (!fb_parse_json((const uint8_t *)text.data(), text.size(), root, jerr) || root.type != Json::Obj) return;
+    auto load_map = [](const Json *o, std::map<std::string, ScriptValue> &dst) {
+        if (!o || o->type != Json::Obj) return;
+        for (const auto &kv : o->o) {
+            if (kv.second.type == Json::Obj) continue;
+            dst[kv.first] = fb_js_from_json(&kv.second);
+        }
+    };
+    load_map(root.get("screen"), sc.ls_screen);
+    load_map(root.get("global"), sc.ls_global);
+}
+
+static bool fb_storage_persist(FbScene &sc, std::string &err) {
+    if (sc.ls_path.empty()) {
+        err = "storage path unavailable";
+        return false;
+    }
+    std::string sm, gm;
+    if (!fb_storage_map_json(sc.ls_screen, sm, err) || !fb_storage_map_json(sc.ls_global, gm, err)) return false;
+    std::error_code ec;
+    std::filesystem::path p(sc.ls_path);
+    if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path(), ec);
+    std::ofstream f(sc.ls_path, std::ios::binary | std::ios::trunc);
+    if (!f) {
+        err = "cannot write storage file";
+        return false;
+    }
+    std::string out = "{\"screen\":" + sm + ",\"global\":" + gm + "}\n";
+    f.write(out.data(), (std::streamsize)out.size());
+    if (!f.good()) {
+        err = "storage write failed";
+        return false;
+    }
+    return true;
+}
+
+static ScriptValue fb_storage_get(FbScene &sc, int loc, const std::string &key) {
+    fb_storage_ensure(sc);
+    const auto &m = loc == 1 ? sc.ls_global : sc.ls_screen;
+    auto it = m.find(key);
+    return it == m.end() ? ScriptValue() : it->second;
+}
+
+static bool fb_storage_set(FbScene &sc, int loc, const std::string &key, const ScriptValue &val, std::string &err) {
+    fb_storage_ensure(sc);
+    auto &m = loc == 1 ? sc.ls_global : sc.ls_screen;
+    std::map<std::string, ScriptValue> next = m;
+    next[key] = val;
+    std::string ser;
+    if (!fb_storage_map_json(next, ser, err)) return false;
+    if (ser.size() > kSceneStorageLimit) {
+        err = "localStorage limit exceeded";
+        return false;
+    }
+    std::map<std::string, ScriptValue> old = m;
+    m = std::move(next);
+    if (!fb_storage_persist(sc, err)) {
+        m = std::move(old);
+        return false;
+    }
+    return true;
+}
+
+static bool fb_storage_delete(FbScene &sc, int loc, const std::string &key) {
+    fb_storage_ensure(sc);
+    auto &m = loc == 1 ? sc.ls_global : sc.ls_screen;
+    if (m.erase(key) == 0) return false;
+    std::string err;
+    (void)fb_storage_persist(sc, err);
+    return true;
+}
+
+static bool fb_storage_clear(FbScene &sc, int loc) {
+    fb_storage_ensure(sc);
+    auto &m = loc == 1 ? sc.ls_global : sc.ls_screen;
+    m.clear();
+    std::string err;
+    (void)fb_storage_persist(sc, err);
+    return true;
+}
+
 static const Json *fb_prop_script_src(const Json *prop) {
     if (!prop || prop->type != Json::Obj) return nullptr;
     const Json *s = prop->get("script");
@@ -3236,6 +3429,46 @@ struct JsInterp {
 
     ScriptValue call_builtin(const std::string &obj, const std::string &fn, std::vector<ScriptValue> &args) {
         auto arg = [&](size_t i) { return i < args.size() ? to_num(args[i]) : std::nan(""); };
+        if (obj == "localStorage") {
+            /* M3.3f: localStorage.get/set/delete/clear with optional location ("screen"/"global"). */
+            if (!ctx || !ctx->fb) {
+                fail("localStorage unavailable");
+                return ScriptValue();
+            }
+            FbScene &fb = *ctx->fb;
+            auto loc_of = [&](size_t idx) -> int {
+                return (args.size() > idx && args[idx].type == ScriptValue::Str && args[idx].s == "global") ? 1 : 0;
+            };
+            if (fn == "get") {
+                if (args.empty()) {
+                    fail("localStorage.get needs a key");
+                    return ScriptValue();
+                }
+                return fb_storage_get(fb, loc_of(1), to_str(args[0]));
+            }
+            if (fn == "set") {
+                if (args.size() < 2) {
+                    fail("localStorage.set needs a key and value");
+                    return ScriptValue();
+                }
+                std::string serr;
+                if (!fb_storage_set(fb, loc_of(2), to_str(args[0]), args[1], serr)) {
+                    fail("localStorage.set: " + serr);
+                    return ScriptValue();
+                }
+                return ScriptValue();
+            }
+            if (fn == "delete") {
+                if (args.empty()) {
+                    fail("localStorage.delete needs a key");
+                    return ScriptValue();
+                }
+                return ScriptValue::boolean(fb_storage_delete(fb, loc_of(1), to_str(args[0])));
+            }
+            if (fn == "clear") return ScriptValue::boolean(fb_storage_clear(fb, loc_of(0)));
+            fail("unsupported localStorage." + fn);
+            return ScriptValue();
+        }
         if (obj == "changedProperties") {
             /* M3.3c: applyUserProperties(changedUserProperties) event argument object. */
             if (fn == "hasOwnProperty") {
@@ -3531,6 +3764,19 @@ struct JsInterp {
             fail("unsupported engine.screenResolution." + prop);
             return ScriptValue();
         }
+        if (obj == "shared") {
+            /* M3.3f: cross-script shared object (starts empty on every scene open). */
+            if (!ctx || !ctx->fb || !ctx->fb->shared_vars) return ScriptValue();
+            const auto &m = *ctx->fb->shared_vars;
+            auto it = m.find(prop);
+            return it == m.end() ? ScriptValue() : it->second;
+        }
+        if (obj == "localStorage") {
+            if (prop == "LOCATION_GLOBAL") return ScriptValue::string("global");
+            if (prop == "LOCATION_SCREEN") return ScriptValue::string("screen");
+            fail("unsupported localStorage." + prop);
+            return ScriptValue();
+        }
         if (obj == "cursorEvent") {
             if (prop == "worldPosition") return ScriptValue::builtin("cursorEvent.worldPosition");
             if (prop == "localPosition") return ScriptValue::builtin("cursorEvent.localPosition");
@@ -3814,7 +4060,7 @@ struct JsInterp {
             }
             if (name == "Math" || name == "engine" || name == "WEMath" || name == "thisLayer" ||
                 name == "thisScene" || name == "userProperties" || name == "audio" || name == "input" ||
-                name == "console") {
+                name == "console" || name == "shared" || name == "localStorage") {
                 pos++;
                 return ScriptValue::builtin(name);
             }
@@ -3905,6 +4151,13 @@ struct JsInterp {
                 if (base.type == ScriptValue::Builtin && idx.type == ScriptValue::Str) {
                     if (base.s == "userProperties") base = lookup_map(ctx ? ctx->user : nullptr, idx.s);
                     else if (base.s == "changedProperties") base = lookup_map(ctx ? ctx->user : nullptr, idx.s);
+                    else if (base.s == "shared") {
+                        if (ctx && ctx->fb && ctx->fb->shared_vars) {
+                            auto it = ctx->fb->shared_vars->find(idx.s);
+                            base = it == ctx->fb->shared_vars->end() ? ScriptValue() : it->second;
+                        } else
+                            base = ScriptValue();
+                    }
                     else if (base.s == "thisLayer") base = lookup_map(ctx ? ctx->layer : nullptr, idx.s);
                     else if (base.s == "thisScene") base = lookup_map(ctx ? ctx->scene : nullptr, idx.s);
                     else if (base.s == "audio") {
@@ -4051,24 +4304,49 @@ struct JsInterp {
     ScriptValue assignment() {
         tick();
         if (cur().kind == JsTok::Id && peek(1).kind == JsTok::Sym && peek(1).s == "." &&
-            peek(2).kind == JsTok::Id && peek(3).kind == JsTok::Sym && peek(3).s == "=") {
+            peek(2).kind == JsTok::Id && peek(3).kind == JsTok::Sym &&
+            (peek(3).s == "=" || peek(3).s == "+=" || peek(3).s == "-=" || peek(3).s == "*=" || peek(3).s == "/=" ||
+             peek(3).s == "%=")) {
             std::string objname = cur().s;
-            ScriptValue base = get_var(objname);
+            const std::string op = peek(3).s;
+            const bool compound = op != "=";
             pos++; /* object variable */
             pos++; /* . */
             std::string prop = cur().s;
             pos++; /* property name */
-            pos++; /* = */
+            pos++; /* op */
             ScriptValue rhs = assignment();
+            if (objname == "shared") {
+                /* M3.3f: shared.<prop> = value (and compound ops) writes the scene-shared map. */
+                if (!ctx || !ctx->fb || !ctx->fb->shared_vars) {
+                    fail("shared unavailable");
+                    return ScriptValue();
+                }
+                auto &m = *ctx->fb->shared_vars;
+                ScriptValue val = rhs;
+                if (compound) {
+                    auto it = m.find(prop);
+                    ScriptValue oldv = it == m.end() ? ScriptValue() : it->second;
+                    val = binary(op.substr(0, 1), oldv, rhs);
+                }
+                m[prop] = val;
+                return val;
+            }
+            ScriptValue base = get_var(objname);
             if (base.type == ScriptValue::Arr && (prop == "x" || prop == "y" || prop == "z" || prop == "w")) {
                 /* M3.3b: Vec-like array element assignment (value.x = ... on layer scripts). */
                 const size_t ai = prop == "x" ? 0 : prop == "y" ? 1 : prop == "z" ? 2 : 3;
                 if (base.arr.size() <= ai) base.arr.resize(ai + 1);
-                base.arr[ai] = rhs;
+                ScriptValue oldv = base.arr[ai];
+                base.arr[ai] = compound ? binary(op.substr(0, 1), oldv, rhs) : rhs;
                 *slot(objname) = base;
-            } else {
-                set_builtin_prop(base, prop, rhs);
+                return base.arr[ai];
             }
+            if (compound) {
+                fail("compound assignment on non-shared property");
+                return ScriptValue();
+            }
+            set_builtin_prop(base, prop, rhs);
             return rhs;
         }
         if (cur().kind == JsTok::Id && peek().kind == JsTok::Sym &&
@@ -4622,6 +4900,7 @@ static ScriptCtx fb_make_script_ctx(const FbScene &sc, const Layer &L, double t,
     c.ev_wy = sc.ev_wy;
     c.ev_lx = sc.ev_lx;
     c.ev_ly = sc.ev_ly;
+    c.fb = const_cast<FbScene *>(&sc);
     if (anims && L.kind == LayerKind::Puppet && L.puppet) {
         c.anims = anims;
         c.anim_defs = &L.puppet_layers;
@@ -7039,6 +7318,7 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
     int err_code = 0;
     if (!fb_vfs_open(dir, vfs, diag, err_code)) return err_code;
     fb_load_user_props(dir, sc.user_props);
+    sc.ls_path = fb_scene_storage_path(dir);
 
     std::vector<uint8_t> scene_bytes;
     std::string rerr;
@@ -7799,6 +8079,10 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
     sc.anim_time = 0.0;
     sc.animated = false;
     sc.dynamic = false;
+    sc.shared_vars = std::make_shared<std::map<std::string, ScriptValue>>();
+    sc.ls_screen.clear();
+    sc.ls_global.clear();
+    sc.ls_loaded = false;
     sc.has_blur = false;
     sc.has_cursor_events = false;
     sc.prev_left_down = false;
@@ -9467,6 +9751,10 @@ extern "C" double fb_win_scene_get_time(const FbScene *scene) {
 
 extern "C" int32_t fb_win_scene_is_animated(const FbScene *scene) {
     return (scene && scene->dynamic) ? 1 : 0;
+}
+
+extern "C" void fb_win_scene_set_storage_dir(const char *dir) {
+    g_fb_scene_storage_dir = dir ? dir : "";
 }
 
 extern "C" void fb_win_scene_set_input(FbScene *scene, double screen_x, double screen_y, int32_t left_down) {
@@ -11954,6 +12242,102 @@ extern "C" int32_t fb_win_scene_selftest(void) {
             } else {
                 return -220;
             }
+        }
+        /* M3.3f SceneScript shared object + localStorage (get/set/delete/clear, screens/global
+         * locations, persisted JSON file, survives reopen while `shared` resets each open). */
+        {
+            const std::string sdir =
+                (std::filesystem::temp_directory_path() / "frame-blood-selftest-storage").generic_string();
+            std::error_code sec;
+            std::filesystem::remove_all(sdir, sec);
+            fb_win_scene_set_storage_dir(sdir.c_str());
+            const int W = 64, H = 36;
+            std::vector<uint8_t> img((size_t)W * H * 4);
+            auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+            auto open_storage = [&]() -> FbScene * {
+                FbScene *fx = nullptr;
+                const char *dir = "tests/fixtures/we-storage";
+                char diag[1024];
+                diag[0] = '\0';
+                if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) != 0 || !fx)
+                    return nullptr;
+                if (strstr(diag, "ignored") != nullptr || strstr(diag, "unsupported") != nullptr ||
+                    !fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return nullptr;
+                }
+                return fx;
+            };
+            int rc = 0;
+            FbScene *fx = open_storage();
+            if (!fx) {
+                rc = -235;
+            } else {
+                fb_win_scene_set_time(fx, 0.0);
+                /* fresh storage: count=0, shared empty, tool=8 -> writer (16,18) [0,0,0.28]=(0,0,71);
+                 * reader (40,18) reads shared after writer init: [1,0,0.22]=(255,0,56). */
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    rc = -235;
+                } else if (at(16, 18, 2) > 2 || at(16, 18, 1) > 2 || at(16, 18, 0) < 68 || at(16, 18, 0) > 74 ||
+                           at(40, 18, 2) < 250 || at(40, 18, 1) > 2 || at(40, 18, 0) < 53 || at(40, 18, 0) > 59) {
+                    rc = -236;
+                }
+                /* click writer: count=1 persisted, shared.clicks=1 seen by both layers ->
+                 * writer [0.1, 0.1, 0.28]=(26,26,71), reader [1, 0.1, 0.22]=(255,26,56). */
+                if (rc == 0) {
+                    fb_win_scene_set_input(fx, 16.0, 18.0, 1);
+                    if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) rc = -235;
+                    fb_win_scene_set_input(fx, 16.0, 18.0, 0);
+                    if (rc == 0 && (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0 ||
+                                    fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0))
+                        rc = -235;
+                    if (rc == 0 && (at(16, 18, 2) < 23 || at(16, 18, 2) > 28 || at(16, 18, 1) < 23 ||
+                                    at(16, 18, 1) > 28 || at(16, 18, 0) < 68 || at(16, 18, 0) > 74 ||
+                                    at(40, 18, 2) < 250 || at(40, 18, 1) < 23 || at(40, 18, 1) > 28 ||
+                                    at(40, 18, 0) < 53 || at(40, 18, 0) > 59))
+                        rc = -237;
+                }
+                fb_win_scene_close(fx);
+            }
+            /* reopen: count=1 loaded from the persisted file; shared.clicks is reset (0):
+             * writer [0.1, 0, 0.28]=(26,0,71), reader [1, 0, 0.22]=(255,0,56). */
+            if (rc == 0) {
+                fx = open_storage();
+                if (!fx) {
+                    rc = -235;
+                } else {
+                    fb_win_scene_set_time(fx, 0.0);
+                    if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                        rc = -235;
+                    } else if (at(16, 18, 2) < 23 || at(16, 18, 2) > 28 || at(16, 18, 1) > 2 ||
+                               at(16, 18, 0) < 68 || at(16, 18, 0) > 74 || at(40, 18, 2) < 250 ||
+                               at(40, 18, 1) > 2 || at(40, 18, 0) < 53 || at(40, 18, 0) > 59) {
+                        rc = -238;
+                    }
+                    fb_win_scene_close(fx);
+                }
+            }
+            /* after clearing the storage directory a third open starts from count=0 again. */
+            if (rc == 0) {
+                std::filesystem::remove_all(sdir, sec);
+                fx = open_storage();
+                if (!fx) {
+                    rc = -235;
+                } else {
+                    fb_win_scene_set_time(fx, 0.0);
+                    if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                        rc = -235;
+                    } else if (at(16, 18, 2) > 2 || at(16, 18, 1) > 2 || at(16, 18, 0) < 68 ||
+                               at(16, 18, 0) > 74 || at(40, 18, 2) < 250 || at(40, 18, 1) > 2 ||
+                               at(40, 18, 0) < 53 || at(40, 18, 0) > 59) {
+                        rc = -239;
+                    }
+                    fb_win_scene_close(fx);
+                }
+            }
+            std::filesystem::remove_all(sdir, sec);
+            fb_win_scene_set_storage_dir(nullptr);
+            if (rc != 0) return rc;
         }
         return 0;
     }

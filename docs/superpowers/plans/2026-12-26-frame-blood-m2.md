@@ -210,6 +210,12 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 47: M3.3f SceneScript shared + localStorage (0.46.0)
+
+- [x] shared object (read/write/compound/index, reset per open) + localStorage get/set/delete/clear with screen/global locations and file persistence + 100 KB limit + storage dir override API.
+- [x] Fixture tools/make_storage_fixture.ps1 + tests/fixtures/we-storage selftest -235..-239; shared in we-input hover layer GPU compare.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smokes; docs+version 0.46.0; commit+push+CI.
+
 ### Task 46: M3.3e SceneScript cursor hover + drag events (0.45.0)
 
 - [x] cursorEnter/cursorLeave/cursorMove parsing, hover tracking, drag capture (pressed layer gets cursorMove only), release resync.

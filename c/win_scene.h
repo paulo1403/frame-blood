@@ -90,6 +90,8 @@
  *   - M3.3e hover/drag cursor events: cursorEnter/cursorLeave/cursorMove with hover tracking,
  *     drag capture (only the pressed layer receives cursorMove while held) and leave/enter
  *     resynchronisation on release.
+ *   - M3.3f shared + localStorage: scene-wide `shared` object (reset per open) and persisted
+ *     `localStorage.get/set/delete/clear` (screen/global locations, JSON file per project).
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes
@@ -194,6 +196,15 @@ int32_t fb_win_scene_is_animated(const FbScene *scene);
  * input.cursorLeftDown, and engine.screenResolution (last output size in pixels).
  * Defaults to (0,0), button up, so selftests stay deterministic without a host. */
 void fb_win_scene_set_input(FbScene *scene, double screen_x, double screen_y, int32_t left_down);
+
+/* ---- M3.3f SceneScript shared + localStorage ----------------------------------------
+ * `shared` is a per-scene object shared by all scripts (fresh empty on every open).
+ * `localStorage.get(key, location?) / set(key, value, location?) / delete / clear` store JSON
+ * values (numbers, booleans, strings, arrays) in per-project files under
+ * %LOCALAPPDATA%/frame-blood/scene-storage/<hash>.json (two locations: "screen" default and
+ * "global"; localStorage.LOCATION_GLOBAL / LOCATION_SCREEN; <= 100,000 JSON bytes each).
+ * fb_win_scene_set_storage_dir overrides the storage directory (tests/tools; empty resets). */
+void fb_win_scene_set_storage_dir(const char *dir);
 
 /* ---- M3.2m audio reactivity (WASAPI loopback + FFT) --------------------------------
  * Bands: bass (20-200 Hz), mid (200-2000 Hz), treble (2000-12000 Hz) and level (2*RMS),

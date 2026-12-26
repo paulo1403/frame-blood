@@ -263,10 +263,14 @@ deferred (`docs/linux-status.md`).
 - **M3.3e cursor hover + drag events (DONE, 0.45.0)**: cursorEnter/cursorLeave/cursorMove with
   hover tracking, drag capture (move only to pressed layer while held), enter/move ordering;
   fixture we-cursor (-227..-234) and we-input hover layer in GPU-vs-CPU compare.
+- **M3.3f shared + localStorage (DONE, 0.46.0)**: scene-wide `shared` object + persisted
+  `localStorage` (get/set/delete/clear, screen/global locations, 100 KB limit, per-project JSON
+  file); fixture we-storage (-235..-239) incl. reopen persistence; shared write/read in we-input
+  GPU-vs-CPU compare.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
   user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
-  SceneScript (embedded QuickJS; full JS/closure semantics, localStorage/shared,
-  modules/import, scene-global scripts, engine.animate); puppet `.mdl`
+  SceneScript (embedded QuickJS; full JS/closure semantics, modules/import,
+  scene-global scripts, engine.animate); puppet `.mdl`
   skinning; 3D models/lighting; audio reactivity (WASAPI loopback + FFT); MP4-in-TEX textures;
   real-scene validation corpus (20-30 Workshop scenes on the owner machine, log skipped
   features).

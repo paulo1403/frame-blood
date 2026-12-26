@@ -78,7 +78,9 @@ export function cursorMove(event) {
   moves += 1;
 }
 export function update(value) {
-  return [enter / 10, leave / 10, moves / 20];
+  shared.enters = enter;
+  const e = shared.enters || 0;
+  return [e / 10, leave / 10, moves / 20];
 }
 '@
 $hvs = ConvertTo-Json $hoverScript -Compress

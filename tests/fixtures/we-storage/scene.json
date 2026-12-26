@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "writer", "solid": true, "origin": "16 18 0", "size": "4 4", "alpha": 1.0, "visible": true,
+      "color": { "value": "1 1 1", "script": "let count = 0;\nlet tool = 0;\nfunction init() {\n  count = localStorage.get('count') || 0;\n  shared.speed = 2;\n  shared.base = 10;\n  const hadT = localStorage.get('temp');\n  localStorage.set('temp', 3);\n  const gotT = localStorage.get('temp');\n  const delT = localStorage.delete('temp');\n  const goneT = localStorage.get('temp');\n  localStorage.set('x', 1, localStorage.LOCATION_GLOBAL);\n  const cleared = localStorage.clear(localStorage.LOCATION_GLOBAL);\n  const cx = localStorage.get('x', localStorage.LOCATION_GLOBAL);\n  localStorage.set('g', 7, localStorage.LOCATION_GLOBAL);\n  const gv = localStorage.get('g', localStorage.LOCATION_GLOBAL);\n  const sv = localStorage.get('g');\n  tool = (hadT === undefined ? 1 : 0) + (gotT === 3 ? 1 : 0) + (delT === true ? 1 : 0) + (goneT === undefined ? 1 : 0) + (cleared === true ? 1 : 0) + (cx === undefined ? 1 : 0) + (gv === 7 ? 1 : 0) + (sv === undefined ? 1 : 0);\n}\nexport function cursorClick(event) {\n  count += 1;\n  localStorage.set('count', count);\n  shared.clicks = (shared.clicks || 0) + 1;\n}\nexport function update(value) {\n  return [count / 10, (shared.clicks || 0) / 10, 0.2 + tool / 100];\n}" } },
+    { "id": 2, "name": "reader", "solid": true, "origin": "40 18 0", "size": "4 4", "alpha": 1.0, "visible": true,
+      "color": { "value": "1 1 1", "script": "export function update(value) {\n  return [shared.base / 10, (shared.clicks || 0) / 10, 0.2 + shared.speed / 100];\n}" } }
+  ]
+}
