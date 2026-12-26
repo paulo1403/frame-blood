@@ -255,10 +255,15 @@ deferred (`docs/linux-status.md`).
   (top-level + update/init/applyUserProperties), persistent ScriptRuntime globals, locals per
   call, event argument object with hasOwnProperty, console.log no-op; fixture we-events
   (-209..-212) and we-input events layer in GPU-vs-CPU compare.
+- **M3.3d SceneScript timers + cursor events (DONE, 0.44.0)**: arrow/function-expression
+  closures, engine.setTimeout/setInterval on the scene clock with cancel handles;
+  cursorDown/cursorUp/cursorClick with hit-testing, topmost layer selection, press capture
+  and cursorEvent worldPosition/localPosition; fixtures we-timer (-213..-219) and we-cursor
+  (-220..-226); we-input cursorClick move in GPU-vs-CPU selftest.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
   user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
-  SceneScript (embedded QuickJS; full language/closures, timers setTimeout/setInterval,
-  cursor events, localStorage/shared, modules, scene-global scripts); puppet `.mdl`
+  SceneScript (embedded QuickJS; full JS/closure semantics, cursorEnter/Leave/Move,
+  localStorage/shared, modules/import, scene-global scripts, engine.animate); puppet `.mdl`
   skinning; 3D models/lighting; audio reactivity (WASAPI loopback + FFT); MP4-in-TEX textures;
   real-scene validation corpus (20-30 Workshop scenes on the owner machine, log skipped
   features).

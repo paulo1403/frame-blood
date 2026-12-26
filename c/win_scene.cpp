@@ -1727,12 +1727,14 @@ struct Timeline {
 };
 
 /* ---- M3.2h minimal SceneScript (JS subset) bound to layer properties ---- */
+struct JsClosure;
 struct ScriptValue {
-    enum Type { Undef = 0, Num, Bool, Str, Arr, Builtin } type = Undef;
+    enum Type { Undef = 0, Num, Bool, Str, Arr, Builtin, Func } type = Undef;
     double num = 0.0;
     bool b = false;
     std::string s; /* string value, or builtin object name ("Math", "engine", "WEMath") */
     std::vector<ScriptValue> arr;
+    std::shared_ptr<JsClosure> fn; /* M3.3d arrow / function expression closure */
     static ScriptValue number(double v) {
         ScriptValue x;
         x.type = Num;
@@ -1761,6 +1763,12 @@ struct ScriptValue {
         ScriptValue x;
         x.type = Builtin;
         x.s = std::move(name);
+        return x;
+    }
+    static ScriptValue function(std::shared_ptr<JsClosure> c) {
+        ScriptValue x;
+        x.type = Func;
+        x.fn = std::move(c);
         return x;
     }
 };
@@ -1793,11 +1801,23 @@ struct ScriptCtx {
     double input_wx = 0.0, input_wy = 0.0; /* cursorWorldPosition (scene units) */
     bool input_left = false;               /* cursorLeftDown */
     double view_w = 0.0, view_h = 0.0;     /* engine.screenResolution */
+    /* M3.3d cursor event argument (CursorEvent worldPosition / localPosition). */
+    double ev_wx = 0.0, ev_wy = 0.0; /* worldPosition.x / y (z = 0) */
+    double ev_lx = 0.0, ev_ly = 0.0; /* localPosition.x / y (0..size, from top-left) */
 };
 struct ScriptPropBinding {
     std::string name;
     ScriptValue value;
     std::string user; /* optional project user-property key (overrides value at run time) */
+};
+/* M3.3d: pending engine.setTimeout / engine.setInterval callback (scene-clock seconds). */
+struct ScriptTimer {
+    int id = 0;
+    double delay = 0.0; /* seconds */
+    double due = 0.0;   /* scene time when the next callback is due */
+    bool interval = false;
+    bool active = true;
+    ScriptValue callback;
 };
 /* M3.3c: persistent per-script module state (top-level globals + one-shot lifecycle events). */
 struct ScriptRuntime {
@@ -1806,6 +1826,9 @@ struct ScriptRuntime {
     bool init_done = false;      /* init() executed */
     bool apply_user_done = false; /* applyUserProperties() executed with all user properties */
     bool failed = false;         /* a lifecycle/update error disabled this script */
+    /* M3.3d timers. */
+    std::vector<ScriptTimer> timers;
+    int next_timer_id = 1;
 };
 
 struct PropScript {
@@ -2618,6 +2641,11 @@ struct FbScene {
     bool input_left_down = false;
     double input_world_x = 0.0, input_world_y = 0.0;   /* cursor in scene units (derived per compose/draw) */
     double view_w = 0.0, view_h = 0.0;                  /* last output size in pixels */
+    /* M3.3d cursor events (cursorDown/cursorUp/cursorClick) + event argument state. */
+    bool has_cursor_events = false; /* any layer script exports a cursor event handler */
+    bool prev_left_down = false;    /* left button state at the previous compose/draw */
+    int cursor_press_layer = -1;    /* layer index captured at button press (-1 = none) */
+    double ev_wx = 0.0, ev_wy = 0.0, ev_lx = 0.0, ev_ly = 0.0; /* CursorEvent values */
     std::mutex audio_mutex;
     std::vector<float> audio_pending; /* mono samples awaiting a 1024-sample window */
     double audio_cur[4] = {0.0, 0.0, 0.0, 0.0}; /* smoothed band values under audio_mutex */
@@ -2639,6 +2667,14 @@ struct JsTok {
     std::string s;
 };
 
+/* M3.3d: a closure created by an arrow / function expression, with a snapshot of locals. */
+struct JsClosure {
+    std::vector<JsTok> body;
+    std::vector<std::string> params;
+    bool expr_body = false;
+    std::map<std::string, ScriptValue> captured;
+};
+
 struct ScriptFn {
     std::vector<JsTok> body; /* tokens inside { ... } followed by End */
     std::vector<std::string> params;
@@ -2650,6 +2686,10 @@ struct ScriptProgram {
     ScriptFn init;          /* export function init() */
     ScriptFn apply_user;    /* export function applyUserProperties(props) */
     std::string apply_param;
+    /* M3.3d cursor event handlers. */
+    ScriptFn cursor_down;   /* export function cursorDown(event) */
+    ScriptFn cursor_up;     /* export function cursorUp(event) */
+    ScriptFn cursor_click;  /* export function cursorClick(event) */
 };
 
 static bool fb_js_tokenize(const std::string &src, std::vector<JsTok> &out, std::string &err) {
@@ -2851,6 +2891,15 @@ static bool fb_js_extract_update(const std::vector<JsTok> &all, ScriptProgram &o
                 out.apply_param = fn.params.empty() ? "changedUserProperties" : fn.params[0];
                 out.apply_user = std::move(fn);
                 have_any = true;
+            } else if (fname == "cursorDown") {
+                out.cursor_down = std::move(fn);
+                have_any = true;
+            } else if (fname == "cursorUp") {
+                out.cursor_up = std::move(fn);
+                have_any = true;
+            } else if (fname == "cursorClick") {
+                out.cursor_click = std::move(fn);
+                have_any = true;
             }
             continue;
         }
@@ -2996,6 +3045,7 @@ struct JsInterp {
     std::map<std::string, ScriptValue> vars;
     std::map<std::string, ScriptValue> *globals = nullptr; /* M3.3c persistent module variables */
     bool module_scope = false;                             /* top-level run: declarations go to globals */
+    ScriptRuntime *rt = nullptr;                           /* M3.3d timer storage for this script */
     const ScriptCtx *ctx = nullptr;
     double now = 0.0;
     int steps = 0;
@@ -3166,6 +3216,8 @@ struct JsInterp {
         return args;
     }
 
+    ScriptValue call_closure(const ScriptValue &fnv, const std::vector<ScriptValue> &args);
+
     ScriptValue call_builtin(const std::string &obj, const std::string &fn, std::vector<ScriptValue> &args) {
         auto arg = [&](size_t i) { return i < args.size() ? to_num(args[i]) : std::nan(""); };
         if (obj == "changedProperties") {
@@ -3238,6 +3290,29 @@ struct JsInterp {
         }
         if (obj == "engine") {
             if (fn == "getTime" || fn == "runtime") return ScriptValue::number(now);
+            if (fn == "setTimeout" || fn == "setInterval") {
+                /* M3.3d timers: schedule callback on the scene clock; returns a cancel handle. */
+                if (!rt) {
+                    fail(fn + " unavailable");
+                    return ScriptValue();
+                }
+                if (args.empty() || args[0].type != ScriptValue::Func) {
+                    fail(fn + " needs a callback function");
+                    return ScriptValue();
+                }
+                double ms = args.size() > 1 ? to_num(args[1]) : 0.0;
+                if (!std::isfinite(ms) || ms < 0.0) ms = 0.0;
+                if (fn == "setInterval" && !(ms > 0.0)) return ScriptValue(); /* invalid interval -> null */
+                ScriptTimer t;
+                t.id = rt->next_timer_id++;
+                t.delay = ms / 1000.0;
+                t.due = now + t.delay;
+                t.interval = fn == "setInterval";
+                t.active = true;
+                t.callback = args[0];
+                rt->timers.push_back(std::move(t));
+                return ScriptValue::builtin("timer:" + std::to_string(rt->next_timer_id - 1));
+            }
             fail("unsupported engine." + fn);
             return ScriptValue();
         }
@@ -3440,6 +3515,26 @@ struct JsInterp {
             fail("unsupported engine.screenResolution." + prop);
             return ScriptValue();
         }
+        if (obj == "cursorEvent") {
+            if (prop == "worldPosition") return ScriptValue::builtin("cursorEvent.worldPosition");
+            if (prop == "localPosition") return ScriptValue::builtin("cursorEvent.localPosition");
+            fail("unsupported cursorEvent." + prop);
+            return ScriptValue();
+        }
+        if (obj == "cursorEvent.worldPosition") {
+            if (prop == "x") return ScriptValue::number(ctx ? ctx->ev_wx : 0.0);
+            if (prop == "y") return ScriptValue::number(ctx ? ctx->ev_wy : 0.0);
+            if (prop == "z") return ScriptValue::number(0.0);
+            fail("unsupported cursorEvent.worldPosition." + prop);
+            return ScriptValue();
+        }
+        if (obj == "cursorEvent.localPosition") {
+            if (prop == "x") return ScriptValue::number(ctx ? ctx->ev_lx : 0.0);
+            if (prop == "y") return ScriptValue::number(ctx ? ctx->ev_ly : 0.0);
+            if (prop == "z") return ScriptValue::number(0.0);
+            fail("unsupported cursorEvent.localPosition." + prop);
+            return ScriptValue();
+        }
         if (obj == "input") {
             if (prop == "cursorLeftDown") return ScriptValue::boolean(ctx && ctx->input_left);
             if (prop == "cursorWorldPosition") return ScriptValue::builtin("input.cursorWorldPosition");
@@ -3560,6 +3655,100 @@ struct JsInterp {
         fail("unsupported animation layer setting '" + prop + "'");
     }
 
+    /* M3.3d closure creation helpers (arrow `(a) => body` / `x => body`, `function(...) { }`). */
+    bool arrow_ahead() const {
+        if (!is_sym("(")) return false;
+        size_t j = pos + 1;
+        while (j < toks->size()) {
+            const JsTok &t = (*toks)[j];
+            if (t.kind == JsTok::Sym && t.s == ")")
+                return j + 1 < toks->size() && (*toks)[j + 1].kind == JsTok::Sym && (*toks)[j + 1].s == "=>";
+            if (t.kind == JsTok::Id) {
+                j++;
+                continue;
+            }
+            if (t.kind == JsTok::Sym && t.s == ",") {
+                j++;
+                continue;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    ScriptValue finish_arrow(std::vector<std::string> params, bool block_only) {
+        auto cl = std::make_shared<JsClosure>();
+        cl->params = std::move(params);
+        cl->captured = vars;
+        if (is_sym("{")) {
+            pos++;
+            const size_t start = pos;
+            int depth = 1;
+            while (pos < toks->size() && (*toks)[pos].kind != JsTok::End) {
+                const JsTok &t = (*toks)[pos];
+                if (t.kind == JsTok::Sym) {
+                    if (t.s == "{") depth++;
+                    else if (t.s == "}") {
+                        depth--;
+                        if (depth == 0) break;
+                    }
+                }
+                pos++;
+            }
+            if (cur().kind == JsTok::End) {
+                fail("unterminated function body");
+                return ScriptValue();
+            }
+            cl->body.assign(toks->begin() + (ptrdiff_t)start, toks->begin() + (ptrdiff_t)pos);
+            JsTok e;
+            e.kind = JsTok::End;
+            cl->body.push_back(e);
+            pos++; /* } */
+            cl->expr_body = false;
+        } else {
+            if (block_only) {
+                fail("expected '{' after function parameters");
+                return ScriptValue();
+            }
+            cl->expr_body = true;
+            const size_t start = pos;
+            int depth = 0;
+            while (pos < toks->size() && (*toks)[pos].kind != JsTok::End) {
+                const JsTok &t = (*toks)[pos];
+                if (t.kind == JsTok::Sym) {
+                    if (t.s == "(" || t.s == "[" || t.s == "{") depth++;
+                    else if (t.s == ")" || t.s == "]" || t.s == "}") {
+                        if (depth == 0) break;
+                        depth--;
+                    } else if (depth == 0 && (t.s == "," || t.s == ";")) {
+                        break;
+                    }
+                }
+                pos++;
+            }
+            cl->body.assign(toks->begin() + (ptrdiff_t)start, toks->begin() + (ptrdiff_t)pos);
+            JsTok e;
+            e.kind = JsTok::End;
+            cl->body.push_back(e);
+        }
+        return ScriptValue::function(cl);
+    }
+
+    ScriptValue parse_arrow_paren() {
+        pos++; /* ( */
+        std::vector<std::string> params;
+        while (!failed && !is_sym(")")) {
+            if (cur().kind == JsTok::Id) params.push_back(cur().s);
+            pos++;
+        }
+        expect_sym(")");
+        if (!eat_sym("=>")) {
+            fail("expected '=>'");
+            return ScriptValue();
+        }
+        return finish_arrow(std::move(params), false);
+    }
+
     ScriptValue primary() {
         tick();
         if (failed) return ScriptValue();
@@ -3576,6 +3765,29 @@ struct JsInterp {
         }
         if (t.kind == JsTok::Id) {
             std::string name = t.s;
+            if (name == "function") {
+                pos++; /* function */
+                if (cur().kind == JsTok::Id) pos++; /* optional name */
+                if (!eat_sym("(")) {
+                    fail("expected '(' after function");
+                    return ScriptValue();
+                }
+                std::vector<std::string> params;
+                while (!failed && !is_sym(")")) {
+                    if (cur().kind == JsTok::Id) params.push_back(cur().s);
+                    else if (!is_sym(",")) {
+                        fail("bad function parameter");
+                        return ScriptValue();
+                    }
+                    pos++;
+                }
+                expect_sym(")");
+                return finish_arrow(std::move(params), true);
+            }
+            if (peek().kind == JsTok::Sym && peek().s == "=>") {
+                pos += 2;
+                return finish_arrow({name}, false);
+            }
             if (name == "true" || name == "false") {
                 pos++;
                 return ScriptValue::boolean(name == "true");
@@ -3607,6 +3819,7 @@ struct JsInterp {
             pos++;
             return get_var(name);
         }
+        if (arrow_ahead()) return parse_arrow_paren();
         if (eat_sym("(")) {
             ScriptValue v = expr();
             expect_sym(")");
@@ -3694,8 +3907,23 @@ struct JsInterp {
                     base = ScriptValue();
                 }
             } else if (is_sym("(")) {
-                fail("unsupported function call");
-                break;
+                if (base.type == ScriptValue::Func) {
+                    /* M3.3d: call a closure value (e.g. timer callback variable). */
+                    std::vector<ScriptValue> args = parse_args();
+                    base = call_closure(base, args);
+                } else if (base.type == ScriptValue::Builtin && base.s.rfind("timer:", 0) == 0) {
+                    /* M3.3d: calling the handle returned by setTimeout/setInterval cancels it. */
+                    (void)parse_args();
+                    if (rt) {
+                        const int id = std::atoi(base.s.c_str() + 6);
+                        for (ScriptTimer &tm : rt->timers)
+                            if (tm.id == id) tm.active = false;
+                    }
+                    base = ScriptValue();
+                } else {
+                    fail("unsupported function call");
+                    break;
+                }
             } else {
                 break;
             }
@@ -4076,6 +4304,56 @@ struct JsInterp {
     }
 };
 
+/* M3.3d: invocation of a closure value (arrow / function expression) with shared module globals. */
+static bool fb_js_invoke(const JsClosure &cl, const std::vector<ScriptValue> &args, const ScriptCtx *ctx, double now,
+                         ScriptRuntime *rt, std::map<std::string, ScriptValue> *globals, ScriptValue &ret,
+                         std::string &err) {
+    JsInterp in;
+    in.toks = &cl.body;
+    in.now = now;
+    in.ctx = ctx;
+    in.rt = rt;
+    in.globals = globals;
+    in.module_scope = false;
+    in.vars = cl.captured;
+    for (size_t i = 0; i < cl.params.size(); i++)
+        in.vars[cl.params[i]] = i < args.size() ? args[i] : ScriptValue();
+    JsInterp::Flow flow = JsInterp::FlNormal;
+    if (cl.expr_body) {
+        ret = in.expr();
+    } else {
+        while (!in.failed && in.cur().kind != JsTok::End) {
+            flow = in.exec_stmt(ret);
+            if (flow == JsInterp::FlReturn) break;
+            if (flow == JsInterp::FlBreak || flow == JsInterp::FlContinue) break;
+        }
+    }
+    if (in.failed) {
+        err = in.err;
+        return false;
+    }
+    if (flow == JsInterp::FlBreak || flow == JsInterp::FlContinue) {
+        err = "bad control flow";
+        return false;
+    }
+    return true;
+}
+
+ScriptValue JsInterp::call_closure(const ScriptValue &fnv, const std::vector<ScriptValue> &args) {
+    if (fnv.type != ScriptValue::Func || !fnv.fn) {
+        fail("not a function");
+        return ScriptValue();
+    }
+    ScriptValue ret;
+    std::string err;
+    if (!fb_js_invoke(*fnv.fn, args, ctx, now, rt, globals, ret, err)) {
+        if (std::getenv("FB_SCRIPT_DEBUG")) std::fprintf(stderr, "script error: %s\n", err.c_str());
+        fail("callback error: " + err);
+        return ScriptValue();
+    }
+    return ret;
+}
+
 /* M3.3c: executes one script body with fresh locals seeded by `seed` and the persistent module
  * globals from ps.rt. `module_scope` routes top-level declarations into the globals map. */
 static bool fb_js_run_body(const PropScript &ps, const std::vector<JsTok> &toks, double now, const ScriptCtx *ctx,
@@ -4086,6 +4364,7 @@ static bool fb_js_run_body(const PropScript &ps, const std::vector<JsTok> &toks,
     in.toks = &toks;
     in.now = now;
     in.ctx = ctx;
+    in.rt = ps.rt.get();
     in.globals = &ps.rt->globals;
     in.module_scope = module_scope;
     in.vars = std::move(seed);
@@ -4104,13 +4383,12 @@ static bool fb_js_run_body(const PropScript &ps, const std::vector<JsTok> &toks,
     return true;
 }
 
-static bool fb_script_eval(const PropScript &ps, const ScriptValue &arg, double now, ScriptValue &out,
-                            const ScriptCtx *ctx = nullptr) {
+/* M3.3c: one-shot lifecycle in WE order: module top-level, init(), applyUserProperties(all). */
+static bool fb_script_lifecycle(const PropScript &ps, double now, const ScriptCtx *ctx) {
     if (!ps.prog || !ps.rt) return false;
     ScriptRuntime &rt = *ps.rt;
     if (rt.failed) return false;
     ScriptValue dummy;
-    /* One-shot lifecycle in WE order: module top-level, init(), applyUserProperties(all). */
     if (!rt.loaded) {
         rt.loaded = true;
         if (!fb_js_run_body(ps, ps.prog->top, now, ctx, {}, true, false, dummy)) {
@@ -4138,6 +4416,46 @@ static bool fb_script_eval(const PropScript &ps, const ScriptValue &arg, double 
             }
         }
     }
+    return true;
+}
+
+/* M3.3d: fires due setTimeout/setInterval callbacks on the scene clock (max 16 per pump). */
+static bool fb_script_timers(const PropScript &ps, double now, const ScriptCtx *ctx) {
+    if (!ps.rt) return false;
+    ScriptRuntime &rt = *ps.rt;
+    int fired = 0;
+    for (size_t i = 0; i < rt.timers.size() && fired < 16; i++) {
+        ScriptTimer &tm = rt.timers[i];
+        while (tm.active && now + 1e-9 >= tm.due && fired < 16) {
+            if (tm.interval) tm.due += tm.delay;
+            else tm.active = false;
+            fired++;
+            if (tm.callback.type != ScriptValue::Func || !tm.callback.fn) {
+                tm.active = false;
+                continue;
+            }
+            ScriptValue ret;
+            std::string err;
+            if (!fb_js_invoke(*tm.callback.fn, {}, ctx, now, &rt, &rt.globals, ret, err)) {
+                if (std::getenv("FB_SCRIPT_DEBUG")) std::fprintf(stderr, "script timer error: %s\n", err.c_str());
+                rt.failed = true;
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* Lifecycle + due timers; used before update() and before cursor event handlers. */
+static bool fb_script_pump(const PropScript &ps, double now, const ScriptCtx *ctx) {
+    if (!fb_script_lifecycle(ps, now, ctx)) return false;
+    return fb_script_timers(ps, now, ctx);
+}
+
+static bool fb_script_eval(const PropScript &ps, const ScriptValue &arg, double now, ScriptValue &out,
+                            const ScriptCtx *ctx = nullptr) {
+    if (!ps.prog || !ps.rt) return false;
+    if (!fb_script_pump(ps, now, ctx)) return false;
     if (ps.prog->body.empty()) return false;
     std::map<std::string, ScriptValue> seed;
     seed["value"] = arg;
@@ -4284,6 +4602,10 @@ static ScriptCtx fb_make_script_ctx(const FbScene &sc, const Layer &L, double t,
     c.input_left = sc.input_left_down;
     c.view_w = sc.view_w;
     c.view_h = sc.view_h;
+    c.ev_wx = sc.ev_wx;
+    c.ev_wy = sc.ev_wy;
+    c.ev_lx = sc.ev_lx;
+    c.ev_ly = sc.ev_ly;
     if (anims && L.kind == LayerKind::Puppet && L.puppet) {
         c.anims = anims;
         c.anim_defs = &L.puppet_layers;
@@ -4359,6 +4681,117 @@ static void fb_eval_scripts(const FbScene &sc, const Layer &base, Layer &out, do
             if (!vis) out.skip = true;
         }
     }
+}
+
+/* ---- M3.3d cursor events (cursorDown / cursorUp / cursorClick) ---- */
+
+/* All scripts bound to a layer's dynamic properties (any of them may export cursor events). */
+static bool fb_layer_has_cursor(const Layer &L) {
+    const PropScript *slots[] = {&L.sc_origin,  &L.sc_scale, &L.sc_angles, &L.sc_color,
+                                 &L.sc_alpha,   &L.sc_brightness, &L.sc_visible};
+    for (const PropScript *ps : slots) {
+        if (!ps->prog) continue;
+        if (!ps->prog->cursor_down.body.empty() || !ps->prog->cursor_up.body.empty() ||
+            !ps->prog->cursor_click.body.empty())
+            return true;
+    }
+    return false;
+}
+
+/* Inverse-transforms a world point into a layer's local box (localPosition from top-left). */
+static bool fb_layer_hit(const Layer &L, double wx, double wy, double &lx, double &ly) {
+    if (L.skip || L.w <= 0.0 || L.h <= 0.0) return false;
+    const double det = L.world.a * L.world.d - L.world.b * L.world.c;
+    if (!std::isfinite(det) || std::fabs(det) < 1e-12) return false;
+    const double dx = wx - L.world.tx, dy = wy - L.world.ty;
+    const double px = (L.world.d * dx - L.world.b * dy) / det;
+    const double py = (-L.world.c * dx + L.world.a * dy) / det;
+    if (std::fabs(px) > L.w * 0.5 || std::fabs(py) > L.h * 0.5) return false;
+    lx = px + L.w * 0.5;
+    ly = L.h * 0.5 - py;
+    return true;
+}
+
+static void fb_layer_local(const Layer &L, double wx, double wy, double &lx, double &ly) {
+    const double det = L.world.a * L.world.d - L.world.b * L.world.c;
+    if (!std::isfinite(det) || std::fabs(det) < 1e-12) {
+        lx = ly = 0.0;
+        return;
+    }
+    const double dx = wx - L.world.tx, dy = wy - L.world.ty;
+    lx = (L.world.d * dx - L.world.b * dy) / det + L.w * 0.5;
+    ly = L.h * 0.5 - (-L.world.c * dx + L.world.a * dy) / det;
+}
+
+/* which: 0 cursorDown, 1 cursorUp, 2 cursorClick. Runs every matching script on the layer. */
+static void fb_fire_layer_cursor(FbScene &sc, int idx, int which, double lx, double ly) {
+    if (idx < 0 || (size_t)idx >= sc.layers.size() || (size_t)idx >= sc.eval_layers.size()) return;
+    Layer &base = sc.layers[(size_t)idx];
+    PropScript *slots[] = {&base.sc_origin, &base.sc_scale, &base.sc_angles, &base.sc_color,
+                           &base.sc_alpha,  &base.sc_brightness, &base.sc_visible};
+    sc.ev_wx = sc.input_world_x;
+    sc.ev_wy = sc.input_world_y;
+    sc.ev_lx = lx;
+    sc.ev_ly = ly;
+    for (PropScript *ps : slots) {
+        if (!ps->prog || !ps->rt) continue;
+        const ScriptFn *fn = which == 0   ? &ps->prog->cursor_down
+                             : which == 1 ? &ps->prog->cursor_up
+                                          : &ps->prog->cursor_click;
+        if (fn->body.empty()) continue;
+        std::map<std::string, ScriptValue> lp, sp;
+        ScriptCtx ctx = fb_make_script_ctx(sc, base, sc.anim_time, lp, sp, nullptr);
+        if (!fb_script_pump(*ps, sc.anim_time, &ctx)) continue;
+        std::map<std::string, ScriptValue> seed;
+        seed[fn->params.empty() ? std::string("event") : fn->params[0]] = ScriptValue::builtin("cursorEvent");
+        ScriptValue ret;
+        if (!fb_js_run_body(*ps, fn->body, sc.anim_time, &ctx, std::move(seed), false, false, ret)) {
+            if (std::getenv("FB_SCRIPT_DEBUG")) std::fprintf(stderr, "cursor event handler failed\n");
+        }
+    }
+    sc.ev_wx = sc.ev_wy = sc.ev_lx = sc.ev_ly = 0.0;
+}
+
+/* Detects left-button transitions between compose/draw calls and dispatches cursor events to the
+ * topmost scripted layer under the cursor: cursorDown on press, cursorUp on the pressed layer on
+ * release, cursorClick when released over that same layer (after cursorUp). */
+static void fb_cursor_events(FbScene &sc, double now) {
+    (void)now;
+    if (!sc.has_cursor_events) {
+        sc.prev_left_down = sc.input_left_down;
+        sc.cursor_press_layer = -1;
+        return;
+    }
+    const bool down = sc.input_left_down;
+    const bool pressed = down && !sc.prev_left_down;
+    const bool released = !down && sc.prev_left_down;
+    const double wx = sc.input_world_x, wy = sc.input_world_y;
+    if (pressed) {
+        sc.cursor_press_layer = -1;
+        for (int i = (int)sc.eval_layers.size() - 1; i >= 0; i--) {
+            const Layer &L = sc.eval_layers[(size_t)i];
+            if (L.kind != LayerKind::Solid && L.kind != LayerKind::Image) continue;
+            double lx = 0.0, ly = 0.0;
+            if (!fb_layer_hit(L, wx, wy, lx, ly)) continue;
+            if (!fb_layer_has_cursor(L)) continue;
+            sc.cursor_press_layer = i;
+            fb_fire_layer_cursor(sc, i, 0, lx, ly);
+            break;
+        }
+    }
+    if (released) {
+        const int pi = sc.cursor_press_layer;
+        sc.cursor_press_layer = -1;
+        if (pi >= 0 && (size_t)pi < sc.eval_layers.size() && (size_t)pi < sc.layers.size()) {
+            double lx = 0.0, ly = 0.0;
+            fb_layer_local(sc.eval_layers[(size_t)pi], wx, wy, lx, ly);
+            fb_fire_layer_cursor(sc, pi, 1, lx, ly);
+            double hx = 0.0, hy = 0.0;
+            if (fb_layer_hit(sc.eval_layers[(size_t)pi], wx, wy, hx, hy))
+                fb_fire_layer_cursor(sc, pi, 2, hx, hy);
+        }
+    }
+    sc.prev_left_down = down;
 }
 
 static std::shared_ptr<Texture> fb_load_texture(TexCache &cache, const std::string &raw,
@@ -7276,6 +7709,10 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
     sc.animated = false;
     sc.dynamic = false;
     sc.has_blur = false;
+    sc.has_cursor_events = false;
+    sc.prev_left_down = false;
+    sc.cursor_press_layer = -1;
+    sc.ev_wx = sc.ev_wy = sc.ev_lx = sc.ev_ly = 0.0;
     sc.blur_a.clear();
     sc.blur_b.clear();
     for (const Layer &L : sc.layers) {
@@ -7296,6 +7733,7 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             sc.animated = true;
             sc.dynamic = true;
         }
+        if (fb_layer_has_cursor(L)) sc.has_cursor_events = true;
         if (L.kind == LayerKind::Particle && L.particle && L.particle->has_override_script()) sc.dynamic = true;
         bool has_scroll = false, has_blur = false, fx_playing = false;
         for (const LayerEffect &ef : L.effects) {
@@ -8134,6 +8572,7 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
 
     fb_scene_set_view(sc, (double)ow, (double)oh);
     fb_build_eval(sc);
+    fb_cursor_events(sc, sc.anim_time);
     const std::vector<Layer> &layers_now = sc.animated ? sc.eval_layers : sc.layers;
 
     /* Rasterizes one layer (quad, sprite frame, tint/alpha, scroll) over dst_canvas. */
@@ -11241,6 +11680,125 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -209;
             }
         }
+        /* M3.3d SceneScript timers + closures: setTimeout/setInterval callbacks on the scene
+         * clock, arrow expression/block bodies, function expressions, cancel handle. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-timer";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "ignored") != nullptr || strstr(diag, "unsupported") != nullptr ||
+                    !fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -213;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto check = [&](double t, int rlo, int rhi, int glo, int ghi, int code) -> int {
+                    fb_win_scene_set_time(fx, t);
+                    if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) return -213;
+                    const int R = at(16, 18, 2), G = at(16, 18, 1), B = at(16, 18, 0);
+                    if (R < rlo || R > rhi || G < glo || G > ghi || B < 48 || B > 54) return code;
+                    return 0;
+                };
+                int rc = 0;
+                /* t=0: init scheduled timers, none due yet: [0, 0, 0.2] -> (0, 0, 51). */
+                if (rc == 0) rc = check(0.0, 0, 2, 0, 2, -214);
+                /* t=0.06: 50 ms timeout (arrow expression) fired: acc=1 -> R~1. */
+                if (rc == 0) rc = check(0.06, 0, 4, 0, 2, -215);
+                /* t=0.26: 250 ms interval fired: acc=11, ticks=1 -> R~14, G~26. */
+                if (rc == 0) rc = check(0.26, 12, 16, 23, 28, -216);
+                /* t=0.51: interval (due 0.5) + 500 ms timeout (function expression): acc=121,
+                 * ticks=2 -> R~154, G~51. */
+                if (rc == 0) rc = check(0.51, 152, 157, 49, 53, -217);
+                /* t=0.76: interval due 0.75: acc=131, ticks=3 -> R~167, G~76. */
+                if (rc == 0) rc = check(0.76, 165, 169, 74, 79, -218);
+                /* t=1.01: interval due 1.0: acc=141, ticks=4 -> R~180, G~102; B stays ~51
+                 * (the cancelled 100 ms timeout never fired). */
+                if (rc == 0) rc = check(1.01, 178, 182, 100, 104, -219);
+                fb_win_scene_close(fx);
+                if (rc != 0) return rc;
+            } else {
+                return -213;
+            }
+        }
+        /* M3.3d SceneScript cursor events: cursorDown/cursorUp/cursorClick, hit-testing,
+         * topmost layer selection, CursorEvent.localPosition, release-elsewhere semantics. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-cursor";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "ignored") != nullptr || strstr(diag, "unsupported") != nullptr ||
+                    !fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -220;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto shot = [&]() -> bool { return fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) == 0; };
+                fb_win_scene_set_time(fx, 0.0);
+                /* default (no click): box [0,0,0] at (18,12) (world 18,24). */
+                if (!shot() || at(18, 12, 2) > 3 || at(18, 12, 1) > 3 || at(18, 12, 0) > 3) {
+                    fb_win_scene_close(fx);
+                    return -221;
+                }
+                /* press at world (18,24) -> screen pixel (18,12): cursorDown fires (events=1,
+                 * lastLocalX=2); next steady compose shows [1/200, 0, 2/8] -> R1 G0 B64. */
+                fb_win_scene_set_input(fx, 18.0, 12.0, 1);
+                if (!shot() || !shot() || at(18, 12, 2) > 4 || at(18, 12, 1) > 2 || at(18, 12, 0) < 61 ||
+                    at(18, 12, 0) > 67) {
+                    fb_win_scene_close(fx);
+                    return -222;
+                }
+                /* release on the box: cursorUp (+10) then cursorClick (+100, clicks=1) ->
+                 * [111/200, 0.1, 0.25] = R142 G26 B64. */
+                fb_win_scene_set_input(fx, 18.0, 12.0, 0);
+                if (!shot() || !shot() || at(18, 12, 2) < 139 || at(18, 12, 2) > 145 || at(18, 12, 1) < 24 ||
+                    at(18, 12, 1) > 28 || at(18, 12, 0) < 61 || at(18, 12, 0) > 67) {
+                    fb_win_scene_close(fx);
+                    return -223;
+                }
+                /* press box, drag off (still down) and release elsewhere: cursorUp fires on the
+                 * pressed box (+10), cursorClick does not: events=122, clicks=1 -> R156 G26 B64. */
+                fb_win_scene_set_input(fx, 18.0, 12.0, 1);
+                shot();
+                fb_win_scene_set_input(fx, 8.0, 28.0, 1);
+                shot();
+                fb_win_scene_set_input(fx, 8.0, 28.0, 0);
+                shot();
+                if (!shot() || at(18, 12, 2) < 152 || at(18, 12, 2) > 159 || at(18, 12, 1) < 24 ||
+                    at(18, 12, 1) > 28 || at(18, 12, 0) < 61 || at(18, 12, 0) > 67) {
+                    fb_win_scene_close(fx);
+                    return -224;
+                }
+                /* click at world (22,24) -> screen pixel (22,12): cover is topmost, its
+                 * cursorClick hits=1 -> cover [0, 0.1, 0] = R0 G26 B0. */
+                fb_win_scene_set_input(fx, 22.0, 12.0, 1);
+                shot();
+                fb_win_scene_set_input(fx, 22.0, 12.0, 0);
+                shot();
+                if (!shot() || at(22, 12, 2) > 3 || at(22, 12, 1) < 24 || at(22, 12, 1) > 28 ||
+                    at(22, 12, 0) > 3) {
+                    fb_win_scene_close(fx);
+                    return -225;
+                }
+                /* the covered box received no cursorDown/cursorClick from the cover click:
+                 * still [122/200, 0.1, 0.25] = R156 G26 B64 at (18,12). */
+                if (at(18, 12, 2) < 152 || at(18, 12, 2) > 159 || at(18, 12, 1) < 24 || at(18, 12, 1) > 28 ||
+                    at(18, 12, 0) < 61 || at(18, 12, 0) > 67) {
+                    fb_win_scene_close(fx);
+                    return -226;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -220;
+            }
+        }
         return 0;
     }
     return 0;
@@ -11965,6 +12523,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
     try {
         fb_scene_set_view(*scene, (double)out_w, (double)out_h);
         fb_build_eval(*scene);
+        fb_cursor_events(*scene, scene->anim_time);
         const std::vector<Layer> &layers_now = scene->animated ? scene->eval_layers : scene->layers;
         std::vector<DrawItem> items;
         items.reserve(layers_now.size());
@@ -12662,6 +13221,67 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                                 }
                             }
                             ctx->Unmap(staging, 0);
+                            /* M3.3d: cursor events (cursorDown/cursorUp/cursorClick) + cursorClick
+                             * moving the `events` layer from world (56,8) to (52,12); then compare
+                             * GPU vs CPU in the steady post-click state. */
+                            if (result == 0) {
+                                fb_win_scene_set_input(in_scene, 224.0, 112.0, 0);
+                                if (fb_win_scene_compose(in_scene, 0.0, 0.0, cpu.data(), W, H) != 0) result = -38;
+                            }
+                            if (result == 0) {
+                                fb_win_scene_set_input(in_scene, 224.0, 112.0, 1);
+                                if (fb_win_scene_compose(in_scene, 0.0, 0.0, cpu.data(), W, H) != 0) result = -38;
+                            }
+                            if (result == 0) {
+                                fb_win_scene_set_input(in_scene, 224.0, 112.0, 0);
+                                if (fb_win_scene_compose(in_scene, 0.0, 0.0, cpu.data(), W, H) != 0) result = -38;
+                            }
+                            if (result == 0) {
+                                if (fb_win_scene_gpu_draw(in_scene, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                                    result = -39;
+                                } else {
+                                    ctx->CopyResource(staging, target);
+                                    D3D11_MAPPED_SUBRESOURCE m2 = {};
+                                    hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &m2);
+                                    if (FAILED(hr) || !m2.pData) {
+                                        result = -40;
+                                    } else {
+                                        if (fb_win_scene_compose(in_scene, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                            result = -41;
+                                        } else {
+                                            size_t bad2 = 0;
+                                            int md2 = 0;
+                                            if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(m2.pData),
+                                                                m2.RowPitch, cpu.data(), W, H, &bad2, &md2)) {
+                                                fprintf(stderr,
+                                                        "fb_win_scene_gpu_selftest: we-input cursor events: "
+                                                        "%zu/%d pixels exceed tolerance (max diff %d)\n",
+                                                        bad2, W * H, md2);
+                                                result = -42;
+                                            } else {
+                                                /* Blue layer now at world (52,12) -> pixel (208,96); old
+                                                 * spot (224,112) is background (B ~ 76). GPU staging is
+                                                 * RGBA (B +2), CPU buffer BGRA (B +0). */
+                                                const uint8_t *gr2 = reinterpret_cast<const uint8_t *>(m2.pData) +
+                                                                     (size_t)96 * m2.RowPitch;
+                                                const uint8_t *cr2 = cpu.data() + (size_t)96 * (size_t)W * 4;
+                                                const uint8_t *gold = reinterpret_cast<const uint8_t *>(m2.pData) +
+                                                                      (size_t)112 * m2.RowPitch;
+                                                if (gr2[208 * 4 + 2] < 230 || cr2[208 * 4 + 0] < 230 ||
+                                                    cr2[208 * 4 + 2] > 40 || gold[224 * 4 + 2] > 150) {
+                                                    fprintf(stderr,
+                                                            "gpu_selftest cursor events pixel: new gpu B=%d R=%d cpu "
+                                                            "B=%d R=%d old gpu B=%d\n",
+                                                            gr2[208 * 4 + 2], gr2[208 * 4 + 0], cr2[208 * 4 + 0],
+                                                            cr2[208 * 4 + 2], gold[224 * 4 + 2]);
+                                                    result = -43;
+                                                }
+                                            }
+                                        }
+                                        ctx->Unmap(staging, 0);
+                                    }
+                                }
+                            }
                         }
                     }
                 }

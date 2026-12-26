@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "box", "image": "models/dot.json", "size": "8 4", "alpha": 1.0, "visible": true,
+      "origin": "20 24 0",
+      "color": { "value": "1 1 1", "script": "let events = 0;\nlet clicks = 0;\nlet lastLocalX = 0;\nexport function cursorDown(event) {\n  events += 1;\n  lastLocalX = event.localPosition.x;\n}\nexport function cursorUp(event) {\n  events += 10;\n}\nexport function cursorClick(event) {\n  events += 100;\n  clicks += 1;\n  lastLocalX = event.localPosition.x;\n}\nexport function update(value) {\n  return [events / 200, clicks / 10, lastLocalX / 8];\n}" } },
+    { "id": 2, "name": "pad", "image": "models/dot.json", "size": "8 4", "alpha": 1.0, "visible": true,
+      "origin": "44 12 0", "color": "1 1 1" },
+    { "id": 3, "name": "cover", "image": "models/dot.json", "size": "4 4", "alpha": 1.0, "visible": true,
+      "origin": "22 24 0",
+      "color": { "value": "1 1 1", "script": "let hits = 0;\nexport function cursorClick(event) {\n  hits += 1;\n}\nexport function update(value) {\n  return [0, hits / 10, 0];\n}" } }
+  ]
+}

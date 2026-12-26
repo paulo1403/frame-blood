@@ -84,6 +84,9 @@
  *   - M3.3c SceneScript lifecycle: top-level module variables persist per script, init()
  *     and applyUserProperties(changedUserProperties) run once before the first update(),
  *     event-argument objects support property access + hasOwnProperty(); console.log no-op.
+ *   - M3.3d timers + cursor events: arrow/function-expression closures, engine.setTimeout /
+ *     setInterval on the scene clock (cancel handle), cursorDown/cursorUp/cursorClick with
+ *     layer hit-testing/topmost/press-capture and cursorEvent worldPosition/localPosition.
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes

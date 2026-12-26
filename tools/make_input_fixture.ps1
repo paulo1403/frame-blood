@@ -33,6 +33,7 @@ $ss = ConvertTo-Json $screenScript -Compress
 $eventScript = @'
 let x = 0;
 let y = 0;
+let clicks = 0;
 function init() {
   x = engine.userProperties.px;
   y = engine.userProperties.py;
@@ -44,6 +45,17 @@ export function applyUserProperties(changedUserProperties) {
   if (changedUserProperties.hasOwnProperty('py')) {
     y = changedUserProperties.py;
   }
+}
+export function cursorDown(event) {
+  clicks += 1;
+}
+export function cursorUp(event) {
+  clicks += 10;
+}
+export function cursorClick(event) {
+  clicks += 100;
+  x = 52;
+  y = 12;
 }
 export function update(value) {
   value.x = x;

@@ -210,6 +210,13 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 45: M3.3d SceneScript timers + cursor events (0.44.0)
+
+- [x] Closures (arrow / function expressions), engine.setTimeout/setInterval with cancel handle, scene-clock timer pump.
+- [x] cursorDown/cursorUp/cursorClick handlers, hit-testing, topmost layer, press capture, cursorEvent argument.
+- [x] Fixtures we-timer (-213..-219) and we-cursor (-220..-226); we-input cursorClick move in GPU-vs-CPU selftest.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smokes; docs+version 0.44.0; commit+push+CI.
+
 ### Task 44: M3.3c SceneScript lifecycle events + module state (0.43.0)
 
 - [x] Multi-function extraction (top-level tokens + update/init/applyUserProperties), ScriptRuntime persistent globals, local/module scope in JsInterp.
