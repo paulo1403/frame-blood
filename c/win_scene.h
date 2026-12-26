@@ -1,4 +1,4 @@
-/* frame-blood Wallpaper Engine scene renderer (M3.0 / M3.0.1 / M3.1a / M3.1b).
+/* frame-blood Wallpaper Engine scene renderer (M3.0 / M3.0.1 / M3.1a / M3.1b / M3.1c / M3.2a-b).
  *
  * Clean-room implementation from the format notes in docs/m3-scenes-research.md:
  *   - PKG container (scene.pkg) or loose files relative to the project directory
@@ -21,6 +21,11 @@
  *     velocity/rotation initializers, movement/alphafade/sizechange/alphachange/colorchange
  *     operators, genericparticle sprite renderer with additive/translucent blending and TEXS
  *     sprite sheets); deterministic 1/60 s simulation driven by the scene clock.
+ *   - M3.2a text layers (Windows GDI): `text` + `font` + `pointsize` (scene units, rasterized
+ *     at 4x supersampling) + `alignment` left/center/right rasterized into a white RGBA
+ *     coverage-alpha texture and drawn as a regular image layer.
+ *   - M3.2b animated effect values: effect constants may be bound `{value, animation}`
+ *     timelines (tint color, opacity, brightness, scroll speed/repeat, blur scale).
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes

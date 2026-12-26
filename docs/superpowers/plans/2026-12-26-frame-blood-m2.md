@@ -152,6 +152,12 @@
 - [x] Verification: probe selftests rc=0/rc=0; blood check/lint/test (55)/build OK; live smoke 2 monitors: sprite/fade/mover animate, no fallback warning, stderr only missing asset; screenshot shows dust, cyan additive sparks, faded/tinted checker. `frame-blood --version` 0.15.0.
 - [x] Docs (README/spec/m3-plan/plan/win_scene.h), version 0.15.0, commit + push + CI watch.
 
+### Task 17: M3.2a text layers + M3.2b animated effect values (0.16.0)
+
+- [x] Text: `fb_raster_text` GDI black-on-white DIB -> white RGBA alpha-coverage texture, system face or VFS font file (AddFontMemResourceEx), multiline, left/center/right alignment, 4x supersampling (`kTextSupersample`), logical quad size = measured/4 or object `size`; open_scene text branch now builds Image layer instead of diag; `text` added to script-bound keys; text alignment suppresses generic box alignment diag. Fixture `tests/fixtures/we-text` (title FRAME\nBLOOD Arial 10 white center, RED Arial 8 red right, hidden text); selftest glyph pixel checks (-75..-77); live screenshot verified sharp text.
+- [x] Effect timelines: moved Timeline/AnimKey before LayerEffect; LayerEffect holds anim_color/alpha/brightness/speed/repeat/blur; `fb_passes_const_raw` + `parse_fx_anim` in fb_parse_layer_effects; `fb_layer_look` evaluates timelines per frame (ev1/ev2/ev3 style), clamp ranges; open_scene dynamic includes playing effect timelines. we-fx fx-bright brightness bound timeline 0.5->1.0 (10 fps, 10 frames, loop linear); selftest checks pixel 64 at t=0 and 96 at t=0.5 (-67).
+- [x] Docs (README/m3-plan/spec/plan/win_scene.h), version 0.16.0, selftests rc=0/0, check/lint/test(55)/build, commit + push + CI watch.
+
 ### Task 4: Verify + docs + push
 
 - [x] Local: two-screen screenshot — secondary DISPLAY2 shows `01-horizon`, primary DISPLAY1 shows `02-peak`, icons visible; rotation confirmed with 2s interval.

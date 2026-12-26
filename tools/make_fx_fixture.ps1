@@ -57,7 +57,14 @@ $sceneJson = @'
     { "id": 4, "name": "fx-unknown", "solid": true, "origin": "56 10 0", "size": "4 4", "color": "1 1 1", "alpha": 1.0, "visible": true,
       "effects": [ { "file": "effects/bloom/effect.json", "visible": true } ] },
     { "id": 5, "name": "fx-bright", "solid": true, "origin": "8 10 0", "size": "4 4", "color": "0.5 0.5 0.5", "alpha": 1.0, "visible": true,
-      "effects": [ { "file": "effects/brightness/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_brightness": 0.5 } } ] } ] }
+      "effects": [ { "file": "effects/brightness/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_brightness": {
+        "value": 0.5,
+        "animation": {
+          "options": { "fps": 10, "length": 10, "mode": "loop", "wraploop": false },
+          "c0": [
+            { "frame": 0, "value": 0.5, "front": { "enabled": false } },
+            { "frame": 10, "value": 1.0, "back": { "enabled": false } }
+          ] } } } } ] } }
   ]
 }
 '@

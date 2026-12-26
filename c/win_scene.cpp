@@ -1031,6 +1031,30 @@ static bool fb_mat_finite(const Mat2 &m) {
 
 enum class LayerKind { Solid, Image, Particle };
 
+/* ---- M3.1b timeline animation (clean-room keyframe playback from scene.json) ---- */
+struct AnimKey {
+    double frame = 0.0;
+    double value = 0.0;
+    double slope_in = 0.0;  /* arriving slope (back handle) */
+    double slope_out = 0.0; /* leaving slope (front handle) */
+};
+
+struct Timeline {
+    enum Mode { Loop = 0, Single = 1, Mirror = 2 };
+    double fps = 30.0;
+    double length = 1.0;   /* frames */
+    int mode = Loop;
+    bool wrap = false;     /* wraploop: join last key back to the first smoothly in loop mode */
+    bool paused = false;   /* startpaused: holds frame 0 (no SceneScript to start it) */
+    bool relative = false; /* values add to the property's base value rather than replace it */
+    std::vector<AnimKey> ch[4]; /* c0..c3 */
+    bool any() const {
+        for (int i = 0; i < 4; i++)
+            if (!ch[i].empty()) return true;
+        return false;
+    }
+};
+
 /* ---- M3.1c effect whitelist (native approximations, not WE shader parity) ----
  * Built-in stock effect names recognised by path (effects/<kind>/effect.json) or by the
  * project-local effect definition/material text. Parameters are read from every pass's
@@ -1048,6 +1072,8 @@ struct LayerEffect {
     double scroll_x = 0.2, scroll_y = 0.2;  /* Scroll: UV speed per second */
     double repeat_x = 1.0, repeat_y = 1.0;  /* Scroll: UV repeat/scale */
     double blur_x = 1.0, blur_y = 1.0;      /* Blur: radius = scale * kBlurPxPerScale */
+    /* M3.2b timelines on effect parameters (c0..) sampled at the scene clock */
+    Timeline anim_color, anim_alpha, anim_brightness, anim_speed, anim_repeat, anim_blur;
 };
 
 /* ---- M3.1c particle subset (CPU simulation, native approximation) ---- */
@@ -1111,30 +1137,6 @@ struct ParticleSystem {
     double sim_time = 0.0;
     std::vector<ParticleAlive> parts;
     std::vector<double> emit_acc;
-};
-
-/* ---- M3.1b timeline animation (clean-room keyframe playback from scene.json) ---- */
-struct AnimKey {
-    double frame = 0.0;
-    double value = 0.0;
-    double slope_in = 0.0;  /* arriving slope (back handle) */
-    double slope_out = 0.0; /* leaving slope (front handle) */
-};
-
-struct Timeline {
-    enum Mode { Loop = 0, Single = 1, Mirror = 2 };
-    double fps = 30.0;
-    double length = 1.0;   /* frames */
-    int mode = Loop;
-    bool wrap = false;     /* wraploop: join last key back to the first smoothly in loop mode */
-    bool paused = false;   /* startpaused: holds frame 0 (no SceneScript to start it) */
-    bool relative = false; /* values add to the property's base value rather than replace it */
-    std::vector<AnimKey> ch[4]; /* c0..c3 */
-    bool any() const {
-        for (int i = 0; i < 4; i++)
-            if (!ch[i].empty()) return true;
-        return false;
-    }
 };
 
 struct Layer {
@@ -1572,6 +1574,18 @@ static int fb_effect_kind_token(const std::string &text) {
 
 /* Reads a numeric constant from the last pass that defines it (instance passes first, then
  * the project-local effect definition's passes, then material defaults if present). */
+static const Json *fb_passes_const_raw(const Json *passes, const char *key) {
+    if (!passes || passes->type != Json::Arr) return nullptr;
+    for (int pi = (int)passes->a.size() - 1; pi >= 0; pi--) {
+        const Json &p = passes->a[(size_t)pi];
+        if (p.type != Json::Obj) continue;
+        const Json *cs = p.get("constantshadervalues");
+        if (!cs || cs->type != Json::Obj) continue;
+        if (const Json *v = cs->get(key)) return v;
+    }
+    return nullptr;
+}
+
 static bool fb_passes_const_num(const Json *passes, const char *key, double &out) {
     if (!passes || passes->type != Json::Arr) return false;
     for (int pi = (int)passes->a.size() - 1; pi >= 0; pi--) {
@@ -1655,7 +1669,7 @@ static int fb_detect_effect_kind(const std::string &file, const Vfs &vfs) {
 }
 
 static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, const std::string &label, Layer &L,
-                                   std::vector<std::string> &unsupported, int &unsupported_n) {
+                                   std::vector<std::string> &unsupported, int &unsupported_n, Diag &diag) {
     if (!fx || fx->type != Json::Arr) return;
     for (const Json &ef : fx->a) {
         if (ef.type != Json::Obj) {
@@ -1699,6 +1713,14 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, const std::st
             if (fb_passes_const_vec(def_passes, key, out, n)) return true;
             return false;
         };
+        auto parse_fx_anim = [&](const char *key, const char *prop, Timeline &slot) {
+            const Json *raw = fb_passes_const_raw(inst_passes, key);
+            if (!raw) raw = fb_passes_const_raw(def_passes, key);
+            const Json *anim = fb_prop_animation(raw);
+            if (!anim) return;
+            Timeline tl;
+            if (fb_parse_timeline(anim, label, prop, tl, diag)) slot = std::move(tl);
+        };
         LayerEffect le;
         le.kind = (EffectKind)kind;
         switch (le.kind) {
@@ -1708,17 +1730,23 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, const std::st
             le.r = std::clamp(c[0], 0.0, 4.0);
             le.g = std::clamp(c[1], 0.0, 4.0);
             le.b = std::clamp(c[2], 0.0, 4.0);
+            parse_fx_anim("ui_editor_properties_color", "tint.color", le.anim_color);
             break;
         }
         case EffectKind::Opacity: {
             double a = get_num("ui_editor_properties_opacity", 1.0);
-            if (a == 1.0 && get_num("ui_editor_properties_alpha", 1.0) != 1.0)
+            const char *akey = "ui_editor_properties_opacity";
+            if (a == 1.0 && get_num("ui_editor_properties_alpha", 1.0) != 1.0) {
                 a = get_num("ui_editor_properties_alpha", 1.0);
+                akey = "ui_editor_properties_alpha";
+            }
             le.alpha = std::clamp(a, 0.0, 4.0);
+            parse_fx_anim(akey, "opacity.alpha", le.anim_alpha);
             break;
         }
         case EffectKind::Brightness: {
             le.brightness = std::clamp(get_num("ui_editor_properties_brightness", 1.0), 0.0, 8.0);
+            parse_fx_anim("ui_editor_properties_brightness", "brightness.value", le.anim_brightness);
             break;
         }
         case EffectKind::Scroll: {
@@ -1732,6 +1760,8 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, const std::st
             }
             le.repeat_x = std::clamp(rp[0], -100.0, 100.0);
             le.repeat_y = std::clamp(rp[1], -100.0, 100.0);
+            parse_fx_anim("ui_editor_properties_speed", "scroll.speed", le.anim_speed);
+            parse_fx_anim("ui_editor_properties_repeat", "scroll.repeat", le.anim_repeat);
             break;
         }
         case EffectKind::Blur: {
@@ -1739,6 +1769,7 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, const std::st
             get_vec("ui_editor_properties_scale", sc, 2);
             le.blur_x = std::clamp(std::fabs(sc[0]), 0.0, 32.0);
             le.blur_y = std::clamp(std::fabs(sc[1]), 0.0, 32.0);
+            parse_fx_anim("ui_editor_properties_scale", "blur.scale", le.anim_blur);
             break;
         }
         }
@@ -2200,6 +2231,164 @@ static void fb_p_look(const ParticleSystem &ps, const ParticleAlive &pt, Particl
     }
 }
 
+/* ---------------- M3.2a text layers (Win32 GDI raster -> RGBA texture) ---------------- */
+
+/* Text is rasterized at 4x the scene-unit size (point size is treated as scene units, so a
+ * 10-unit glyph gets a 40 px bitmap) and the layer's quad uses the 1x logical size. */
+constexpr double kTextSupersample = 4.0;
+
+static std::wstring fb_utf16(const std::string &s) {
+    if (s.empty()) return std::wstring();
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    if (n <= 0) return std::wstring();
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], n);
+    return w;
+}
+
+/* Rasterizes UTF-8 text into a white RGBA bitmap whose alpha is glyph coverage. Text is
+ * drawn black on white into a top-down 32-bit DIB with grayscale antialiasing, then
+ * alpha = 255 - luminance. `font` is a VFS font file (fonts/*.ttf/.otf, registered privately
+ * with AddFontMemResourceEx) or a system face name. `alignment` left|center|right aligns
+ * lines horizontally. point size is treated as pixel height (clamped 4..512). */
+static bool fb_raster_text(const std::string &text, const std::string &font, double pointsize,
+                           const std::string &alignment, const Vfs &vfs, Texture &out, std::string &err) {
+    std::wstring wtext = fb_utf16(text);
+    if (wtext.empty()) wtext = L" ";
+    HDC dc = CreateCompatibleDC(nullptr);
+    if (!dc) {
+        err = "CreateCompatibleDC failed";
+        return false;
+    }
+    HANDLE font_res = nullptr;
+    std::string face = font.empty() ? "Segoe UI" : font;
+    bool is_file = face.find('/') != std::string::npos || face.find('\\') != std::string::npos;
+    std::string low = face;
+    for (char &ch : low) ch = (char)std::tolower((unsigned char)ch);
+    if (low.size() > 4 && (low.substr(low.size() - 4) == ".ttf" || low.substr(low.size() - 4) == ".otf"))
+        is_file = true;
+    if (is_file) {
+        std::vector<uint8_t> fbytes;
+        std::string ferr;
+        if (fb_vfs_read(vfs, face, fbytes, ferr) && !fbytes.empty() && fbytes.size() < 64u * 1024 * 1024) {
+            DWORD num = 0;
+            font_res = AddFontMemResourceEx(fbytes.data(), (DWORD)fbytes.size(), nullptr, &num);
+        }
+        size_t sl = face.find_last_of("/\\");
+        face = sl != std::string::npos ? face.substr(sl + 1) : face;
+        size_t dot = face.find_last_of('.');
+        if (dot != std::string::npos) face = face.substr(0, dot);
+    }
+    const int px = (int)std::lround(std::clamp(pointsize <= 0.0 ? 32.0 : pointsize, 4.0, 512.0) * kTextSupersample);
+    std::wstring wface = fb_utf16(face);
+    HFONT font_h = CreateFontW(-px, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                               CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
+                               wface.empty() ? L"Segoe UI" : wface.c_str());
+    if (!font_h) {
+        DeleteDC(dc);
+        if (font_res) RemoveFontMemResourceEx(font_res);
+        err = "CreateFontW failed";
+        return false;
+    }
+    HGDIOBJ old_font = SelectObject(dc, font_h);
+    std::vector<std::wstring> lines;
+    size_t start = 0;
+    for (size_t i = 0; i <= wtext.size(); i++) {
+        if (i == wtext.size() || wtext[i] == L'\n') {
+            size_t e = i;
+            if (e > start && wtext[e - 1] == L'\r') e--;
+            lines.push_back(wtext.substr(start, e - start));
+            start = i + 1;
+        }
+    }
+    if (lines.empty()) lines.push_back(L" ");
+    TEXTMETRICW tm;
+    GetTextMetricsW(dc, &tm);
+    int line_h = (int)tm.tmHeight + (int)tm.tmExternalLeading;
+    if (line_h <= 0) line_h = px + 2;
+    int max_w = 1;
+    std::vector<int> line_w;
+    for (const auto &ln : lines) {
+        SIZE sz = {0, 0};
+        if (!ln.empty()) GetTextExtentPoint32W(dc, ln.c_str(), (int)ln.size(), &sz);
+        line_w.push_back((int)sz.cx);
+        max_w = std::max(max_w, (int)sz.cx);
+    }
+    const int pad = 2;
+    int bw = max_w + pad * 2, bh = line_h * (int)lines.size() + pad * 2;
+    if (bw > 8192 || bh > 8192) {
+        SelectObject(dc, old_font);
+        DeleteObject(font_h);
+        DeleteDC(dc);
+        if (font_res) RemoveFontMemResourceEx(font_res);
+        err = "text bitmap too large";
+        return false;
+    }
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = bw;
+    bi.bmiHeader.biHeight = -bh;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void *bits = nullptr;
+    HDC memdc = CreateCompatibleDC(dc);
+    HBITMAP bmp = CreateDIBSection(memdc ? memdc : dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!memdc || !bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
+        if (memdc) DeleteDC(memdc);
+        SelectObject(dc, old_font);
+        DeleteObject(font_h);
+        DeleteDC(dc);
+        if (font_res) RemoveFontMemResourceEx(font_res);
+        err = "CreateDIBSection failed";
+        return false;
+    }
+    HGDIOBJ old_bmp = SelectObject(memdc, bmp);
+    memset(bits, 0xFF, (size_t)bw * (size_t)bh * 4);
+    SelectObject(memdc, font_h);
+    SetBkMode(memdc, TRANSPARENT);
+    SetTextColor(memdc, RGB(0, 0, 0));
+    std::string al = alignment;
+    for (char &ch : al) ch = (char)std::tolower((unsigned char)ch);
+    int align_mode = 1; /* center */
+    if (al == "left") align_mode = 0;
+    else if (al == "right") align_mode = 2;
+    for (size_t i = 0; i < lines.size(); i++) {
+        int lw = line_w[i];
+        int x = pad;
+        if (align_mode == 1) x = pad + (max_w - lw) / 2;
+        else if (align_mode == 2) x = pad + (max_w - lw);
+        int y = pad + (int)i * line_h;
+        RECT rc = {x, y, bw - pad, y + line_h};
+        DrawTextW(memdc, lines[i].c_str(), (int)lines[i].size(), &rc, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+    }
+    GdiFlush();
+    out.w = bw;
+    out.h = bh;
+    out.nearest = false;
+    out.extra.clear();
+    out.frames.clear();
+    out.rgba.assign((size_t)bw * (size_t)bh * 4, 0);
+    const uint8_t *src = (const uint8_t *)bits;
+    for (size_t i = 0; i < (size_t)bw * (size_t)bh; i++) {
+        unsigned lum = (src[i * 4 + 0] * 77u + src[i * 4 + 1] * 150u + src[i * 4 + 2] * 29u) >> 8;
+        unsigned a = 255u - std::min(255u, lum);
+        out.rgba[i * 4 + 0] = 255;
+        out.rgba[i * 4 + 1] = 255;
+        out.rgba[i * 4 + 2] = 255;
+        out.rgba[i * 4 + 3] = (uint8_t)a;
+    }
+    SelectObject(memdc, old_bmp);
+    DeleteObject(bmp);
+    DeleteDC(memdc);
+    SelectObject(dc, old_font);
+    DeleteObject(font_h);
+    DeleteDC(dc);
+    if (font_res) RemoveFontMemResourceEx(font_res);
+    return true;
+}
+
 static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
     Vfs vfs;
     int err_code = 0;
@@ -2299,7 +2488,7 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                 label += " (" + shortname + ")";
             }
             bool script = false;
-            for (const char *k : {"visible", "alpha", "origin", "size", "scale", "angles", "color", "image"}) {
+            for (const char *k : {"visible", "alpha", "origin", "size", "scale", "angles", "color", "image", "text"}) {
                 const Json *pv = obj.get(k);
                 if (pv && pv->type == Json::Obj && pv->get("script")) script = true;
             }
@@ -2418,6 +2607,7 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             bool copybg = false;
             if (obj.get("copybackground")) fb_json_bool(obj.get("copybackground"), copybg);
             bool has_text = obj.get("text") != nullptr;
+            bool text_alignment_used = false;
             const Json *soundv = obj.get("sound");
             bool has_sound = soundv && soundv->type == Json::Arr && !soundv->a.empty();
             Layer L;
@@ -2589,7 +2779,32 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                 L.h = 1.0;
                 added = true;
             } else if (has_text) {
-                diag.add("%s: text layer skipped (unsupported)", label.c_str());
+                std::string text_val, font_name;
+                double pointsize = 32.0;
+                if (!obj.get("text") || !fb_json_str(obj.get("text"), text_val)) {
+                    diag.add("%s: text layer skipped (invalid text value)", label.c_str());
+                    continue;
+                }
+                if (obj.get("font")) fb_json_str(obj.get("font"), font_name);
+                if (obj.get("pointsize") && !fb_json_num(obj.get("pointsize"), pointsize)) pointsize = 32.0;
+                Texture t;
+                std::string terr;
+                if (!fb_raster_text(text_val, font_name, pointsize, alignment, vfs, t, terr)) {
+                    diag.add("%s: text layer skipped (%s)", label.c_str(), terr.c_str());
+                    continue;
+                }
+                auto tptr = std::make_shared<Texture>(std::move(t));
+                L.kind = LayerKind::Image;
+                L.tex = tptr;
+                if (has_size && size[0] > 0 && size[1] > 0) {
+                    L.w = size[0];
+                    L.h = size[1];
+                } else {
+                    L.w = (double)tptr->w / kTextSupersample;
+                    L.h = (double)tptr->h / kTextSupersample;
+                }
+                text_alignment_used = true;
+                added = true;
             } else if (!light.empty()) {
                 diag.add("%s: light layer skipped (unsupported)", label.c_str());
             } else if (has_sound) {
@@ -2599,7 +2814,7 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             }
             if (!added) continue;
 
-            if (!alignment.empty() && alignment != "center" && alignment != "centre")
+            if (!text_alignment_used && !alignment.empty() && alignment != "center" && alignment != "centre")
                 diag.add("%s: alignment '%s' ignored (box centered)", label.c_str(), alignment.c_str());
             if (const Json *cbm = obj.get("colorBlendMode")) {
                 double m = 0;
@@ -2639,7 +2854,7 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             parse_prop_anim("color", L.anim_color, 3);
             parse_prop_anim("alpha", L.anim_alpha, 1);
             parse_prop_anim("brightness", L.anim_brightness, 1);
-            fb_parse_layer_effects(obj.get("effects"), vfs, label, L, unsupported_fx, unsupported_fx_n);
+            fb_parse_layer_effects(obj.get("effects"), vfs, label, L, unsupported_fx, unsupported_fx_n, diag);
             layers.push_back(std::move(L));
         }
     }
@@ -2749,13 +2964,17 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
         bool has_playing = playing(L.anim_origin) || playing(L.anim_scale) || playing(L.anim_angles) ||
                            playing(L.anim_color) || playing(L.anim_alpha) || playing(L.anim_brightness);
         if (L.sprite || has_tl) sc.animated = true;
-        bool has_scroll = false, has_blur = false;
+        bool has_scroll = false, has_blur = false, fx_playing = false;
         for (const LayerEffect &ef : L.effects) {
             if (ef.kind == EffectKind::Scroll && (std::fabs(ef.scroll_x) > 1e-9 || std::fabs(ef.scroll_y) > 1e-9))
                 has_scroll = true;
             if (ef.kind == EffectKind::Blur && (ef.blur_x > 1e-9 || ef.blur_y > 1e-9)) has_blur = true;
+            auto animating = [](const Timeline &tl) { return tl.any() && !tl.paused; };
+            if (animating(ef.anim_color) || animating(ef.anim_alpha) || animating(ef.anim_brightness) ||
+                animating(ef.anim_speed) || animating(ef.anim_repeat) || animating(ef.anim_blur))
+                fx_playing = true;
         }
-        if (L.sprite || has_playing || has_scroll) sc.dynamic = true;
+        if (L.sprite || has_playing || has_scroll || fx_playing) sc.dynamic = true;
         if (has_blur) sc.has_blur = true;
     }
     sc.eval_layers.clear();
@@ -2873,36 +3092,87 @@ struct LayerLook {
 static void fb_layer_look(const Layer &L, double t, LayerLook &lk) {
     for (const LayerEffect &ef : L.effects) {
         switch (ef.kind) {
-        case EffectKind::Tint:
-            lk.tint_r *= ef.r;
-            lk.tint_g *= ef.g;
-            lk.tint_b *= ef.b;
+        case EffectKind::Tint: {
+            double c[3] = {ef.r, ef.g, ef.b};
+            if (ef.anim_color.any()) {
+                double o[3];
+                if (fb_tl_eval(ef.anim_color, c, o, 3, t))
+                    for (int k = 0; k < 3; k++)
+                        if (std::isfinite(o[k])) c[k] = o[k];
+            }
+            lk.tint_r *= std::clamp(c[0], 0.0, 4.0);
+            lk.tint_g *= std::clamp(c[1], 0.0, 4.0);
+            lk.tint_b *= std::clamp(c[2], 0.0, 4.0);
             break;
-        case EffectKind::Opacity:
-            lk.alpha_mul *= ef.alpha;
+        }
+        case EffectKind::Opacity: {
+            double a = ef.alpha;
+            if (ef.anim_alpha.any()) {
+                double b[1] = {ef.alpha}, o[1] = {ef.alpha};
+                if (fb_tl_eval(ef.anim_alpha, b, o, 1, t) && std::isfinite(o[0])) a = o[0];
+            }
+            lk.alpha_mul *= std::clamp(a, 0.0, 4.0);
             break;
-        case EffectKind::Brightness:
-            lk.tint_r *= ef.brightness;
-            lk.tint_g *= ef.brightness;
-            lk.tint_b *= ef.brightness;
+        }
+        case EffectKind::Brightness: {
+            double v = ef.brightness;
+            if (ef.anim_brightness.any()) {
+                double b[1] = {ef.brightness}, o[1] = {ef.brightness};
+                if (fb_tl_eval(ef.anim_brightness, b, o, 1, t) && std::isfinite(o[0])) v = o[0];
+            }
+            v = std::clamp(v, 0.0, 8.0);
+            lk.tint_r *= v;
+            lk.tint_g *= v;
+            lk.tint_b *= v;
             break;
+        }
         case EffectKind::Scroll: {
-            double ns = lk.u_scale * ef.repeat_x;
-            double na = lk.u_add * ef.repeat_x + ef.scroll_x * t;
+            double sx = ef.scroll_x, sy = ef.scroll_y, rx = ef.repeat_x, ry = ef.repeat_y;
+            if (ef.anim_speed.any()) {
+                double b[2] = {ef.scroll_x, ef.scroll_y}, o[2];
+                if (fb_tl_eval(ef.anim_speed, b, o, 2, t)) {
+                    if (std::isfinite(o[0])) sx = o[0];
+                    if (std::isfinite(o[1])) sy = o[1];
+                }
+            }
+            if (ef.anim_repeat.any()) {
+                double b[2] = {ef.repeat_x, ef.repeat_y}, o[2];
+                if (fb_tl_eval(ef.anim_repeat, b, o, 2, t)) {
+                    if (std::isfinite(o[0])) rx = o[0];
+                    if (std::isfinite(o[1])) ry = o[1];
+                }
+            }
+            sx = std::clamp(sx, -100.0, 100.0);
+            sy = std::clamp(sy, -100.0, 100.0);
+            if (!std::isfinite(rx) || std::fabs(rx) < 1e-3) rx = rx < 0.0 ? -0.01 : 0.01;
+            if (!std::isfinite(ry) || std::fabs(ry) < 1e-3) ry = ry < 0.0 ? -0.01 : 0.01;
+            rx = std::clamp(rx, -100.0, 100.0);
+            ry = std::clamp(ry, -100.0, 100.0);
+            double ns = lk.u_scale * rx;
+            double na = lk.u_add * rx + sx * t;
             lk.u_scale = ns;
             lk.u_add = na;
-            ns = lk.v_scale * ef.repeat_y;
-            na = lk.v_add * ef.repeat_y + ef.scroll_y * t;
+            ns = lk.v_scale * ry;
+            na = lk.v_add * ry + sy * t;
             lk.v_scale = ns;
             lk.v_add = na;
             lk.has_scroll = true;
             break;
         }
-        case EffectKind::Blur:
+        case EffectKind::Blur: {
+            double bx = ef.blur_x, by = ef.blur_y;
+            if (ef.anim_blur.any()) {
+                double b[2] = {ef.blur_x, ef.blur_y}, o[2];
+                if (fb_tl_eval(ef.anim_blur, b, o, 2, t)) {
+                    if (std::isfinite(o[0])) bx = o[0];
+                    if (std::isfinite(o[1])) by = o[1];
+                }
+            }
             lk.has_blur = true;
-            lk.blur_x = ef.blur_x;
-            lk.blur_y = ef.blur_y;
+            lk.blur_x = std::clamp(std::fabs(bx), 0.0, 32.0);
+            lk.blur_y = std::clamp(std::fabs(by), 0.0, 32.0);
             break;
+        }
         }
     }
 }
@@ -3881,8 +4151,13 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                     fb_win_scene_close(fx);
                     return -66;
                 }
-                /* brightness 0.5 on 0.5 grey -> 0.25 -> 64 */
+                /* brightness 0.5 on 0.5 grey -> 0.25 -> 64 at t=0; timeline linear to 1.0 at 10fps
+                 * over 10 frames: at t=0.5 brightness 0.75 -> 0.375 -> 96 */
                 if (std::abs(at(a, 8, 26, 2) - 64) > 2 || std::abs(at(a, 8, 26, 1) - 64) > 2) {
+                    fb_win_scene_close(fx);
+                    return -67;
+                }
+                if (std::abs(at(b, 8, 26, 2) - 96) > 3 || std::abs(at(b, 8, 26, 1) - 96) > 3) {
                     fb_win_scene_close(fx);
                     return -67;
                 }
@@ -3914,6 +4189,44 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 if (at(a, 36, 8, 2) > 32 || at(a, 36, 8, 0) > 83) {
                     fb_win_scene_close(fx);
                     return -71;
+                }
+                fb_win_scene_close(fx);
+            }
+        }
+        /* M3.2a text fixture: GDI-rasterized text layers (white multi-line + red label). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-text";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "text layer skipped") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -75;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -76;
+                }
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                int white = 0, red = 0;
+                for (int y = 0; y < H; y++) {
+                    for (int x = 0; x < W; x++) {
+                        int B = at(x, y, 0), G = at(x, y, 1), R = at(x, y, 2);
+                        if (x >= 8 && x < 56 && y < 34 && R > 190 && G > 190 && B > 190) white++;
+                        if (x >= 34 && x < 63 && y >= 20 && R > 170 && G < 100 && B < 100) red++;
+                    }
+                }
+                if (white < 40) {
+                    fb_win_scene_close(fx);
+                    return -76;
+                }
+                if (red < 10) {
+                    fb_win_scene_close(fx);
+                    return -77;
                 }
                 fb_win_scene_close(fx);
             }

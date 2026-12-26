@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "title", "text": "FRAME\nBLOOD", "font": "Arial", "pointsize": 10, "color": "1 1 1", "origin": "32 20 0", "alignment": "center", "visible": true },
+    { "id": 2, "name": "red-label", "text": "RED", "font": "Arial", "pointsize": 8, "color": "1 0 0", "origin": "52 8 0", "alignment": "right", "visible": true },
+    { "id": 3, "name": "hidden-text", "text": "NOPE", "font": "Arial", "pointsize": 12, "origin": "32 18 0", "visible": false }
+  ]
+}

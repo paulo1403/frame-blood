@@ -1,6 +1,6 @@
 # M3 breakdown — Wallpaper Engine compatibility
 
-Date: 2026-12-26 · Status: plan (M3.0, M3.0.1, M3.1a, M3.1b, M3.1c done) · Research: `docs/m3-scenes-research.md`
+Date: 2026-12-26 · Status: plan (M3.0, M3.0.1, M3.1a, M3.1b, M3.1c done; M3.2a/b done) · Research: `docs/m3-scenes-research.md`
 
 This splits M3 into independently shippable slices with clear ownership, so each can be
 implemented/tested alone and parallelized across agents. Windows-only unless stated; Linux is
@@ -110,13 +110,27 @@ deferred (`docs/linux-status.md`).
 - Non-goal kept: general WE shader/GLSL translator (M3.2). Not implemented: GPU blur, particle
   trails/children/oscillate/turbulence/attract, texture masks on effects, effect timelines.
 
-### M3.2 — Deep WE compatibility (separate go/no-go per item)
-- Stock WE shader/effect pipeline (needs a shader translator + user's WE `assets/` dir;
-  frame-rust reaches ~94.8% of stock shaders — very large).
-- SceneScript (embedded QuickJS; property scripts, mouse/time/audio input).
-- Puppet `.mdl` skinning, 3D models/lighting, text layers, audio reactivity
-  (WASAPI loopback + FFT), MP4-in-TEX textures.
-- Real-scene validation corpus: 20–30 Workshop scenes on owner machine, log skipped features.
+### M3.2 - Deep WE compatibility (separate go/no-go per item)
+
+- **M3.2a text layers (DONE, 0.16.0)**: object `text` + `font` + `pointsize` (scene units,
+  clamped 4..512, rasterized at 4x supersampling) + `alignment` left/center/right + object
+  `color` tint + optional `size`; GDI (`fb_raster_text`): black-on-white 32-bit DIB with
+  grayscale antialiasing, alpha = 255 - luminance, output white RGBA texture; system font face
+  or project font file via `AddFontMemResourceEx` (face = file basename); newline-separated
+  lines; measured bitmap = quad logical size when `size` is absent. Layer becomes a normal
+  image layer (timelines/effects/parallax/GPU texture path). Fixture `tests/fixtures/we-text`;
+  live smoke screenshot verified sharp text.
+- **M3.2b animated effect values (DONE, 0.16.0)**: effect constants may be bound
+  `{value, animation}` timelines (same `fb_parse_timeline`/`fb_tl_eval` engine) for tint color
+  c0..c2, opacity/alpha c0, brightness c0, scroll speed/repeat c0..c1, blur scale c0..c1;
+  `fb_layer_look` evaluates them at the scene clock; playing effect timelines mark the scene
+  dynamic. Fixture `we-fx` brightness timeline 0.5->1.0 (pixel 64->96 at t=0.5).
+- **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
+  user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
+  SceneScript (embedded QuickJS; property scripts, mouse/time/audio input); puppet `.mdl`
+  skinning; 3D models/lighting; audio reactivity (WASAPI loopback + FFT); MP4-in-TEX textures;
+  real-scene validation corpus (20-30 Workshop scenes on the owner machine, log skipped
+  features).
 
 ### Separate tracks (not blocking M3.1)
 - **Web wallpapers**: WebView2 host + minimal WE JS API shim (separate track, Windows).
@@ -135,4 +149,4 @@ deferred (`docs/linux-status.md`).
    keyframes (loop/single/mirror, easing/magic/linear, relative), host clock with pause reuse.
 4. M3.1c effects whitelist + particles subset - **done (0.15.0)**: tint/opacity/brightness/scroll/
    blur effects with diagnostics; particle CPU subset shared by CPU and GPU presenters.
-5. M3.2 items only after M3.1 runs on real scenes and the gaps are measured.
+5. M3.2 deep compatibility - **started (0.16.0)**: M3.2a text layers (GDI, 4x supersample) and M3.2b animated effect values done; stock shaders/SceneScript/puppet/3D/audio remain go/no-go.
