@@ -1,0 +1,110 @@
+/// Wallpaper Engine project.json parsing and video resolution.
+namespace frame_blood.we
+
+@derive(Copy)
+pub enum Kind {
+    Video
+    Scene
+    Web
+    Application
+    Unknown
+}
+
+pub struct Project {
+    kind: Kind
+    file: str
+}
+
+/// Lowercase display name for a project kind.
+pub fn kind_name(kind: Kind) -> str {
+    match kind {
+        .Video => "video"
+        .Scene => "scene"
+        .Web => "web"
+        .Application => "application"
+        .Unknown => "unknown"
+    }
+}
+
+/// Parses project.json text into a Project. `.None` if malformed or `type` is absent.
+pub fn parse_project(json: str) -> Option<Project> {
+    let c = std.json.Cursor.new(json)
+    let kind_text = try { c.opt_str("type")? } catch {
+        std.json.Bad { .. } => { return .None }
+    }
+    let .Some(t) = kind_text else { return .None }
+    let file = try { c.opt_str("file")? } catch {
+        std.json.Bad { .. } => { return .None }
+    } ?? ""
+    let kind: Kind = match t {
+        "video" => Kind.Video
+        "scene" => Kind.Scene
+        "web" => Kind.Web
+        "application" => Kind.Application
+        _ => Kind.Unknown
+    }
+    .Some(Project { kind: kind, file: file })
+}
+
+/// Reads `<dir>/project.json` and parses it. `.None` if absent, unreadable or invalid.
+pub fn load_project(dir: str) -> Option<Project> needs { std.sys.Fs } {
+    let path = std.path.join(dir, "project.json")
+    let exists = std.sys.Fs.exists(path) ?? false
+    if !exists { return .None }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => { return .None }
+        std.Malformed { .. } => { return .None }
+    }
+    parse_project(text)
+}
+
+/// Resolved video file for a video-type Wallpaper Engine project in `dir`, if it exists.
+pub fn video_file(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(p) = load_project(dir) else { return .None }
+    if !(p.kind is .Video) || p.file.is_empty() { return .None }
+    let vf = std.path.join(dir, p.file)
+    if std.sys.Fs.exists(vf) ?? false { .Some(vf) } else { .None }
+}
+
+test "parse_project video project" {
+    let p = parse_project("{\"type\":\"video\",\"file\":\"video.mp4\",\"title\":\"Demo\"}") ?? Project { kind: .Unknown, file: "" }
+    assert p.kind is .Video
+    assert p.file == "video.mp4"
+}
+
+test "parse_project scene project" {
+    let p = parse_project("{\"type\":\"scene\",\"file\":\"scene.pkg\"}") ?? Project { kind: .Unknown, file: "" }
+    assert p.kind is .Scene
+    assert p.file == "scene.pkg"
+}
+
+test "parse_project kinds" {
+    assert (parse_project("{\"type\":\"web\"}") ?? Project { kind: .Unknown, file: "" }).kind is .Web
+    assert (parse_project("{\"type\":\"application\"}") ?? Project { kind: .Unknown, file: "" }).kind is .Application
+    assert (parse_project("{\"type\":\"other\"}") ?? Project { kind: .Unknown, file: "" }).kind is .Unknown
+}
+
+test "parse_project missing file leaves empty" {
+    let p = parse_project("{\"type\":\"video\"}") ?? Project { kind: .Unknown, file: "x" }
+    assert p.kind is .Video
+    assert p.file.is_empty()
+}
+
+test "parse_project missing type is None" {
+    assert parse_project("{\"file\":\"video.mp4\"}") is .None
+    assert parse_project("{}") is .None
+}
+
+test "parse_project malformed json is None" {
+    assert parse_project("not json") is .None
+    assert parse_project("{\"type\":") is .None
+    assert parse_project("[1,2]") is .None
+}
+
+test "kind display names" {
+    assert kind_name(.Video) == "video"
+    assert kind_name(.Scene) == "scene"
+    assert kind_name(.Web) == "web"
+    assert kind_name(.Application) == "application"
+    assert kind_name(.Unknown) == "unknown"
+}
