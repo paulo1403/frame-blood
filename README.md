@@ -2,13 +2,13 @@
 
 Experimental cross-platform wallpaper tool / live-wallpaper engine written in [Blood](https://github.com/anomalyco/blood) (pre-alpha).
 
-> Status: **M1 prototype**. Static image wallpapers on Windows and Linux; Windows also shows a static image in a live host window behind the desktop icons. Animated/video wallpapers and Wallpaper Engine scene playback are roadmap items, not implemented yet.
+> Status: **M3.0 prototype**. Static images, mixed image/video playlists, video with optional audio/auto-pause, tray + config (Windows), X11 Linux live host (paused until Arch/Ryoku), Wallpaper Engine **video projects** and **static scenes (M3.0)**.
 >
 > Blood is early pre-alpha (`0.0.23` at the time of writing): syntax and stdlib change between releases. This project is not production software.
 
 Inspired by [frame-rust](https://github.com/aliumutidiz/frame-rust) (GPL-3.0). `frame-blood` is an independent project, not affiliated with or endorsed by frame-rust or Anomaly. No frame-rust code is included.
 
-## What works today (M1)
+## What works today (M3.0)
 
 ```text
 frame-blood --help
@@ -18,9 +18,12 @@ frame-blood apply <image>
 frame-blood live <image|video|folder> [--every SECONDS] [--shuffle] [--volume 0-100]
 frame-blood live --resume
 frame-blood video <file|project-dir> [--volume 0-100]   # Windows: looping video or WE video project
+frame-blood video --resume                              # Windows: replay last video + volume
+frame-blood scene <project-dir>                         # Windows: static Wallpaper Engine scene
 ```
 
-- **Wallpaper Engine video projects (M3 start)**: `frame-blood video <project-dir>` (and `live <project-dir>`) reads a Wallpaper Engine project folder's `project.json`; if `type` is `video` it plays the referenced video file (looping, `--volume` supported). `scene`/`web`/`application` projects report `not supported yet (M3)`. Scene format research + milestones: [docs/m3-scenes-research.md](docs/m3-scenes-research.md).
+- **Wallpaper Engine video projects (M3)**: `frame-blood video <project-dir>` (and `live <project-dir>`) reads a Wallpaper Engine project folder's `project.json`; if `type` is `video` it plays the referenced video file (looping, `--volume` supported). `video --resume` reloads the last video + volume from `%APPDATA%\frame-blood\video.json`. `scene`/`web`/`application` projects are not videos (use `scene` for scenes).
+- **Wallpaper Engine static scenes (M3.0)**: `frame-blood scene <project-dir>` (and `live <project-dir>`) renders a `type: scene` project behind the icons on all monitors: reads `scene.pkg` (PKGV table) or loose files, decodes `.tex` (RGBA8888, RG88, R8, BC1/BC2/BC3, raw LZ4, mip 0), parses `scene.json` + model/material JSON, and CPU-composites static image/solid layers (`origin` bottom-left, `scale`, `angles.z` radians, `alpha`, `color`, `brightness`, `parent` transforms, cover-fit ortho, premultiplied BGRA) into the per-monitor DirectComposition host. Unsupported layers/effects/shaders/particles/animations are skipped with diagnostics on stderr; no WE assets/shaders are bundled. Synthetic fixture: `tests/fixtures/we-scene/` (built by `tools/make_scene_fixture.ps1`). Research + next milestones: [docs/m3-scenes-research.md](docs/m3-scenes-research.md).
 
 - **Tray icon (Windows)**: `live` and `video` show a system tray icon `frame-blood`; left-click toggles pause, right-click menu: Pause/Resume, Next, Quit.
 - **Persistent config**: any `live` invocation (folder playlist, single image or single video) saves `{path, every_secs, shuffle, volume}` to `%APPDATA%\frame-blood\config.json`; `frame-blood live --resume` reloads and starts it. Old configs without `volume` decode as 0.
@@ -59,7 +62,7 @@ CI runs check, VM tests and native builds on `ubuntu-latest` and `windows-latest
 - **M1 (done, Windows)**: host window behind desktop icons (`frame-blood live <image>`) rendering a static image; DirectComposition path for Win11 24H2+/25H2. Linux live window still pending.
 - **Linux (deferred)**: **paused on purpose** until the Arch Linux (Ryoku) machine is available — do not develop Linux features for now. Everything pending (X11 runtime verification/click-through, Wayland, Linux video via mpv/GStreamer, mixed playlists on Linux) is tracked in `docs/linux-status.md`. Linux still builds in CI so it does not rot.
 - **M2 (in progress)**: done — playlists (`live <folder> --every N [--shuffle] [--volume 0-100]`, `playlist.blood`), mixed image+video playlists on Windows with per-monitor rotation, multi-monitor (one host window + swapchain per monitor, per-monitor cover fit, different image per monitor in rotation), Windows video wallpapers (`video <file> [--volume]`, Media Foundation decoder, loop, per-monitor), auto-pause for video (foreground fullscreen/maximized app or on battery), optional video audio in `video` and `live` playlists (`--volume 0-100`, muted by default via WASAPI) with tied video/audio loop restart, system tray menu (Pause/Resume, Next, Quit), persistent config for any `live` source incl. volume (`live --resume`, `config.blood`). Linux X11 live host exists but is **deferred/paused** until Arch/Ryoku (`docs/linux-status.md`). Pending — config for the standalone `video` command.
-- **M3 (started)**: Wallpaper Engine **video projects** (`type: "video"`) supported through `video <project-dir>` / `live <project-dir>` (`we.blood`). Scene/web/application projects report unsupported; scene format research, architecture and milestones (M3.0 static layers → M3.1 effects/particles → M3.2 SceneScript) are in [docs/m3-scenes-research.md](docs/m3-scenes-research.md). Live2D/web wallpapers remain long term.
+- **M3 (in progress)**: Wallpaper Engine **video projects** (`type: "video"`) supported through `video <project-dir>` / `live <project-dir>` (`we.blood`), with `video --resume` config. **M3.0 static scenes** supported: `scene <project-dir>` / `live <project-dir>` (PKG/TEX/LZ4/BC decoders, minimal JSON, CPU static-layer compositor, direct-material/solid/image layers, parent transforms, diagnostics for skipped layers). Research + milestones M3.0.1 parallax → M3.1 GPU quads/effects/particles → M3.2 SceneScript/puppet/3D in [docs/m3-scenes-research.md](docs/m3-scenes-research.md). Live2D/web wallpapers remain long term.
 
 ## License
 

@@ -113,6 +113,13 @@
 - [x] Merged all three cleanly into main; 40 VM tests, check/lint/build, two-monitor smoke (loop 14s clean; WE video project plays via `video` and `live`; scene project exits 1 with message).
 - [x] Version 0.10.0; docs updated; push + CI; worktrees cleaned.
 
+### Task 12: M3.0 parallel subagents — static WE scenes + video --resume (0.11.0)
+
+- [x] `m30/video-resume` (`0bf836d`): `VideoConfig { path, volume=0 }` in `video.json`, `video --resume` exact form, `run_video` saves resolved actual video path + volume, `run_video_resume`; 45 VM tests at branch, smoke OK.
+- [x] `m30/scene` (`3a430d4`): `c/win_scene.h/.cpp` (VFS PKG/loose, TEX RGBA8888/RG88/R8/BC1-3/LZ4, minimal JSON, CPU static compositor with image/solid layers, transforms, alpha/color/brightness, parent composition, diagnostics, `FRAME_BLOOD_SCENE_DUMP` PPM dump), host `fb_win_desktop_scene_show`, `win.blood scene_show`, CLI `scene <project-dir>`, `run_scene`, `live <scene project>` routing, synthetic fixture `tests/fixtures/we-scene` + `tools/make_scene_fixture.ps1`; subagent verified pixel checks (12/12), malformed inputs, smoke.
+- [x] Orchestrator merged `m30/video-resume` clean, then `m30/scene` resolving conflicts in `cli.blood` (enum/help) and `main.blood` (run_video_resume + run_scene + dispatch).
+- [x] Post-merge: 48 VM tests, check/lint/build; smoke scene fixture alive + expected diagnostics; `live <scene project>` alive; video save/resume works; cross-type errors clear; version 0.11.0; CI + cleanup.
+
 ### Task 4: Verify + docs + push
 
 - [x] Local: two-screen screenshot — secondary DISPLAY2 shows `01-horizon`, primary DISPLAY1 shows `02-peak`, icons visible; rotation confirmed with 2s interval.
