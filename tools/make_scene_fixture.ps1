@@ -245,7 +245,8 @@ $sceneJson = @'
       ] },
     { "id": 15, "name": "sparks", "particle": "particles/sparks.json", "visible": true },
     { "id": 16, "name": "fx-blur-gpu", "solid": true, "origin": "52 30 0", "size": "4 4", "color": "1 0 0", "alpha": 1.0, "visible": true,
-      "effects": [ { "file": "effects/blur/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_scale": "0.5 0.5" } } ] } ] }
+      "effects": [ { "file": "effects/blur/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_scale": "0.5 0.5" } } ] } ] },
+    { "id": 17, "name": "swirl", "particle": "particles/swirl.json", "visible": true }
   ]
 }
 '@
@@ -335,6 +336,32 @@ $sparksJson = @'
 '@
 $sparksMat = '{ "passes": [ { "blending": "additive", "shader": "genericparticle", "textures": ["materials/sparks.tex"], "combos": {}, "constantshadervalues": { "ui_editor_properties_overbright": 1.0 } } ] }'
 
+$swirlJson = @'
+{
+  "material": "materials/dust.json",
+  "maxcount": 48,
+  "starttime": 0.4,
+  "flags": 0,
+  "controlpoint": [ { "id": 0, "offset": "6 12 0" } ],
+  "emitter": [
+    { "name": "boxrandom", "rate": 14, "origin": "6 12 0", "distancemin": "0 0 0", "distancemax": "0.5 0.5 0", "directions": "1 1 0" }
+  ],
+  "initializer": [
+    { "name": "lifetimerandom", "min": 0.8, "max": 1.2 },
+    { "name": "sizerandom", "min": 0.9, "max": 1.5 },
+    { "name": "colorrandom", "min": "180 255 180", "max": "255 255 220" },
+    { "name": "velocityrandom", "min": "-0.3 -0.3 0", "max": "0.3 0.3 0" },
+    { "name": "turbulentvelocityrandom", "forward": "1 0 0", "offset": 0, "scale": 0.6, "speedmin": 3, "speedmax": 5, "phasemin": 0, "phasemax": 1, "timescale": 1.0 }
+  ],
+  "operator": [
+    { "name": "movement", "gravity": "0 0 0", "drag": 0.2 },
+    { "name": "turbulence", "scale": 0.12, "timescale": 1.0, "speedmin": 8, "speedmax": 14, "phasemin": 0, "phasemax": 0.5, "mask": "1 1 0", "blendinstart": 0, "blendinend": 0.1, "blendoutstart": 0.9, "blendoutend": 1.0 },
+    { "name": "controlpointattract", "controlpoint": 0, "origin": "0 0 0", "scale": 4, "threshold": 20, "blendinstart": 0, "blendinend": 0.1, "blendoutstart": 0.9, "blendoutend": 1.0 }
+  ],
+  "renderer": [ { "name": "sprite" } ]
+}
+'@
+
 $projectJson = @'
 {
   "type": "scene",
@@ -364,7 +391,8 @@ $entries = @(
     @{ Path = "materials/dust.tex"; Data = $dustTex },
     @{ Path = "particles/sparks.json"; Data = (JsonBytes $sparksJson) },
     @{ Path = "materials/sparks.json"; Data = (JsonBytes $sparksMat) },
-    @{ Path = "materials/sparks.tex"; Data = $sparksTex }
+    @{ Path = "materials/sparks.tex"; Data = $sparksTex },
+    @{ Path = "particles/swirl.json"; Data = (JsonBytes $swirlJson) }
 )
 $pkg = New-Pkg $entries
 

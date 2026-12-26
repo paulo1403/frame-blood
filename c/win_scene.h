@@ -32,6 +32,8 @@
  *     offscreen, blur H then V, then composite premultiplied over the main target.
  *   - M3.2e particle oscillators: oscillatealpha/oscillatesize/oscillateposition with
  *     per-particle splitmix64 picks, fade envelopes and render-time position displacement.
+ *   - M3.2f particle noise: gradient noise for turbulentvelocityrandom spawns and the
+ *     turbulence operator, plus controlpointattract toward parsed control points.
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes

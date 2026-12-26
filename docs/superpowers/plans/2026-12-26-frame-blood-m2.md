@@ -177,6 +177,13 @@
 - [x] Fixtures: dust adds oscillatesize (0.8..1.3, 0.8..1.6 Hz, blend 0..0.15..0.85..1) + oscillateposition (reach 0.4..0.9, 0.5..1 Hz, mask 1 1 0, blend 0..0.1..0.9..1); sparks adds oscillatealpha (0.7..1.0, 1..1.5 Hz, blend 0.0..0.1..0.9..1.0). Regenerated pkg 8790 bytes.
 - [x] Selftest oscillator math block (-78 alpha, -79 place, -80 blended size); full probe rc=0 scene / rc=0 gpu; live smoke; docs+version 0.19.0; check/lint/test(55)/build; commit+push+CI.
 
+### Task 21: M3.2f turbulence + controlpointattract (0.20.0)
+
+- [x] Noise module (`fb_noise_hash`, `fb_noise3`, `fb_noise_field`), `fb_phash`/`fb_prange_hash` moved before step; structs: ParticleSpawn turbulent, ParticleControl, ParticleSystem controls/noise_seed/sim_clock, ParticleOp Turbulence/ControlPointAttract fields.
+- [x] Parser: root controlpoint[] (id/offset/flags/locktopointer), initializer turbulentvelocityrandom, operators turbulence/controlpointattract with validation; spawn adds turbulent velocity; fb_p_step in-order operator simulation with sim_clock and fallback integration.
+- [x] Fixtures/checks: we-scene `swirl` particle layer (controlpoint 0 at 6 12; turbulentvelocityrandom; turbulence 0.12; controlpointattract scale 4 threshold 20), loop exclusion & presence/motion checks (-82/-83); unit math checks -84..-87.
+- [x] Verification: probe selftests scene rc=0 / gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.20.0; commit+push+CI.
+
 ### Task 4: Verify + docs + push
 
 - [x] Local: two-screen screenshot — secondary DISPLAY2 shows `01-horizon`, primary DISPLAY1 shows `02-peak`, icons visible; rotation confirmed with 2s interval.

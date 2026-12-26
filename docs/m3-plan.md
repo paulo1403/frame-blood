@@ -144,6 +144,15 @@ deferred (`docs/linux-status.md`).
   (0.5+0.5*sin(2pi f u+phase))` blended from 1, position displacement `mask*reach*(offs(u)-
   offs(0))` in ParticleLook.dx/dy applied in CPU and GPU particle paths. Selftest closed-form
   checks + fixtures dust (size+position) / sparks (alpha); GPU-vs-CPU selftest green.
+- **M3.2f turbulence + controlpointattract (DONE, 0.20.0)**: gradient noise
+  (fb_noise3/fb_noise_field, lattice hash, 12 edge gradients, quintic ease), root
+  `controlpoint[]` (8 slots, offset, flag bit 0/locktopointer, unknown bits), initializer
+  `turbulentvelocityrandom` (forward rotated by offset+scale*pi*noise at birth clock),
+  operators `turbulence` (per-step velocity push from noise field, per-particle hash picks
+  phase/speed, mask, blend) and `controlpointattract` (toward control+origin, scale/dt/dist
+  inside threshold, blend). fb_p_step applies operators in order with sim_clock; systems
+  without movement keep fallback integration. Fixture we-scene `swirl` (region checks -82/-83);
+  unit checks noise (-84), attract (-85), turbulence (-86), turbulent spawn (-87).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
   user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
   SceneScript (embedded QuickJS; property scripts, mouse/time/audio input); puppet `.mdl`

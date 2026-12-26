@@ -10,6 +10,7 @@
 #include <d3dcompiler.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -1097,6 +1098,17 @@ struct ParticleSpawn {
     ParticleRange rotation{0.0, 0.0, 1.0}, spin{0.0, 0.0, 1.0};
     ParticleVecRange color{{1, 1, 1}, {1, 1, 1}, 1.0};
     ParticleVecRange velocity{{0, 0, 0}, {0, 0, 0}, 1.0};
+    /* M3.2f turbulentvelocityrandom initializer */
+    bool has_turbulent = false;
+    double turb_forward[3] = {0.0, 1.0, 0.0};
+    double turb_offset = 0.0, turb_scale = 1.0, turb_timescale = 1.0;
+    double turb_speed[2] = {100.0, 250.0};
+    double turb_phase[2] = {0.0, 0.1};
+};
+struct ParticleControl {
+    double offset[3] = {0.0, 0.0, 0.0};
+    bool pointer = false; /* follows the cursor in WE; frame-blood uses its offset */
+    bool unknown = false; /* unsupported flag bits -> operator refused */
 };
 struct ParticleOp {
     enum Kind {
@@ -1107,7 +1119,9 @@ struct ParticleOp {
         ColorChange,
         OscillateAlpha,
         OscillateSize,
-        OscillatePlace
+        OscillatePlace,
+        Turbulence,
+        ControlPointAttract
     };
     Kind kind = Movement;
     double gravity[3] = {0, 0, 0}, drag = 0.0;
@@ -1121,6 +1135,14 @@ struct ParticleOp {
     double osc_scale[2] = {0.0, 1.0};
     double mask[3] = {1, 1, 0};
     double blend[4] = {0, 0, 1, 1}; /* blendinstart, blendinend, blendoutstart, blendoutend */
+    /* M3.2f turbulence operator */
+    double turb_scale = 0.01, turb_timescale = 1.0;
+    double turb_speed[2] = {500.0, 1000.0};
+    double turb_phase[2] = {0.0, 0.1};
+    /* controlpointattract operator */
+    int control = 0;
+    double attract_origin[3] = {0.0, 0.0, 0.0};
+    double attract_scale = 0.0, attract_threshold = 128.0;
 };
 struct ParticleAlive {
     double px = 0, py = 0, vx = 0, vy = 0;
@@ -1145,12 +1167,15 @@ struct ParticleSystem {
     std::vector<ParticleEmitter> emitters;
     ParticleSpawn spawn;
     std::vector<ParticleOp> ops;
+    std::array<ParticleControl, 8> controls;
+    uint64_t noise_seed = 0x243f6a8885a308d3ull; /* noise for turbulence and turbulent spawns */
 
     /* runtime (reset when scene time jumps backwards) */
     bool started = false;
     bool burst_done = false;
     uint64_t rng = 0x243f6a8885a308d3ull;
     double sim_time = 0.0;
+    double sim_clock = 0.0; /* seconds simulated since reset (incl. warmup), for turbulence */
     std::vector<ParticleAlive> parts;
     std::vector<double> emit_acc;
 };
@@ -1815,6 +1840,72 @@ static void fb_pj_vec(const Json *o, const char *key, double *out, int n, const 
         for (int i = 0; i < got && i < n; i++) out[i] = std::isfinite(t[i]) ? t[i] : out[i];
 }
 
+/* ---------------- M3.2f noise (clean-room gradient noise for particle turbulence) ---------------- */
+static const double kNoiseEdges[12][3] = {
+    {1, 1, 0},  {-1, 1, 0},  {1, -1, 0}, {-1, -1, 0}, {1, 0, 1},  {-1, 0, 1},
+    {1, 0, -1}, {-1, 0, -1}, {0, 1, 1},  {0, -1, 1},  {0, 1, -1}, {0, -1, -1},
+};
+
+static uint64_t fb_noise_hash(uint64_t seed, int64_t x, int64_t y, int64_t z) {
+    static const uint64_t mixes[3] = {0x9E3779B97F4A7C15ull, 0xC2B2AE3D27D4EB4Full,
+                                      0x165667B19E3779F9ull};
+    const int64_t at[3] = {x, y, z};
+    uint64_t h = seed;
+    for (int a = 0; a < 3; a++) {
+        h ^= (uint64_t)at[a] * mixes[a];
+        h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ull;
+        h = (h ^ (h >> 27)) * 0x94D049BB133111EBull;
+    }
+    return h ^ (h >> 31);
+}
+
+static inline double fb_noise_ease(double t) { return t * t * t * (t * (t * 6.0 - 15.0) + 10.0); }
+
+/* One smooth gradient noise about -1..1; same for a seed everywhere. */
+static double fb_noise3(uint64_t seed, double x, double y, double z) {
+    const double cell[3] = {std::floor(x), std::floor(y), std::floor(z)};
+    const double within[3] = {x - cell[0], y - cell[1], z - cell[2]};
+    const double eased[3] = {fb_noise_ease(within[0]), fb_noise_ease(within[1]), fb_noise_ease(within[2])};
+    double total = 0.0;
+    for (int corner = 0; corner < 8; corner++) {
+        const int side[3] = {corner & 1, (corner >> 1) & 1, (corner >> 2) & 1};
+        uint64_t hash = fb_noise_hash(seed, (int64_t)cell[0] + side[0], (int64_t)cell[1] + side[1],
+                                      (int64_t)cell[2] + side[2]);
+        const double *g = kNoiseEdges[(size_t)(hash % 12ull)];
+        double dot = 0.0, weight = 1.0;
+        for (int axis = 0; axis < 3; axis++) {
+            dot += g[axis] * (within[axis] - (double)side[axis]);
+            weight *= side[axis] ? eased[axis] : (1.0 - eased[axis]);
+        }
+        total += dot * weight;
+    }
+    return std::clamp(total, -1.0, 1.0);
+}
+
+/* Three noises sharing the lattice and weights (one push direction per corner hash). */
+static void fb_noise_field(uint64_t seed, double x, double y, double z, double out[3]) {
+    const double cell[3] = {std::floor(x), std::floor(y), std::floor(z)};
+    const double within[3] = {x - cell[0], y - cell[1], z - cell[2]};
+    const double eased[3] = {fb_noise_ease(within[0]), fb_noise_ease(within[1]), fb_noise_ease(within[2])};
+    double total[3] = {0.0, 0.0, 0.0};
+    for (int corner = 0; corner < 8; corner++) {
+        const int side[3] = {corner & 1, (corner >> 1) & 1, (corner >> 2) & 1};
+        double weight = 1.0, offset[3];
+        for (int axis = 0; axis < 3; axis++) {
+            offset[axis] = within[axis] - (double)side[axis];
+            weight *= side[axis] ? eased[axis] : (1.0 - eased[axis]);
+        }
+        uint64_t hash = fb_noise_hash(seed, (int64_t)cell[0] + side[0], (int64_t)cell[1] + side[1],
+                                      (int64_t)cell[2] + side[2]);
+        for (int n = 0; n < 3; n++) {
+            const double *g = kNoiseEdges[(size_t)(((hash >> (n * 21)) & 0x1FFFFFull) % 12ull)];
+            double dot = g[0] * offset[0] + g[1] * offset[1] + g[2] * offset[2];
+            total[n] += dot * weight;
+        }
+    }
+    for (int n = 0; n < 3; n++) out[n] = std::clamp(total[n], -1.0, 1.0);
+}
+
 static double fb_prng(uint64_t &s) {
     s = s * 6364136223846793005ull + 1442695040888963407ull;
     return (double)(s >> 11) * (1.0 / 9007199254740992.0);
@@ -1865,6 +1956,24 @@ static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const s
     ps->sequence_mult = std::clamp(fb_pj_num(&root, "sequencemultiplier", 1.0), 0.001, 1000.0);
     if (const Json *ch = root.get("children"); ch && ch->type == Json::Arr && !ch->a.empty())
         return refuse("child particle systems unsupported");
+    if (const Json *cps = root.get("controlpoint"); cps && cps->type == Json::Arr) {
+        for (const Json &cj : cps->a) {
+            if (cj.type != Json::Obj) continue;
+            double idv = fb_pj_num(&cj, "id", -1.0);
+            if (!std::isfinite(idv) || idv < 0.0 || idv >= 8.0 || idv != std::floor(idv)) continue;
+            ParticleControl c;
+            double z3[3] = {0, 0, 0};
+            fb_pj_vec(&cj, "offset", c.offset, 3, z3);
+            double fl = fb_pj_num(&cj, "flags", 0.0);
+            if (fl < 0.0 || fl != std::floor(fl)) return refuse("bad control point flags");
+            uint32_t uf = (uint32_t)fl;
+            c.pointer = (uf & 1u) != 0u;
+            c.unknown = (uf & ~1u) != 0u;
+            bool lp = false;
+            if (const Json *lt = cj.get("locktopointer"); lt && fb_json_bool(lt, lp) && lp) c.pointer = true;
+            ps->controls[(size_t)(int)idv] = c;
+        }
+    }
     if (const Json *rd = root.get("renderer"); rd && rd->type == Json::Arr && !rd->a.empty()) {
         for (const Json &r : rd->a) {
             std::string nm, ori;
@@ -1918,7 +2027,25 @@ static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const s
             std::string nm;
             if (ij.get("name")) fb_json_str(ij.get("name"), nm);
             double ex = std::clamp(fb_pj_num(&ij, "exponent", 1.0), 0.01, 100.0);
-            if (nm == "lifetimerandom") {
+            if (nm == "turbulentvelocityrandom") {
+                /* M3.2f: a starting velocity along `forward`, turned by `offset` and by noise
+                 * over the birth time; speed/speed and phase ranges per particle. */
+                ParticleSpawn &sp = ps->spawn;
+                sp.has_turbulent = true;
+                double f0[3] = {0.0, 1.0, 0.0};
+                fb_pj_vec(&ij, "forward", sp.turb_forward, 3, f0);
+                sp.turb_offset = fb_pj_num(&ij, "offset", 0.0);
+                sp.turb_scale = fb_pj_num(&ij, "scale", 1.0);
+                sp.turb_timescale = std::clamp(fb_pj_num(&ij, "timescale", 1.0), 0.001, 1000.0);
+                double lo = fb_pj_num(&ij, "speedmin", 100.0);
+                double hi = std::max(lo, fb_pj_num(&ij, "speedmax", 250.0));
+                sp.turb_speed[0] = lo;
+                sp.turb_speed[1] = hi;
+                double p0 = fb_pj_num(&ij, "phasemin", 0.0), p1 = fb_pj_num(&ij, "phasemax", 0.1);
+                if (p1 < p0) std::swap(p0, p1);
+                sp.turb_phase[0] = p0;
+                sp.turb_phase[1] = p1;
+            } else if (nm == "lifetimerandom") {
                 double lo = fb_pj_num(&ij, "min", 1.0), hi = fb_pj_num(&ij, "max", 1.0);
                 if (hi < lo) std::swap(lo, hi);
                 ps->spawn.life = {std::clamp(lo, 0.001, 600.0), std::clamp(hi, 0.001, 600.0), ex};
@@ -2000,6 +2127,46 @@ static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const s
                 op.phase[1] = p1;
                 double mfill[3] = {1.0, 1.0, 0.0};
                 fb_pj_vec(&oj, "mask", op.mask, 3, mfill);
+                auto bnd = [&](const char *k, double fill) {
+                    return std::clamp(fb_pj_num(&oj, k, fill), 0.0, 1.0);
+                };
+                op.blend[0] = bnd("blendinstart", 0.0);
+                op.blend[1] = bnd("blendinend", 0.0);
+                op.blend[2] = bnd("blendoutstart", 1.0);
+                op.blend[3] = bnd("blendoutend", 1.0);
+            } else if (nm == "turbulence") {
+                op.kind = ParticleOp::Turbulence;
+                op.turb_scale = fb_pj_num(&oj, "scale", 0.01);
+                op.turb_timescale = std::clamp(fb_pj_num(&oj, "timescale", 1.0), 0.001, 1000.0);
+                double lo = fb_pj_num(&oj, "speedmin", 500.0), hi = std::max(lo, fb_pj_num(&oj, "speedmax", 1000.0));
+                op.turb_speed[0] = lo;
+                op.turb_speed[1] = hi;
+                double p0 = fb_pj_num(&oj, "phasemin", 0.0), p1 = fb_pj_num(&oj, "phasemax", 0.1);
+                if (p1 < p0) std::swap(p0, p1);
+                op.turb_phase[0] = p0;
+                op.turb_phase[1] = p1;
+                double mfill[3] = {1.0, 1.0, 0.0};
+                fb_pj_vec(&oj, "mask", op.mask, 3, mfill);
+                auto bnd = [&](const char *k, double fill) {
+                    return std::clamp(fb_pj_num(&oj, k, fill), 0.0, 1.0);
+                };
+                op.blend[0] = bnd("blendinstart", 0.0);
+                op.blend[1] = bnd("blendinend", 0.0);
+                op.blend[2] = bnd("blendoutstart", 1.0);
+                op.blend[3] = bnd("blendoutend", 1.0);
+            } else if (nm == "controlpointattract") {
+                op.kind = ParticleOp::ControlPointAttract;
+                double cp = fb_pj_num(&oj, "controlpoint", 0.0);
+                if (!std::isfinite(cp) || cp != std::floor(cp) || cp < 0.0 || cp >= 8.0)
+                    return refuse("controlpointattract needs a control point 0..7");
+                int ci = (int)cp;
+                if (ps->controls[(size_t)ci].unknown) return refuse("control point flags unsupported");
+                if (fb_pj_num(&oj, "flags", 0.0) != 0.0) return refuse("controlpointattract flags unsupported");
+                op.control = ci;
+                double z3[3] = {0, 0, 0};
+                fb_pj_vec(&oj, "origin", op.attract_origin, 3, z3);
+                op.attract_scale = fb_pj_num(&oj, "scale", 0.0);
+                op.attract_threshold = std::max(0.0, fb_pj_num(&oj, "threshold", 128.0));
                 auto bnd = [&](const char *k, double fill) {
                     return std::clamp(fb_pj_num(&oj, k, fill), 0.0, 1.0);
                 };
@@ -2185,6 +2352,21 @@ static bool fb_p_spawn_one(ParticleSystem &ps, int ei) {
     }
     pt.vx += fb_prange(ps.rng, ps.spawn.velocity.lo[0], ps.spawn.velocity.hi[0], ps.spawn.velocity.exponent);
     pt.vy += fb_prange(ps.rng, ps.spawn.velocity.lo[1], ps.spawn.velocity.hi[1], ps.spawn.velocity.exponent);
+    if (ps.spawn.has_turbulent) {
+        const ParticleSpawn &sp = ps.spawn;
+        double phase = fb_prange(ps.rng, sp.turb_phase[0], sp.turb_phase[1], 1.0);
+        double speed = fb_prange(ps.rng, sp.turb_speed[0], sp.turb_speed[1], 1.0);
+        double at = ps.sim_clock * sp.turb_timescale + phase;
+        double swing = fb_noise3(ps.noise_seed, at, 0.5, 0.5);
+        double turn = sp.turb_offset + sp.turb_scale * 3.14159265358979323846 * swing;
+        double x = sp.turb_forward[0], y = sp.turb_forward[1], z = sp.turb_forward[2];
+        double len = std::sqrt(x * x + y * y + z * z);
+        if (len >= 1e-6) {
+            double cs = std::cos(turn), sn = std::sin(turn);
+            pt.vx += (x * cs - y * sn) / len * speed;
+            pt.vy += (x * sn + y * cs) / len * speed;
+        }
+    }
     pt.life = std::clamp(fb_prange(ps.rng, ps.spawn.life.lo, ps.spawn.life.hi, ps.spawn.life.exponent), 0.001, 600.0);
     pt.age = 0.0;
     pt.size = std::max(0.0, fb_prange(ps.rng, ps.spawn.size.lo, ps.spawn.size.hi, ps.spawn.size.exponent));
@@ -2201,11 +2383,28 @@ static bool fb_p_spawn_one(ParticleSystem &ps, int ei) {
     return true;
 }
 
+/* Splitmix64 hash pick (0..1) used by oscillators and turbulence picks. */
+static double fb_phash(uint64_t seed, uint64_t which) {
+    uint64_t z = seed ^ (which * 0x9E3779B97F4A7C15ull);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z ^= z >> 31;
+    return (double)(z >> 40) / (double)(1ull << 24);
+}
+
+static double fb_prange_hash(uint64_t seed, uint64_t which, double lo, double hi) {
+    if (hi < lo) std::swap(lo, hi);
+    return lo + (hi - lo) * fb_phash(seed, which);
+}
+
+static double fb_pfade(double t, const double blend[4]);
+
 static void fb_p_reset(ParticleSystem &ps) {
     ps.started = false;
     ps.burst_done = false;
     ps.rng = 0x243f6a8885a308d3ull;
     ps.sim_time = 0.0;
+    ps.sim_clock = 0.0;
     ps.parts.assign((size_t)std::max(0, ps.max), ParticleAlive{});
     ps.emit_acc.assign(ps.emitters.size(), 0.0);
 }
@@ -2232,6 +2431,9 @@ static void fb_p_step(ParticleSystem &ps, double dt) {
             }
             if (ps.emit_acc[e] >= 1.0) ps.emit_acc[e] = 0.0;
         }
+        bool has_movement = false;
+        for (const ParticleOp &op : ps.ops)
+            if (op.kind == ParticleOp::Movement) has_movement = true;
         for (ParticleAlive &pt : ps.parts) {
             if (!pt.alive) continue;
             pt.age += dt;
@@ -2239,19 +2441,49 @@ static void fb_p_step(ParticleSystem &ps, double dt) {
                 pt.alive = false;
                 continue;
             }
-            for (const ParticleOp &op : ps.ops) {
-                if (op.kind != ParticleOp::Movement) continue;
-                pt.vx += op.gravity[0] * dt;
-                pt.vy += op.gravity[1] * dt;
-                if (op.drag > 0.0) {
-                    const double damp = std::exp(-op.drag * dt);
-                    pt.vx *= damp;
-                    pt.vy *= damp;
+            const double u = pt.life > 0.0 ? std::clamp(pt.age / pt.life, 0.0, 1.0) : 0.0;
+            for (size_t oi = 0; oi < ps.ops.size(); oi++) {
+                const ParticleOp &op = ps.ops[oi];
+                if (op.kind == ParticleOp::Movement) {
+                    pt.vx += op.gravity[0] * dt;
+                    pt.vy += op.gravity[1] * dt;
+                    if (op.drag > 0.0) {
+                        const double damp = std::exp(-op.drag * dt);
+                        pt.vx *= damp;
+                        pt.vy *= damp;
+                    }
+                    pt.px += pt.vx * dt;
+                    pt.py += pt.vy * dt;
+                } else if (op.kind == ParticleOp::ControlPointAttract) {
+                    /* M3.2f: pull toward control point + origin when within threshold. */
+                    const ParticleControl &ctl = ps.controls[(size_t)std::clamp(op.control, 0, 7)];
+                    const double tx = ctl.offset[0] + op.attract_origin[0] - pt.px;
+                    const double ty = ctl.offset[1] + op.attract_origin[1] - pt.py;
+                    const double tz = ctl.offset[2] + op.attract_origin[2];
+                    const double dist = std::sqrt(tx * tx + ty * ty + tz * tz);
+                    if (dist > 1e-3 && dist < op.attract_threshold) {
+                        const double pull = op.attract_scale * fb_pfade(u, op.blend) * dt / dist;
+                        pt.vx += tx * pull;
+                        pt.vy += ty * pull;
+                    }
+                } else if (op.kind == ParticleOp::Turbulence) {
+                    /* M3.2f: noise field pushes velocity each step (same per-particle picks). */
+                    const double phase = fb_prange_hash(pt.seed, (uint64_t)oi * 8ull + 0ull, op.turb_phase[0], op.turb_phase[1]);
+                    const double speed = fb_prange_hash(pt.seed, (uint64_t)oi * 8ull + 1ull, op.turb_speed[0], op.turb_speed[1]);
+                    const double along = ps.sim_clock * op.turb_timescale + phase;
+                    double push[3] = {0, 0, 0};
+                    fb_noise_field(ps.noise_seed, pt.px * op.turb_scale, pt.py * op.turb_scale, along, push);
+                    const double strength = speed * fb_pfade(u, op.blend) * dt;
+                    pt.vx += push[0] * op.mask[0] * strength;
+                    pt.vy += push[1] * op.mask[1] * strength;
                 }
             }
-            pt.px += pt.vx * dt;
-            pt.py += pt.vy * dt;
+            if (!has_movement) {
+                pt.px += pt.vx * dt;
+                pt.py += pt.vy * dt;
+            }
         }
+        ps.sim_clock += dt;
     }
 }
 
@@ -2290,15 +2522,7 @@ struct ParticleLook {
     int frame = 0;
 };
 
-/* M3.2e: deterministic per-particle hash (splitmix64) and oscillator blend envelope. */
-static double fb_phash(uint64_t seed, uint64_t which) {
-    uint64_t z = seed ^ (which * 0x9E3779B97F4A7C15ull);
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-    z ^= z >> 31;
-    return (double)(z >> 40) / (double)(1ull << 24);
-}
-
+/* M3.2e: deterministic per-particle oscillator blend envelope. */
 static double fb_pfade(double t, const double blend[4]) {
     auto rise = [&](double from, double to) {
         if (to - from < 1e-6) return t >= from ? 1.0 : 0.0;
@@ -4233,6 +4457,7 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                     if (px >= 22 && px < 30 && py >= 26 && py < 34) continue; /* fx-gpu scroll */
                     if (px >= 22 && px < 42 && py >= 8 && py < 28) continue;  /* dust particle system */
                     if (px >= 30 && px < 40 && py < 10) continue;             /* sparks particle system */
+                    if (px < 15 && py >= 14 && py < 34) continue;             /* swirl turbulence/attract */
                     for (int ch = 0; ch < 4; ch++) {
                         if (std::abs((int)a[i + ch] - (int)c[i + ch]) > 1) {
                             fb_win_scene_close(fx);
@@ -4274,6 +4499,28 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                     if (sparks_px < 3) {
                         fb_win_scene_close(fx);
                         return -74;
+                    }
+                    /* swirl (turbulentvelocityrandom + turbulence + controlpointattract around 6,12) */
+                    int swirl_px = 0, swirl_diff = 0;
+                    for (int py = 16; py < 29; py++) {
+                        for (int px = 0; px < 15; px++) {
+                            size_t idx = ((size_t)py * W + px) * 4;
+                            if (std::abs((int)b[idx + 0] - 77) > 3 || std::abs((int)b[idx + 1] - 51) > 3 ||
+                                std::abs((int)b[idx + 2] - 26) > 3)
+                                swirl_px++;
+                            if (std::abs((int)b[idx] - (int)a[idx]) + std::abs((int)b[idx + 1] - (int)a[idx + 1]) +
+                                    std::abs((int)b[idx + 2] - (int)a[idx + 2]) >
+                                9)
+                                swirl_diff++;
+                        }
+                    }
+                    if (swirl_px < 6) {
+                        fb_win_scene_close(fx);
+                        return -82;
+                    }
+                    if (swirl_diff < 6) {
+                        fb_win_scene_close(fx);
+                        return -83;
                     }
                 }
                 fb_win_scene_set_time(fx, -3.0);
@@ -4424,6 +4671,100 @@ extern "C" int32_t fb_win_scene_selftest(void) {
             pt.age = 0.95;
             fb_p_look(ps, pt, lk);
             if (std::fabs(lk.size - 1.0) > 1e-9) return -80;
+        }
+        /* M3.2f noise + turbulence/attract simulation mechanics. */
+        {
+            double prev = fb_noise3(7, 0.0, 0.25, 0.5);
+            double maxabs = 0.0;
+            for (int i = 1; i <= 400; i++) {
+                double cur = fb_noise3(7, i * 0.01, 0.25, 0.5);
+                if (!(std::fabs(cur) <= 1.0) || std::fabs(cur - prev) > 0.05) return -84;
+                maxabs = std::max(maxabs, std::fabs(cur));
+                prev = cur;
+            }
+            if (maxabs < 0.1) return -84;
+            if (fb_noise3(7, 1.3, 0.25, 0.5) == fb_noise3(8, 1.3, 0.25, 0.5)) return -84;
+            double fld[3] = {0, 0, 0};
+            fb_noise_field(7, 1.3, 0.25, 0.5, fld);
+            for (int c = 0; c < 3; c++)
+                if (!(std::fabs(fld[c]) <= 1.0)) return -84;
+
+            /* attract: particle at (5,0) pulled toward control 0 at origin, scale 10, dt 0.1 */
+            ParticleSystem ps;
+            ps.max = 4;
+            fb_p_reset(ps);
+            ps.burst_done = true;
+            ParticleOp at;
+            at.kind = ParticleOp::ControlPointAttract;
+            at.control = 0;
+            at.attract_scale = 10.0;
+            at.attract_threshold = 100.0;
+            ps.ops.push_back(at);
+            ps.parts[0].alive = true;
+            ps.parts[0].px = 5.0;
+            ps.parts[0].py = 0.0;
+            ps.parts[0].life = 10.0;
+            fb_p_step(ps, 0.1);
+            if (std::fabs(ps.parts[0].vx + 1.0) > 1e-9 || std::fabs(ps.parts[0].vy) > 1e-9 ||
+                std::fabs(ps.parts[0].px - 4.9) > 1e-9)
+                return -85;
+
+            /* turbulence: one step adds noise_field * speed * mask * dt to velocity */
+            ParticleSystem ts;
+            ts.max = 4;
+            ts.noise_seed = 0x123456789abcdefull;
+            fb_p_reset(ts);
+            ts.burst_done = true;
+            ParticleOp tb;
+            tb.kind = ParticleOp::Turbulence;
+            tb.turb_scale = 0.1;
+            tb.turb_timescale = 1.0;
+            tb.turb_speed[0] = tb.turb_speed[1] = 10.0;
+            tb.turb_phase[0] = tb.turb_phase[1] = 0.25;
+            tb.mask[0] = 1.0;
+            tb.mask[1] = 0.0;
+            tb.mask[2] = 0.0;
+            ts.ops.push_back(tb);
+            ts.parts[0].alive = true;
+            ts.parts[0].px = 2.0;
+            ts.parts[0].py = 3.0;
+            ts.parts[0].life = 10.0;
+            ts.parts[0].seed = 777;
+            fb_p_step(ts, 0.1);
+            double push[3] = {0, 0, 0};
+            fb_noise_field(ts.noise_seed, 0.2, 0.3, 0.25, push);
+            if (std::fabs(ts.parts[0].vx - push[0]) > 1e-9 || std::fabs(ts.parts[0].vy) > 1e-9 ||
+                std::fabs(ts.parts[0].px - (2.0 + push[0] * 0.1)) > 1e-9)
+                return -86;
+
+            /* turbulentvelocityrandom: burst 1 at sim_clock 0 -> forward rotated by offset + scale*pi*noise */
+            ParticleSystem us;
+            us.max = 4;
+            us.noise_seed = 0xfeedfacecafebeefull;
+            ParticleEmitter em;
+            em.shape = 0;
+            em.rate = 0.0;
+            em.burst = 1;
+            em.min[0] = em.min[1] = 0.0;
+            em.max[0] = em.max[1] = 0.0;
+            us.emitters.push_back(em);
+            us.spawn.has_turbulent = true;
+            us.spawn.turb_forward[0] = 1.0;
+            us.spawn.turb_forward[1] = 0.0;
+            us.spawn.turb_forward[2] = 0.0;
+            us.spawn.turb_offset = 0.0;
+            us.spawn.turb_scale = 1.0;
+            us.spawn.turb_speed[0] = us.spawn.turb_speed[1] = 5.0;
+            us.spawn.turb_phase[0] = us.spawn.turb_phase[1] = 0.0;
+            us.spawn.turb_timescale = 1.0;
+            fb_p_reset(us);
+            fb_p_step(us, 0.1);
+            double swing = fb_noise3(us.noise_seed, 0.0, 0.5, 0.5);
+            double turn = 3.14159265358979323846 * swing;
+            if (!us.parts[0].alive || std::fabs(us.parts[0].vx - 5.0 * std::cos(turn)) > 1e-9 ||
+                std::fabs(us.parts[0].vy - 5.0 * std::sin(turn)) > 1e-9 ||
+                std::fabs(us.parts[0].px - 0.1 * 5.0 * std::cos(turn)) > 1e-9)
+                return -87;
         }
         /* M3.2a text fixture: GDI-rasterized text layers (white multi-line + red label). */
         {
