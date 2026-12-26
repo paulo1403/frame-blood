@@ -17,6 +17,7 @@
 #define STBI_ONLY_BMP
 #define STBI_ONLY_GIF
 #include <windows.h>
+#include <shellapi.h>
 #include <d3d11.h>
 #include <dxgi1_3.h>
 #include <dcomp.h>
@@ -65,10 +66,21 @@ typedef struct FbDesktop {
     HWND insert_after;
     int count;
     FbMonitor *mon[FB_MAX_MONITORS];
+    /* tray icon + user pause */
+    HWND tray_hwnd;
+    HICON tray_icon;
+    UINT tray_taskbar_msg;
+    int tray_added;
+    int pending_action; /* 0 none, 1 toggle-pause, 2 next, 3 quit */
+    int user_paused;
 } FbDesktop;
 
 static const wchar_t *FB_CLASS = L"FrameBloodHost";
+static const wchar_t *FB_TRAY_CLASS = L"FrameBloodTray";
 static int fb_registered = 0;
+static int fb_tray_registered = 0;
+#define FB_TRAY_CALLBACK (WM_APP + 1)
+#define FB_TRAY_ID 1
 
 static double fb_now_ms(void) {
     LARGE_INTEGER c, f;
@@ -478,6 +490,102 @@ static void fb_free_monitor(FbMonitor *m) {
     free(m);
 }
 
+/* ---------------- system tray icon + context menu ---------------- */
+
+static void fb_tray_add(FbDesktop *d) {
+    if (!d || !d->tray_hwnd) return;
+    NOTIFYICONDATAW nid;
+    ZeroMemory(&nid, sizeof(nid));
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = d->tray_hwnd;
+    nid.uID = FB_TRAY_ID;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = FB_TRAY_CALLBACK;
+    nid.hIcon = d->tray_icon;
+    wcscpy(nid.szTip, L"frame-blood");
+    if (Shell_NotifyIconW(NIM_ADD, &nid)) d->tray_added = 1;
+}
+
+static void fb_tray_show_menu(FbDesktop *d) {
+    if (!d || !d->tray_hwnd) return;
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING, 1, d->user_paused ? L"Resume" : L"Pause");
+    AppendMenuW(menu, MF_STRING, 2, L"Next");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, 3, L"Quit");
+    POINT pt;
+    GetCursorPos(&pt);
+    SetForegroundWindow(d->tray_hwnd);
+    int cmd = (int)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                                  pt.x, pt.y, 0, d->tray_hwnd, NULL);
+    DestroyMenu(menu);
+    PostMessageW(d->tray_hwnd, WM_NULL, 0, 0);
+    if (cmd >= 1 && cmd <= 3) d->pending_action = cmd;
+}
+
+static LRESULT CALLBACK fb_tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    if (msg == WM_NCCREATE) {
+        CREATESTRUCTW *cs = (CREATESTRUCTW *)lparam;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)cs->lpCreateParams);
+        return TRUE;
+    }
+    FbDesktop *d = (FbDesktop *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if (d && d->tray_taskbar_msg != 0 && msg == d->tray_taskbar_msg) {
+        /* Explorer restarted: re-add the icon. */
+        d->tray_added = 0;
+        fb_tray_add(d);
+        return 0;
+    }
+    if (msg == FB_TRAY_CALLBACK) {
+        UINT ev = (UINT)LOWORD(lparam);
+        if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) {
+            fb_tray_show_menu(d);
+        } else if (ev == WM_LBUTTONUP) {
+            if (d) d->pending_action = 1;
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+static void fb_tray_create(FbDesktop *d) {
+    if (!fb_tray_registered) {
+        WNDCLASSEXW wc;
+        ZeroMemory(&wc, sizeof(wc));
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = fb_tray_wnd_proc;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.lpszClassName = FB_TRAY_CLASS;
+        if (RegisterClassExW(&wc) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
+            fb_tray_registered = 1;
+        }
+    }
+    if (!fb_tray_registered) return;
+    d->tray_icon = LoadIconW(NULL, IDI_APPLICATION);
+    d->tray_taskbar_msg = RegisterWindowMessageW(L"TaskbarCreated");
+    /* Hidden top-level window (not a message-only one) so it gets TaskbarCreated broadcasts. */
+    d->tray_hwnd = CreateWindowExW(0, FB_TRAY_CLASS, L"frame-blood", WS_POPUP, 0, 0, 0, 0,
+                                  NULL, NULL, GetModuleHandleW(NULL), d);
+    if (!d->tray_hwnd) return;
+    fb_tray_add(d);
+}
+
+static void fb_tray_destroy(FbDesktop *d) {
+    if (!d || !d->tray_hwnd) return;
+    if (d->tray_added) {
+        NOTIFYICONDATAW nid;
+        ZeroMemory(&nid, sizeof(nid));
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = d->tray_hwnd;
+        nid.uID = FB_TRAY_ID;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        d->tray_added = 0;
+    }
+    DestroyWindow(d->tray_hwnd);
+    d->tray_hwnd = NULL;
+}
+
 /* ---------------- public C entry points ---------------- */
 
 extern "C" uint64_t fb_win_desktop_create(void) {
@@ -530,7 +638,22 @@ extern "C" uint64_t fb_win_desktop_create(void) {
         }
         d->mon[d->count++] = m;
     }
+    fb_tray_create(d);
     return (uint64_t)(uintptr_t)d;
+}
+
+/* 0 none, 1 toggle-pause, 2 next, 3 quit; clears the pending action. */
+extern "C" int32_t fb_win_desktop_poll_action(uint64_t handle) {
+    FbDesktop *d = (FbDesktop *)(uintptr_t)handle;
+    if (!d) return 0;
+    int a = d->pending_action;
+    d->pending_action = 0;
+    return a;
+}
+
+extern "C" void fb_win_desktop_toggle_pause(uint64_t handle) {
+    FbDesktop *d = (FbDesktop *)(uintptr_t)handle;
+    if (d) d->user_paused = !d->user_paused;
 }
 
 extern "C" int32_t fb_win_desktop_count(uint64_t handle) {
@@ -668,7 +791,7 @@ extern "C" int32_t fb_win_desktop_tick(uint64_t handle, uint32_t timeout_ms) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    int paused = fb_video_should_pause();
+    int paused = d->user_paused || fb_video_should_pause();
     double now = fb_now_ms();
     double wait = (double)timeout_ms;
     int any_video = 0;
@@ -724,6 +847,7 @@ extern "C" int32_t fb_win_desktop_tick(uint64_t handle, uint32_t timeout_ms) {
 extern "C" void fb_win_desktop_destroy(uint64_t handle) {
     FbDesktop *d = (FbDesktop *)(uintptr_t)handle;
     if (!d) return;
+    fb_tray_destroy(d);
     for (int i = 0; i < d->count; i++) fb_free_monitor(d->mon[i]);
     free(d);
 }

@@ -113,8 +113,21 @@ fn live_host_windows(paths: Vec<str>, every_secs: u64) -> u8 needs { std.sys.Std
         }
         let step_ms: u32 = if any_video { 16 } else { 200 }
         if every_secs == 0 || paths.len() == 1 {
-            while frame_blood.win.tick(host, step_ms) != 0 { }
-            running = false
+            let waiting = true
+            while waiting {
+                if frame_blood.win.tick(host, step_ms) == 0 {
+                    waiting = false
+                    running = false
+                } else {
+                    let action = frame_blood.win.poll_action(host)
+                    if action == 1 {
+                        frame_blood.win.toggle_pause(host)
+                    } else if action == 3 {
+                        frame_blood.win.live_destroy(host)
+                        return 0
+                    }
+                }
+            }
         } else {
             let interval_ns = every_secs * 1_000_000_000
             let start = std.perf.now_ns()
@@ -126,6 +139,17 @@ fn live_host_windows(paths: Vec<str>, every_secs: u64) -> u8 needs { std.sys.Std
                 } else if frame_blood.win.tick(host, step_ms) == 0 {
                     waiting = false
                     running = false
+                } else {
+                    let action = frame_blood.win.poll_action(host)
+                    if action == 1 {
+                        frame_blood.win.toggle_pause(host)
+                    } else if action == 2 {
+                        waiting = false
+                        idx = frame_blood.playlist.next_index(idx, paths.len())
+                    } else if action == 3 {
+                        frame_blood.win.live_destroy(host)
+                        return 0
+                    }
                 }
             }
         }
@@ -251,7 +275,20 @@ fn run_video(raw_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, frame_blood
             }
             m += 1
         }
-        while frame_blood.win.tick(host, 16) != 0 { }
+        let running = true
+        while running {
+            if frame_blood.win.tick(host, 16) == 0 {
+                running = false
+            } else {
+                let action = frame_blood.win.poll_action(host)
+                if action == 1 {
+                    frame_blood.win.toggle_pause(host)
+                } else if action == 3 {
+                    frame_blood.win.live_destroy(host)
+                    return 0
+                }
+            }
+        }
         frame_blood.win.live_destroy(host)
         0
     } else {
