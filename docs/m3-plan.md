@@ -201,6 +201,11 @@ deferred (`docs/linux-status.md`).
   per-frame pose eval shared by CPU raster + GPU draw, attached child layers follow bone
   world transforms at rest and while animated. Fixtures we-puppet (-125..-128) and we-scene
   animated puppet + puppet-tip (GPU compare). No SceneScript animation control yet.
+- **M3.2p SceneScript animation-layer control (DONE, 0.30.0)**: thisLayer.getAnimationLayer(i)
+  play/pause/stop/setFrame/getFrame/isPlaying + rate/blend/visible get/set + frameCount/fps/
+  duration/name; JS member assignment + fixed if/else skipping; FbScene::anim_runtime state
+  used by pose eval CPU/GPU; fixtures we-anim (-129..-137) and we-scene scripted puppet
+  (GPU compare). No state machines / blend parameters / callback events yet.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
   user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
   SceneScript (embedded QuickJS; property scripts, mouse/time/audio input); puppet `.mdl`

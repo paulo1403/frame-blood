@@ -210,6 +210,13 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 31: M3.2p SceneScript animation-layer control (0.30.0)
+
+- [x] thisLayer.getAnimationLayer(i) handles + play/pause/stop/setFrame/getFrame/isPlaying + rate/blend/visible get/set + frameCount/fps/duration/name; member assignment; fixed JS if/else skipping.
+- [x] FbScene anim_runtime state + fb_anim_layer_frame runtime integration in fb_puppet_eval_pose (CPU/GPU), backwards-time reset.
+- [x] Fixture tools/make_anim_fixture.ps1 + tests/fixtures/we-anim selftest -129..-137; we-scene puppet color script driving animation layers for GPU-vs-CPU.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smoke; docs+version 0.30.0; commit+push+CI.
+
 ### Task 30: M3.2o puppet MDLA animations + MDAT attachments (0.29.0)
 
 - [x] MDAT0001/MDLA0005 parsing in fb_mdl_parse; PuppetAnimLayer + scene animationlayers parsing (clip id, rate, blend, visible, additive, optional timelines).

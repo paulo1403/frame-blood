@@ -52,6 +52,8 @@
  *     CPU/GPU textured triangle rendering for model JSON "puppet" layers (no MDLA yet).
  *   - M3.2o puppet animations: MDLA clips + scene animationlayers (loop/mirror/single,
  *     override/additive), MDAT attachments on child layers, per-frame CPU/GPU poses.
+ *   - M3.2p SceneScript animation control: thisLayer.getAnimationLayer(i) play/pause/stop/
+ *     setFrame/getFrame/isPlaying + rate/blend/visible, member assignment, JS if/else fix.
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes

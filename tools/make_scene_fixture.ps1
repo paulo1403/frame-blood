@@ -256,7 +256,8 @@ $sceneJson = @'
       "animationlayers": [
         { "animation": 1, "rate": 1.0, "blend": 1.0, "visible": true, "additive": false, "name": "wave" },
         { "animation": 2, "rate": 1.0, "blend": 0.5, "visible": true, "additive": true, "name": "kick" }
-      ] },
+      ],
+      "color": { "value": "1 1 1", "script": "export function update(value) { const a = thisLayer.getAnimationLayer(0); if (engine.runtime < 0.3) { a.pause(); a.setFrame(1); } else if (engine.runtime < 1.0) { a.play(); } else { a.setFrame(3); a.play(); } return value; }" } },
     { "id": 22, "name": "puppet-tip", "parent": 21, "attachment": "handtip", "solid": true, "origin": "0 0 0", "size": "2 2", "color": "1 1 0", "alpha": 1.0, "visible": true }
   ]
 }

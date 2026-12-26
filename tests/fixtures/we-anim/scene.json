@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "mover", "image": "models/slide.json", "origin": "14 18 0", "visible": true,
+      "animationlayers": [ { "animation": 1, "rate": 1.0, "blend": 1.0, "visible": true, "additive": false, "name": "slide" } ],
+      "color": { "value": "1 1 1", "script": "export function update(value) {\n    const a = thisLayer.getAnimationLayer(0);\n    let ok = true;\n    if (engine.runtime < 0.2) {\n        a.pause(); a.setFrame(1);\n        ok = a.frameCount === 4 && a.fps === 2 && a.duration === 2 && a.blend === 1 && a.rate === 1 && a.getFrame() === 1 && a.isPlaying() === false;\n    } else if (engine.runtime < 0.4) {\n        a.play();\n        ok = a.isPlaying() === true;\n    } else if (engine.runtime < 0.6) {\n        a.setFrame(2);\n        ok = a.getFrame() === 2 && a.isPlaying() === true;\n    } else if (engine.runtime < 0.8) {\n        a.stop();\n        ok = a.getFrame() === 0 && a.isPlaying() === false;\n    } else if (engine.runtime < 1.4) {\n        a.play();\n        ok = a.isPlaying() === true;\n    } else if (engine.runtime < 1.7) {\n        a.stop(); a.setFrame(2); a.blend = 0.5;\n        ok = a.blend === 0.5 && a.getFrame() === 2 && a.isPlaying() === false;\n    } else if (engine.runtime < 1.9) {\n        a.blend = 1; a.rate = 2; a.stop(); a.setFrame(0); a.play();\n        ok = a.rate === 2 && a.blend === 1 && a.isPlaying() === true;\n    } else {\n        if (!a.isPlaying()) a.play();\n    }\n    return ok ? [1, 1, 1] : [1, 0, 0];\n}" } }
+  ]
+}

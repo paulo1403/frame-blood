@@ -1608,12 +1608,26 @@ struct ScriptValue {
     }
 };
 struct ScriptProgram;
-/* M3.2l: runtime context for builtins (userProperties, thisLayer, thisScene). */
+/* M3.2p: per-layer runtime state for puppet animation layers driven from SceneScript. */
+struct PuppetAnimRuntime {
+    bool controlled = false; /* a script has driven this layer (mutators call this "custom" timing) */
+    bool playing = true;
+    double held_frame = 0.0; /* frame at play_t / while paused or stopped */
+    double play_t = 0.0;     /* scene time when playback resumed or frame was set */
+    bool has_rate = false, has_blend = false, has_visible = false;
+    double rate = 1.0, blend = 1.0;
+    bool visible = true;
+};
+struct PuppetAnimLayer;
+/* M3.2l/m/p: runtime context for builtins (userProperties, thisLayer, thisScene, audio, anim layers). */
 struct ScriptCtx {
     const std::map<std::string, ScriptValue> *user = nullptr;
     const std::map<std::string, ScriptValue> *layer = nullptr;
     const std::map<std::string, ScriptValue> *scene = nullptr;
     const std::array<double, 4> *audio = nullptr; /* M3.2m bass, mid, treble, level */
+    std::vector<PuppetAnimRuntime> *anims = nullptr;          /* M3.2p thisLayer.getAnimationLayer(i) state */
+    const std::vector<PuppetAnimLayer> *anim_defs = nullptr;  /* this layer's animationlayer definitions */
+    const PuppetMesh *puppet = nullptr;                       /* this layer's puppet mesh (clips/bones) */
 };
 struct ScriptPropBinding {
     std::string name;
@@ -1793,12 +1807,96 @@ struct PuppetAnimLayer {
     std::string name;
 };
 
+/* M3.2p: animation layer runtime helpers shared by pose evaluation and SceneScript. */
+static const MdlClip *fb_anim_clip(const PuppetMesh &mesh, const PuppetAnimLayer &def) {
+    for (const MdlClip &c : mesh.clips)
+        if (c.id == def.animation) return &c;
+    return nullptr;
+}
+/* Wraps a raw frame into the clip's domain: loop [0,fc), mirror [0,fc], single clamped [0,fc]. */
+static double fb_anim_wrap_frame(const MdlClip &clip, double raw) {
+    const double fc = (double)clip.frame_count;
+    if (!(fc > 0.0)) return 0.0;
+    if (clip.mode == "loop") {
+        double f = std::fmod(raw, fc);
+        if (f < 0.0) f += fc;
+        return f;
+    }
+    if (clip.mode == "mirror") {
+        double m = std::fmod(raw, 2.0 * fc);
+        if (m < 0.0) m += 2.0 * fc;
+        return m <= fc ? m : 2.0 * fc - m;
+    }
+    return std::clamp(raw, 0.0, fc);
+}
+static double fb_anim_rate_at(const PuppetAnimLayer &def, const PuppetAnimRuntime *rt, double t) {
+    if (rt && rt->controlled && rt->has_rate) return rt->rate;
+    if (def.rate_anim) {
+        double b[1] = {def.rate};
+        double v[1] = {0};
+        if (fb_tl_eval(def.tl_rate, b, v, 1, t)) return v[0];
+    }
+    return def.rate;
+}
+static double fb_anim_blend_at(const PuppetAnimLayer &def, const PuppetAnimRuntime *rt, double t) {
+    if (rt && rt->controlled && rt->has_blend) return rt->blend;
+    if (def.blend_anim) {
+        double b[1] = {def.blend};
+        double v[1] = {0};
+        if (fb_tl_eval(def.tl_blend, b, v, 1, t)) return v[0];
+    }
+    return def.blend;
+}
+static bool fb_anim_visible_at(const PuppetAnimLayer &def, const PuppetAnimRuntime *rt) {
+    if (rt && rt->controlled && rt->has_visible) return rt->visible;
+    return def.visible;
+}
+/* Current clip frame of an animation layer: script-controlled layers integrate from the
+ * held frame / play_t with the effective rate; others stay stateless (t * rate * fps). */
+static double fb_anim_layer_frame(const PuppetMesh &mesh, const PuppetAnimLayer &def, const PuppetAnimRuntime *rt,
+                                  double t) {
+    const MdlClip *clip = fb_anim_clip(mesh, def);
+    if (!clip) return 0.0;
+    const double fc = (double)clip->frame_count;
+    const double rate = fb_anim_rate_at(def, rt, t);
+    const double fps = (double)clip->fps;
+    if (rt && rt->controlled) {
+        if (rt->playing) return fb_anim_wrap_frame(*clip, rt->held_frame + (t - rt->play_t) * rate * fps);
+        return std::clamp(rt->held_frame, 0.0, std::max(fc, 0.0));
+    }
+    return fb_anim_wrap_frame(*clip, t * rate * fps);
+}
+/* First script control of a layer: capture the current stateless frame as the held frame. */
+static void fb_anim_runtime_init(const PuppetMesh &mesh, const PuppetAnimLayer &def, PuppetAnimRuntime &rt, double t) {
+    if (rt.controlled) return;
+    rt.controlled = true;
+    rt.playing = true;
+    rt.play_t = t;
+    rt.held_frame = fb_anim_layer_frame(mesh, def, nullptr, t);
+}
+
+/* Script builtin name for thisLayer.getAnimationLayer(idx) results ("animLayer:<idx>"). */
+static int fb_anim_obj_index(const std::string &s) {
+    static const char kPrefix[] = "animLayer:";
+    const size_t k = sizeof(kPrefix) - 1;
+    if (s.size() <= k || s.compare(0, k, kPrefix) != 0) return -1;
+    int v = 0;
+    for (size_t i = k; i < s.size(); i++) {
+        if (s[i] < '0' || s[i] > '9') return -1;
+        v = v * 10 + (s[i] - '0');
+        if (v > 1000000) return -1;
+    }
+    return v;
+}
+
 /* Evaluates the layer's visible animation clips on top of the mesh's base (default) pose:
- * raw_frame = t * rate * fps; loop/mirror/single wrap; linear bone keyframe interpolation;
- * override layers lerp the current pose toward the keyframe, additive layers add
- * (keyframe - base) * blend. Returns per-bone world matrices and skinned local vertices. */
+ * loop/mirror/single wrap, linear bone keyframe interpolation, override layers lerp the
+ * current pose toward the keyframe, additive layers add (keyframe - base) * blend.
+ * Script-controlled layers (rt) use their held frame / playback clock. Returns per-bone
+ * world matrices and skinned local vertices. */
 static std::shared_ptr<PuppetPose> fb_puppet_eval_pose(const PuppetMesh &mesh,
-                                                       const std::vector<PuppetAnimLayer> &layers, double t) {
+                                                       const std::vector<PuppetAnimLayer> &layers,
+                                                       const std::vector<PuppetAnimRuntime> *runtime, double t) {
     const size_t nb = mesh.bones.size();
     auto pose = std::make_shared<PuppetPose>();
     pose->bone_world.resize(nb);
@@ -1820,47 +1918,21 @@ static std::shared_ptr<PuppetPose> fb_puppet_eval_pose(const PuppetMesh &mesh,
             scl[bi][k] = mesh.bones[bi].base_scale[k];
         }
     }
-    for (const PuppetAnimLayer &al : layers) {
-        if (!al.visible) continue;
-        const MdlClip *clip = nullptr;
-        for (const MdlClip &c : mesh.clips)
-            if (c.id == al.animation) {
-                clip = &c;
-                break;
-            }
+    for (size_t li = 0; li < layers.size(); li++) {
+        const PuppetAnimLayer &al = layers[li];
+        const PuppetAnimRuntime *rt = (runtime && li < runtime->size()) ? &(*runtime)[li] : nullptr;
+        if (!fb_anim_visible_at(al, rt)) continue;
+        const MdlClip *clip = fb_anim_clip(mesh, al);
         if (!clip) continue;
-        double rate = al.rate, blend = al.blend;
-        if (al.rate_anim) {
-            double b[1] = {al.rate};
-            double v[1] = {0};
-            if (fb_tl_eval(al.tl_rate, b, v, 1, t)) rate = v[0];
-        }
-        if (al.blend_anim) {
-            double b[1] = {al.blend};
-            double v[1] = {0};
-            if (fb_tl_eval(al.tl_blend, b, v, 1, t)) blend = v[0];
-        }
-        if (!std::isfinite(rate)) rate = 1.0;
+        const double rate = fb_anim_rate_at(al, rt, t);
+        const double blend = fb_anim_blend_at(al, rt, t);
+        (void)rate; /* frame already incorporates rate */
+        if (!std::isfinite(blend)) continue;
         const double w = std::clamp(blend, 0.0, 1.0);
         if (w <= 0.0) continue;
-        const double fc = (double)clip->frame_count;
-        double f = 0.0;
-        const double raw = t * rate * (double)clip->fps;
-        if (!(fc > 0.0)) {
-            f = 0.0;
-        } else if (clip->mode == "loop") {
-            f = std::fmod(raw, fc);
-            if (f < 0.0) f += fc;
-        } else if (clip->mode == "mirror") {
-            double m = std::fmod(raw, 2.0 * fc);
-            if (m < 0.0) m += 2.0 * fc;
-            f = m <= fc ? m : 2.0 * fc - m;
-        } else {
-            f = std::clamp(raw, 0.0, fc);
-        }
+        const double f = fb_anim_layer_frame(mesh, al, rt, t);
         const int f0 = (int)std::floor(f);
-        const double frac = f - (double)f0;
-        for (size_t bi = 0; bi < nb; bi++) {
+        const double frac = f - (double)f0;        for (size_t bi = 0; bi < nb; bi++) {
             MdlKey k;
             if (bi < clip->bone_tracks.size() && !clip->bone_tracks[bi].empty()) {
                 const std::vector<MdlKey> &tr = clip->bone_tracks[bi];
@@ -2022,6 +2094,9 @@ struct FbScene {
     bool has_blur = false;  /* a layer uses the blur effect (CPU compositor; GPU prepare refuses) */
     std::vector<Layer> eval_layers; /* per-frame evaluated layers when animated */
     std::vector<int> order;         /* layer indices parent-before-child */
+    /* M3.2p: per-layer runtime state for SceneScript-controlled puppet animation layers. */
+    std::vector<std::vector<PuppetAnimRuntime>> anim_runtime;
+    double anim_rt_time = -1.0; /* last scene time evaluated (backwards time resets runtime) */
     FbGpu *gpu = nullptr; /* M3.1a D3D11 state, created lazily by fb_win_scene_gpu_prepare */
     /* M3.2m audio reactivity: bands analyzed from WASAPI loopback (or fed PCM), read by scripts. */
     std::atomic<float> audio_bands[4] = {}; /* 0 bass, 1 mid, 2 treble, 3 level */
@@ -2555,6 +2630,83 @@ struct JsInterp {
             fail("unsupported engine." + fn);
             return ScriptValue();
         }
+        if (obj == "thisLayer") {
+            if (fn == "getAnimationLayer") {
+                if (!ctx || !ctx->anims || !ctx->anim_defs) return ScriptValue();
+                const double dv = arg(0);
+                if (!std::isfinite(dv)) {
+                    fail("getAnimationLayer needs a numeric index");
+                    return ScriptValue();
+                }
+                const int idx = (int)dv;
+                if (idx < 0 || (size_t)idx >= ctx->anims->size() || (size_t)idx >= ctx->anim_defs->size())
+                    return ScriptValue();
+                return ScriptValue::builtin("animLayer:" + std::to_string(idx));
+            }
+            fail("unsupported thisLayer." + fn);
+            return ScriptValue();
+        }
+        const int ani = fb_anim_obj_index(obj);
+        if (ani >= 0) {
+            if (!ctx || !ctx->anims || !ctx->anim_defs || !ctx->puppet || (size_t)ani >= ctx->anims->size() ||
+                (size_t)ani >= ctx->anim_defs->size()) {
+                fail("animation layer is unavailable");
+                return ScriptValue();
+            }
+            const PuppetMesh &mesh = *ctx->puppet;
+            const PuppetAnimLayer &def = (*ctx->anim_defs)[(size_t)ani];
+            PuppetAnimRuntime &rt = (*ctx->anims)[(size_t)ani];
+            const MdlClip *clip = fb_anim_clip(mesh, def);
+            const double fc = clip ? (double)clip->frame_count : 0.0;
+            if (fn == "play") {
+                fb_anim_runtime_init(mesh, def, rt, now);
+                if (!rt.playing) {
+                    if (clip && clip->mode == "single" && rt.held_frame >= fc - 1e-9) rt.held_frame = 0.0;
+                    rt.playing = true;
+                    rt.play_t = now;
+                }
+                return ScriptValue();
+            }
+            if (fn == "pause") {
+                fb_anim_runtime_init(mesh, def, rt, now);
+                if (rt.playing) {
+                    rt.held_frame = fb_anim_layer_frame(mesh, def, &rt, now);
+                    rt.playing = false;
+                }
+                return ScriptValue();
+            }
+            if (fn == "stop") {
+                fb_anim_runtime_init(mesh, def, rt, now);
+                rt.playing = false;
+                rt.held_frame = 0.0;
+                rt.play_t = now;
+                return ScriptValue();
+            }
+            if (fn == "setFrame") {
+                const double fv = arg(0);
+                if (!std::isfinite(fv)) {
+                    fail("setFrame needs a numeric frame");
+                    return ScriptValue();
+                }
+                fb_anim_runtime_init(mesh, def, rt, now);
+                rt.held_frame = std::clamp(fv, 0.0, std::max(fc, 0.0));
+                rt.play_t = now;
+                return ScriptValue();
+            }
+            if (fn == "getFrame") {
+                const PuppetAnimRuntime *cur = rt.controlled ? &rt : nullptr;
+                return ScriptValue::number(fb_anim_layer_frame(mesh, def, cur, now));
+            }
+            if (fn == "isPlaying") {
+                const PuppetAnimRuntime *cur = rt.controlled ? &rt : nullptr;
+                const double f = fb_anim_layer_frame(mesh, def, cur, now);
+                bool playing = rt.controlled ? rt.playing : true;
+                if (playing && clip && clip->mode == "single" && f >= fc - 1e-9) playing = false;
+                return ScriptValue::boolean(playing);
+            }
+            fail("unsupported animation layer method '" + fn + "'");
+            return ScriptValue();
+        }
         fail("unsupported call " + obj + "." + fn);
         return ScriptValue();
     }
@@ -2597,8 +2749,86 @@ struct JsInterp {
             if (obj == "thisScene") return lookup_map(ctx->scene, prop);
             return lookup_map(ctx->user, prop);
         }
+        const int ani = fb_anim_obj_index(obj);
+        if (ani >= 0) {
+            if (!ctx || !ctx->anims || !ctx->anim_defs || !ctx->puppet || (size_t)ani >= ctx->anims->size() ||
+                (size_t)ani >= ctx->anim_defs->size())
+                return ScriptValue();
+            const PuppetAnimLayer &def = (*ctx->anim_defs)[(size_t)ani];
+            const PuppetAnimRuntime &rt = (*ctx->anims)[(size_t)ani];
+            const MdlClip *clip = fb_anim_clip(*ctx->puppet, def);
+            const double fc = clip ? (double)clip->frame_count : 0.0;
+            const double fps = clip ? (double)clip->fps : 0.0;
+            const bool ctl = rt.controlled;
+            if (prop == "frameCount") return ScriptValue::number(fc);
+            if (prop == "fps") return ScriptValue::number(fps);
+            if (prop == "duration") return ScriptValue::number(fps > 0.0 ? fc / fps : 0.0);
+            if (prop == "name") return ScriptValue::string(def.name);
+            if (prop == "additive") return ScriptValue::boolean(def.additive);
+            if (prop == "rate") return ScriptValue::number(ctl && rt.has_rate ? rt.rate : def.rate);
+            if (prop == "blend") return ScriptValue::number(ctl && rt.has_blend ? rt.blend : def.blend);
+            if (prop == "visible") return ScriptValue::boolean(ctl && rt.has_visible ? rt.visible : def.visible);
+            fail("unsupported animation layer property '" + prop + "'");
+            return ScriptValue();
+        }
         fail("unsupported builtin '" + obj + "'");
         return ScriptValue();
+    }
+
+    /* M3.2p: member property assignment (animation layer rate/blend/visible). */
+    void set_builtin_prop(const ScriptValue &base, const std::string &prop, const ScriptValue &rhs) {
+        if (base.type != ScriptValue::Builtin) {
+            fail("member assignment on non-builtin");
+            return;
+        }
+        const int ani = fb_anim_obj_index(base.s);
+        if (ani < 0) {
+            fail("unsupported property assignment " + base.s + "." + prop);
+            return;
+        }
+        if (!ctx || !ctx->anims || !ctx->anim_defs || !ctx->puppet || (size_t)ani >= ctx->anims->size() ||
+            (size_t)ani >= ctx->anim_defs->size()) {
+            fail("animation layer is unavailable");
+            return;
+        }
+        const PuppetMesh &mesh = *ctx->puppet;
+        const PuppetAnimLayer &def = (*ctx->anim_defs)[(size_t)ani];
+        PuppetAnimRuntime &rt = (*ctx->anims)[(size_t)ani];
+        if (prop == "rate") {
+            const double r = to_num(rhs);
+            if (!std::isfinite(r)) {
+                fail("rate needs a finite number");
+                return;
+            }
+            fb_anim_runtime_init(mesh, def, rt, now);
+            rt.held_frame = fb_anim_layer_frame(mesh, def, &rt, now);
+            rt.play_t = now;
+            rt.rate = std::clamp(r, -100.0, 100.0);
+            rt.has_rate = true;
+            return;
+        }
+        if (prop == "blend") {
+            const double b = to_num(rhs);
+            if (!std::isfinite(b)) {
+                fail("blend needs a finite number");
+                return;
+            }
+            fb_anim_runtime_init(mesh, def, rt, now);
+            rt.held_frame = fb_anim_layer_frame(mesh, def, &rt, now);
+            rt.play_t = now;
+            rt.blend = std::clamp(b, 0.0, 1.0);
+            rt.has_blend = true;
+            return;
+        }
+        if (prop == "visible") {
+            fb_anim_runtime_init(mesh, def, rt, now);
+            rt.held_frame = fb_anim_layer_frame(mesh, def, &rt, now);
+            rt.play_t = now;
+            rt.visible = truthy(rhs);
+            rt.has_visible = true;
+            return;
+        }
+        fail("unsupported animation layer setting '" + prop + "'");
     }
 
     ScriptValue primary() {
@@ -2832,6 +3062,18 @@ struct JsInterp {
     }
     ScriptValue assignment() {
         tick();
+        if (cur().kind == JsTok::Id && peek(1).kind == JsTok::Sym && peek(1).s == "." &&
+            peek(2).kind == JsTok::Id && peek(3).kind == JsTok::Sym && peek(3).s == "=") {
+            ScriptValue base = get_var(cur().s);
+            pos++; /* object variable */
+            pos++; /* . */
+            std::string prop = cur().s;
+            pos++; /* property name */
+            pos++; /* = */
+            ScriptValue rhs = assignment();
+            set_builtin_prop(base, prop, rhs);
+            return rhs;
+        }
         if (cur().kind == JsTok::Id && peek().kind == JsTok::Sym &&
             (peek().s == "=" || peek().s == "+=" || peek().s == "-=" || peek().s == "*=" || peek().s == "/=" ||
              peek().s == "%=")) {
@@ -2959,8 +3201,17 @@ struct JsInterp {
             expect_sym("(");
             ScriptValue c = expr();
             expect_sym(")");
-            Flow f = exec_stmt(ret);
-            if (f != FlNormal) return f;
+            if (failed) return FlNormal;
+            if (truthy(c)) {
+                Flow f = exec_stmt(ret);
+                if (f != FlNormal) return f;
+                if (is_id("else")) {
+                    pos++;
+                    skip_stmt();
+                }
+                return FlNormal;
+            }
+            skip_stmt();
             if (is_id("else")) {
                 pos++;
                 return exec_stmt(ret);
@@ -3217,7 +3468,8 @@ static const std::array<double, 4> &fb_audio_view(const FbScene &sc) {
 
 static ScriptCtx fb_make_script_ctx(const FbScene &sc, const Layer &L, double t,
                                    std::map<std::string, ScriptValue> &lp,
-                                   std::map<std::string, ScriptValue> &sp) {
+                                   std::map<std::string, ScriptValue> &sp,
+                                   std::vector<PuppetAnimRuntime> *anims = nullptr) {
     fb_script_layer_props(L, lp);
     fb_script_scene_props(sc, t, sp);
     ScriptCtx c;
@@ -3225,14 +3477,20 @@ static ScriptCtx fb_make_script_ctx(const FbScene &sc, const Layer &L, double t,
     c.layer = &lp;
     c.scene = &sp;
     c.audio = &fb_audio_view(sc);
+    if (anims && L.kind == LayerKind::Puppet && L.puppet) {
+        c.anims = anims;
+        c.anim_defs = &L.puppet_layers;
+        c.puppet = L.puppet.get();
+    }
     return c;
 }
 
-static void fb_eval_scripts(const FbScene &sc, const Layer &base, Layer &out, double t) {
+static void fb_eval_scripts(const FbScene &sc, const Layer &base, Layer &out, double t,
+                            std::vector<PuppetAnimRuntime> *anims = nullptr) {
     ScriptValue r;
     double v[3];
     std::map<std::string, ScriptValue> lp, sp;
-    ScriptCtx ctx = fb_make_script_ctx(sc, base, t, lp, sp);
+    ScriptCtx ctx = fb_make_script_ctx(sc, base, t, lp, sp, anims);
     if (base.sc_origin.has()) {
         ScriptValue arg = ScriptValue::array({ScriptValue::number(base.lx), ScriptValue::number(base.ly),
                                               ScriptValue::number(0.0)});
@@ -5821,6 +6079,11 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
     }
     sc.layers = std::move(layers);
     sc.order = std::move(order);
+    sc.anim_runtime.assign(sc.layers.size(), {});
+    for (size_t i = 0; i < sc.layers.size(); i++)
+        if (sc.layers[i].kind == LayerKind::Puppet)
+            sc.anim_runtime[i].resize(sc.layers[i].puppet_layers.size());
+    sc.anim_rt_time = -1.0;
     sc.anim_time = 0.0;
     sc.animated = false;
     sc.dynamic = false;
@@ -5875,6 +6138,12 @@ static double fb_mono_ms() {
  * parent-before-child. No-op for scenes without animations (cached layers stay as opened). */
 static void fb_build_eval(FbScene &sc) {
     if (!sc.animated) return;
+    /* M3.2p: scrubbing backwards resets script-driven animation layer runtime state. */
+    if (sc.anim_rt_time < 0.0 || sc.anim_time + 1e-9 < sc.anim_rt_time) {
+        for (auto &v : sc.anim_runtime)
+            for (PuppetAnimRuntime &r : v) r = PuppetAnimRuntime();
+    }
+    sc.anim_rt_time = sc.anim_time;
     const size_t n = sc.layers.size();
     sc.eval_layers.resize(n);
     for (int idx : sc.order) {
@@ -5918,9 +6187,13 @@ static void fb_build_eval(FbScene &sc) {
             double b[1] = {base.brightness};
             if (fb_tl_eval(base.anim_brightness, b, v, 1, t)) out.brightness = v[0];
         }
-        fb_eval_scripts(sc, base, out, t);
+        std::vector<PuppetAnimRuntime> *anims =
+            (base.kind == LayerKind::Puppet && (size_t)idx < sc.anim_runtime.size() && !sc.anim_runtime[(size_t)idx].empty())
+                ? &sc.anim_runtime[(size_t)idx]
+                : nullptr;
+        fb_eval_scripts(sc, base, out, t, anims);
         if (out.kind == LayerKind::Puppet && out.puppet)
-            out.pose = fb_puppet_eval_pose(*out.puppet, base.puppet_layers, t);
+            out.pose = fb_puppet_eval_pose(*out.puppet, base.puppet_layers, anims, t);
         if (!std::isfinite(out.lx) || !std::isfinite(out.ly) || !std::isfinite(out.sx) ||
             !std::isfinite(out.sy) || !std::isfinite(out.angle) || !std::isfinite(out.alpha) ||
             !std::isfinite(out.cr) || !std::isfinite(out.cg) || !std::isfinite(out.cb) ||
@@ -8265,6 +8538,97 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 fb_win_scene_close(fx);
             } else {
                 return -121;
+            }
+        }
+        /* M3.2p SceneScript control of puppet animation layers (we-anim fixture). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-anim";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "script ignored") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -129;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto green = [&](int x, int y) { return at(x, y, 1) > 200 && at(x, y, 2) < 60 && at(x, y, 0) < 60; };
+                auto step = [&](double t) {
+                    fb_win_scene_set_time(fx, t);
+                    return fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H);
+                };
+                /* t=0: pause + setFrame(1) -> hand x=6 -> right half world x 20..26 -> (23,16) green;
+                 * the default frame 0 footprint (17..23) at (19,16) is not covering the pixel. */
+                if (step(0.0) != 0) {
+                    fb_win_scene_close(fx);
+                    return -137;
+                }
+                if (!green(23, 16) || at(19, 16, 1) > 200) {
+                    fb_win_scene_close(fx);
+                    return -130;
+                }
+                /* t=0.25: play() resumes from the held frame 1 (still x=6). */
+                if (step(0.25) != 0) {
+                    fb_win_scene_close(fx);
+                    return -137;
+                }
+                if (!green(23, 16)) {
+                    fb_win_scene_close(fx);
+                    return -131;
+                }
+                /* t=0.5: setFrame(2) -> hand x=9 -> right half world 23..29: (28,16) green, (21,16) clear. */
+                if (step(0.5) != 0) {
+                    fb_win_scene_close(fx);
+                    return -137;
+                }
+                if (!green(28, 16) || green(21, 16)) {
+                    fb_win_scene_close(fx);
+                    return -132;
+                }
+                /* t=0.7: stop() reverts to frame 0 -> right half 17..23: (20,16) green, (28,16) clear. */
+                if (step(0.7) != 0) {
+                    fb_win_scene_close(fx);
+                    return -137;
+                }
+                if (!green(20, 16) || green(28, 16)) {
+                    fb_win_scene_close(fx);
+                    return -133;
+                }
+                /* t=1.0 play() restarts from frame 0; t=1.2 advances to frame 0.4 -> hand x=4.2,
+                 * right half world 18.2..24.2: (23,16) green, (24,16) clear. */
+                if (step(1.0) != 0 || step(1.2) != 0) {
+                    fb_win_scene_close(fx);
+                    return -137;
+                }
+                if (!green(23, 16) || green(24, 16)) {
+                    fb_win_scene_close(fx);
+                    return -134;
+                }
+                /* t=1.5: stop + setFrame(2) + blend=0.5 -> hand x = 3 + (9-3)*0.5 = 6 -> right half 20..26:
+                 * (24,16) green, (28,16) clear (blend 1 would reach x 29). */
+                if (step(1.5) != 0) {
+                    fb_win_scene_close(fx);
+                    return -137;
+                }
+                if (!green(24, 16) || green(28, 16)) {
+                    fb_win_scene_close(fx);
+                    return -135;
+                }
+                /* t=1.8 resets blend=1, rate=2 and plays from frame 0; t=2.2 -> frame 1.6 -> hand x=7.8,
+                 * right half world 21.8..27.8: (27,16) green, (20,16) clear (rate 1 would stay <= 25.4). */
+                if (step(1.8) != 0 || step(2.2) != 0) {
+                    fb_win_scene_close(fx);
+                    return -137;
+                }
+                if (!green(27, 16) || green(20, 16)) {
+                    fb_win_scene_close(fx);
+                    return -136;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -129;
             }
         }
         return 0;
