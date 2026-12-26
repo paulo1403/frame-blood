@@ -138,6 +138,12 @@ deferred (`docs/linux-status.md`).
   premultiplied over main RTV. Matches CPU running-sum box blur. `we-scene` adds `fx-blur-gpu`
   (red 4x4, scale 0.5) covered by GPU-vs-CPU selftest at 4 times x 2 cursors; live D3D11
   screenshot without fallback warnings.
+- **M3.2e particle oscillators (DONE, 0.19.0)**: operators oscillatesize/oscillatealpha/
+  oscillateposition parsed (frequency/scale/phase ranges, mask, blend envelope), per-particle
+  splitmix64 picks (ParticleOp slot = op index*8 + which), alpha/size swing `lo+(hi-lo)*
+  (0.5+0.5*sin(2pi f u+phase))` blended from 1, position displacement `mask*reach*(offs(u)-
+  offs(0))` in ParticleLook.dx/dy applied in CPU and GPU particle paths. Selftest closed-form
+  checks + fixtures dust (size+position) / sparks (alpha); GPU-vs-CPU selftest green.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
   user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
   SceneScript (embedded QuickJS; property scripts, mouse/time/audio input); puppet `.mdl`

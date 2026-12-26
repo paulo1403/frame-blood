@@ -287,7 +287,12 @@ $dustJson = @'
     { "name": "colorrandom", "min": "255 200 90", "max": "255 240 170" },
     { "name": "velocityrandom", "min": "-2.2 -1.5 0", "max": "2.2 1.5 0" }
   ],
-  "operator": [ { "name": "movement", "gravity": "0 -0.4 0", "drag": 0.1 }, { "name": "alphafade", "fadeintime": 0.1, "fadeouttime": 0.3 } ],
+  "operator": [
+    { "name": "movement", "gravity": "0 -0.4 0", "drag": 0.1 },
+    { "name": "alphafade", "fadeintime": 0.1, "fadeouttime": 0.3 },
+    { "name": "oscillatesize", "frequencymin": 0.8, "frequencymax": 1.6, "scalemin": 0.8, "scalemax": 1.3, "phasemin": 0, "phasemax": 6.2831853, "blendinstart": 0, "blendinend": 0.15, "blendoutstart": 0.85, "blendoutend": 1.0 },
+    { "name": "oscillateposition", "frequencymin": 0.5, "frequencymax": 1.0, "scalemin": 0.4, "scalemax": 0.9, "phasemin": 0, "phasemax": 6.2831853, "mask": "1 1 0", "blendinstart": 0, "blendinend": 0.1, "blendoutstart": 0.9, "blendoutend": 1.0 }
+  ],
   "renderer": [ { "name": "sprite" } ]
 }
 '@
@@ -322,7 +327,8 @@ $sparksJson = @'
   "operator": [
     { "name": "movement", "gravity": "0 -0.2 0", "drag": 0.3 },
     { "name": "alphafade", "fadeintime": 0.05, "fadeouttime": 0.5 },
-    { "name": "sizechange", "starttime": 0, "endtime": 1, "startvalue": 1.0, "endvalue": 0.4 }
+    { "name": "sizechange", "starttime": 0, "endtime": 1, "startvalue": 1.0, "endvalue": 0.4 },
+    { "name": "oscillatealpha", "frequencymin": 1.0, "frequencymax": 1.5, "scalemin": 0.7, "scalemax": 1.0, "phasemin": 0, "phasemax": 6.2831853, "blendinstart": 0, "blendinend": 0.1, "blendoutstart": 0.9, "blendoutend": 1.0 }
   ],
   "renderer": [ { "name": "sprite" } ]
 }

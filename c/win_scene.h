@@ -30,6 +30,8 @@
  *   - M3.2d GPU blur: D3D11 ping-pong RGBA8 targets + separable box-blur pixel shader (max
  *     radius 64, clamped edge sampling) matching the CPU running-sum blur; blur layers render
  *     offscreen, blur H then V, then composite premultiplied over the main target.
+ *   - M3.2e particle oscillators: oscillatealpha/oscillatesize/oscillateposition with
+ *     per-particle splitmix64 picks, fade envelopes and render-time position displacement.
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes

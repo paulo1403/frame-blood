@@ -1099,13 +1099,28 @@ struct ParticleSpawn {
     ParticleVecRange velocity{{0, 0, 0}, {0, 0, 0}, 1.0};
 };
 struct ParticleOp {
-    enum Kind { Movement = 0, AlphaFade, SizeChange, AlphaChange, ColorChange };
+    enum Kind {
+        Movement = 0,
+        AlphaFade,
+        SizeChange,
+        AlphaChange,
+        ColorChange,
+        OscillateAlpha,
+        OscillateSize,
+        OscillatePlace
+    };
     Kind kind = Movement;
     double gravity[3] = {0, 0, 0}, drag = 0.0;
     double fade_in = 0.5, fade_out = 0.5;
     double t0 = 0.0, t1 = 1.0;
     double start = 1.0, end = 0.0;
     double start3[3] = {1, 1, 1}, end3[3] = {1, 1, 1};
+    /* M3.2e oscillators (per-particle picks via splitmix64 of the particle seed + op slot) */
+    double frequency[2] = {0.0, 10.0};
+    double phase[2] = {0.0, 6.28318530717958647692};
+    double osc_scale[2] = {0.0, 1.0};
+    double mask[3] = {1, 1, 0};
+    double blend[4] = {0, 0, 1, 1}; /* blendinstart, blendinend, blendoutstart, blendoutend */
 };
 struct ParticleAlive {
     double px = 0, py = 0, vx = 0, vy = 0;
@@ -1114,6 +1129,7 @@ struct ParticleAlive {
     double r = 1, g = 1, b = 1;
     double rot = 0, spin = 0;
     int rand_frame = 0;
+    uint64_t seed = 0; /* per-particle seed for oscillator hash picks */
     bool alive = false;
 };
 struct ParticleSystem {
@@ -1966,6 +1982,31 @@ static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const s
                 double one[3] = {1, 1, 1};
                 fb_pj_vec(&oj, "startvalue", op.start3, 3, one);
                 fb_pj_vec(&oj, "endvalue", op.end3, 3, one);
+            } else if (nm == "oscillatealpha" || nm == "oscillatesize" || nm == "oscillateposition") {
+                op.kind = nm == "oscillatealpha"   ? ParticleOp::OscillateAlpha
+                          : nm == "oscillatesize"  ? ParticleOp::OscillateSize
+                                                   : ParticleOp::OscillatePlace;
+                double f0 = fb_pj_num(&oj, "frequencymin", 0.0), f1 = fb_pj_num(&oj, "frequencymax", 10.0);
+                if (f1 < f0) std::swap(f0, f1);
+                double s0 = fb_pj_num(&oj, "scalemin", 0.0), s1 = fb_pj_num(&oj, "scalemax", 1.0);
+                if (s1 < s0) std::swap(s0, s1);
+                double p0 = fb_pj_num(&oj, "phasemin", 0.0), p1 = fb_pj_num(&oj, "phasemax", 6.28318530717958647692);
+                if (p1 < p0) std::swap(p0, p1);
+                op.frequency[0] = f0;
+                op.frequency[1] = f1;
+                op.osc_scale[0] = s0;
+                op.osc_scale[1] = s1;
+                op.phase[0] = p0;
+                op.phase[1] = p1;
+                double mfill[3] = {1.0, 1.0, 0.0};
+                fb_pj_vec(&oj, "mask", op.mask, 3, mfill);
+                auto bnd = [&](const char *k, double fill) {
+                    return std::clamp(fb_pj_num(&oj, k, fill), 0.0, 1.0);
+                };
+                op.blend[0] = bnd("blendinstart", 0.0);
+                op.blend[1] = bnd("blendinend", 0.0);
+                op.blend[2] = bnd("blendoutstart", 1.0);
+                op.blend[3] = bnd("blendoutend", 1.0);
             } else {
                 return refuse("particle operator '" + nm + "' unsupported");
             }
@@ -2155,6 +2196,7 @@ static bool fb_p_spawn_one(ParticleSystem &ps, int ei) {
     pt.spin = fb_prange(ps.rng, ps.spawn.spin.lo, ps.spawn.spin.hi, ps.spawn.spin.exponent);
     if (ps.tex && !ps.tex->frames.empty())
         pt.rand_frame = (int)(fb_prng(ps.rng) * (double)ps.tex->frames.size()) % (int)ps.tex->frames.size();
+    pt.seed = ps.rng;
     ps.parts[(size_t)slot] = pt;
     return true;
 }
@@ -2244,8 +2286,27 @@ static void fb_p_advance_to(ParticleSystem &ps, double target) {
 
 struct ParticleLook {
     double size = 1.0, alpha = 1.0, r = 1.0, g = 1.0, b = 1.0, rot = 0.0;
+    double dx = 0.0, dy = 0.0; /* M3.2e oscillateposition displacement (layer units) */
     int frame = 0;
 };
+
+/* M3.2e: deterministic per-particle hash (splitmix64) and oscillator blend envelope. */
+static double fb_phash(uint64_t seed, uint64_t which) {
+    uint64_t z = seed ^ (which * 0x9E3779B97F4A7C15ull);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z ^= z >> 31;
+    return (double)(z >> 40) / (double)(1ull << 24);
+}
+
+static double fb_pfade(double t, const double blend[4]) {
+    auto rise = [&](double from, double to) {
+        if (to - from < 1e-6) return t >= from ? 1.0 : 0.0;
+        return std::clamp((t - from) / (to - from), 0.0, 1.0);
+    };
+    double out = blend[2] >= 1.0 ? 1.0 : 1.0 - rise(blend[2], blend[3]);
+    return rise(blend[0], blend[1]) * out;
+}
 
 static void fb_p_look(const ParticleSystem &ps, const ParticleAlive &pt, ParticleLook &out) {
     const double u = pt.life > 0.0 ? std::clamp(pt.age / pt.life, 0.0, 1.0) : 0.0;
@@ -2255,7 +2316,14 @@ static void fb_p_look(const ParticleSystem &ps, const ParticleAlive &pt, Particl
     out.g = pt.g;
     out.b = pt.b;
     out.rot = pt.rot + pt.spin * pt.age;
-    for (const ParticleOp &op : ps.ops) {
+    out.dx = 0.0;
+    out.dy = 0.0;
+    constexpr double kTau = 6.28318530717958647692;
+    for (size_t oi = 0; oi < ps.ops.size(); oi++) {
+        const ParticleOp &op = ps.ops[oi];
+        auto pick = [&](const double *range, uint64_t which) {
+            return range[0] + (range[1] - range[0]) * fb_phash(pt.seed, (uint64_t)oi * 8ull + which);
+        };
         switch (op.kind) {
         case ParticleOp::AlphaFade: {
             double fi = op.fade_in > 0.0 ? std::min(1.0, u / op.fade_in) : 1.0;
@@ -2281,6 +2349,37 @@ static void fb_p_look(const ParticleSystem &ps, const ParticleAlive &pt, Particl
             out.r *= op.start3[0] + (op.end3[0] - op.start3[0]) * t;
             out.g *= op.start3[1] + (op.end3[1] - op.start3[1]) * t;
             out.b *= op.start3[2] + (op.end3[2] - op.start3[2]) * t;
+            break;
+        }
+        case ParticleOp::OscillateAlpha:
+        case ParticleOp::OscillateSize: {
+            /* frequency and phase picked per particle; value swings between the scale bounds,
+             * then blends from 1 toward that value over the blend envelope. */
+            double freq = pick(op.frequency, 0);
+            double phase = pick(op.phase, 1);
+            double sw = std::sin(kTau * freq * u + phase);
+            double val = op.osc_scale[0] + (op.osc_scale[1] - op.osc_scale[0]) * (0.5 + 0.5 * sw);
+            double weight = fb_pfade(u, op.blend);
+            val = 1.0 + (val - 1.0) * weight;
+            if (op.kind == ParticleOp::OscillateAlpha) out.alpha *= val;
+            else out.size *= val;
+            break;
+        }
+        case ParticleOp::OscillatePlace: {
+            /* displacement = mask * reach * (swing(u)*fade(u) - swing(0)*fade(0)) per axis;
+             * everything random is picked per particle (reach = scale pick slot 6). */
+            double reach = pick(op.osc_scale, 6);
+            for (int axis = 0; axis < 2; axis++) {
+                uint64_t which = (uint64_t)(2 * axis);
+                double freq = pick(op.frequency, which);
+                double phase = pick(op.phase, which + 1);
+                auto offset = [&](double tt) {
+                    return op.mask[axis] * reach * std::sin(kTau * freq * tt + phase) * fb_pfade(tt, op.blend);
+                };
+                double delta = offset(u) - offset(0.0);
+                if (axis == 0) out.dx += delta;
+                else out.dy += delta;
+            }
             break;
         }
         default: break;
@@ -3533,13 +3632,14 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
             if (alpha <= 0.0 || pl.size <= 0.0) continue;
             const double r = pl.r * lr, g = pl.g * lg, b = pl.b * lb;
             const double half = pl.size * 0.5;
+            const double ppx = pt.px + pl.dx, ppy = pt.py + pl.dy;
             const double ca = std::cos(pl.rot), sa = std::sin(pl.rot);
             double minx = 1e300, maxx = -1e300, miny = 1e300, maxy = -1e300;
             for (int k = 0; k < 4; k++) {
                 double ddx = ((k == 0 || k == 3) ? -half : half);
                 double ddy = (k < 2) ? half : -half;
-                double lx = pt.px + ca * ddx - sa * ddy;
-                double ly = pt.py + sa * ddx + ca * ddy;
+                double lx = ppx + ca * ddx - sa * ddy;
+                double ly = ppy + sa * ddx + ca * ddy;
                 double sx = W.a * lx + W.b * ly + W.tx;
                 double sy = W.c * lx + W.d * ly + W.ty;
                 double pxf = (sx - scene_left) * cover, pyf = (scene_top - sy) * cover;
@@ -3575,7 +3675,7 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                     const double sx_s = scene_left + (x + 0.5) / cover;
                     const double lx = ia * sx_s + ib * sy_s + itx;
                     const double ly = ic * sx_s + id * sy_s + ity;
-                    const double dxl = lx - pt.px, dyl = ly - pt.py;
+                    const double dxl = lx - ppx, dyl = ly - ppy;
                     const double rx = ca * dxl + sa * dyl;
                     const double ry = -sa * dxl + ca * dyl;
                     const double u = rx / pl.size + 0.5;
@@ -4264,6 +4364,67 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 fb_win_scene_close(fx);
             }
         }
+        /* M3.2e oscillator operators: alpha/size swings, position displacement, blend envelope. */
+        {
+            ParticleSystem ps;
+            ParticleAlive pt;
+            pt.life = 1.0;
+            pt.size = 1.0;
+            pt.alpha = 1.0;
+            pt.seed = 1234567;
+            ParticleOp alpha;
+            alpha.kind = ParticleOp::OscillateAlpha;
+            alpha.frequency[0] = alpha.frequency[1] = 1.0;
+            alpha.phase[0] = alpha.phase[1] = 0.0;
+            alpha.osc_scale[0] = 0.5;
+            alpha.osc_scale[1] = 1.0;
+            alpha.blend[0] = alpha.blend[1] = 0.0;
+            alpha.blend[2] = alpha.blend[3] = 1.0;
+            ps.ops = {alpha};
+            ParticleLook lk;
+            pt.age = 0.0;
+            fb_p_look(ps, pt, lk);
+            if (std::fabs(lk.alpha - 0.75) > 1e-9) return -78;
+            pt.age = 0.25;
+            fb_p_look(ps, pt, lk);
+            if (std::fabs(lk.alpha - 1.0) > 1e-9) return -78;
+            pt.age = 0.75;
+            fb_p_look(ps, pt, lk);
+            if (std::fabs(lk.alpha - 0.5) > 1e-9) return -78;
+            ParticleOp place = alpha;
+            place.kind = ParticleOp::OscillatePlace;
+            place.osc_scale[0] = place.osc_scale[1] = 2.0;
+            place.mask[0] = 1.0;
+            place.mask[1] = 0.5;
+            place.mask[2] = 0.0;
+            ps.ops = {place};
+            pt.age = 0.25;
+            fb_p_look(ps, pt, lk);
+            if (std::fabs(lk.dx - 2.0) > 1e-9 || std::fabs(lk.dy - 1.0) > 1e-9) return -79;
+            pt.age = 0.75;
+            fb_p_look(ps, pt, lk);
+            if (std::fabs(lk.dx + 2.0) > 1e-9 || std::fabs(lk.dy + 1.0) > 1e-9) return -79;
+            ParticleOp sz = alpha;
+            sz.kind = ParticleOp::OscillateSize;
+            sz.osc_scale[0] = sz.osc_scale[1] = 1.5;
+            sz.blend[0] = 0.2;
+            sz.blend[1] = 0.4;
+            sz.blend[2] = 0.6;
+            sz.blend[3] = 0.8;
+            ps.ops = {sz};
+            pt.age = 0.1;
+            fb_p_look(ps, pt, lk);
+            if (std::fabs(lk.size - 1.0) > 1e-9) return -80;
+            pt.age = 0.3;
+            fb_p_look(ps, pt, lk);
+            if (std::fabs(lk.size - 1.25) > 1e-9) return -80;
+            pt.age = 0.7;
+            fb_p_look(ps, pt, lk);
+            if (std::fabs(lk.size - 1.25) > 1e-9) return -80;
+            pt.age = 0.95;
+            fb_p_look(ps, pt, lk);
+            if (std::fabs(lk.size - 1.0) > 1e-9) return -80;
+        }
         /* M3.2a text fixture: GDI-rasterized text layers (white multi-line + red label). */
         {
             FbScene *fx = nullptr;
@@ -4879,13 +5040,14 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                     auto sit = g->srvs.find(std::make_pair(ptex, img_idx));
                     if (sit == g->srvs.end()) continue;
                     const double half = pl.size * 0.5;
+                    const double ppx = pt.px + pl.dx, ppy = pt.py + pl.dy;
                     const double pca = std::cos(pl.rot), psa = std::sin(pl.rot);
                     const float cr = (float)(pl.r * lr * alpha), cg = (float)(pl.g * lg * alpha);
                     const float cb = (float)(pl.b * lb * alpha), ca = (float)alpha;
                     FbGpuVertex corner[4];
                     for (int k = 0; k < 4; k++) {
-                        const double lx = pt.px + pca * (dxs[k] * half) - psa * (dys[k] * half);
-                        const double ly = pt.py + psa * (dxs[k] * half) + pca * (dys[k] * half);
+                        const double lx = ppx + pca * (dxs[k] * half) - psa * (dys[k] * half);
+                        const double ly = ppy + psa * (dxs[k] * half) + pca * (dys[k] * half);
                         const double sx = PW.a * lx + PW.b * ly + PW.tx;
                         const double sy = PW.c * lx + PW.d * ly + PW.ty;
                         const double px = (sx - scene_left) * cover;

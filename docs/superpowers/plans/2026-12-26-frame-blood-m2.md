@@ -171,6 +171,12 @@
 - [x] Verification: probe selftests scene rc=0, gpu rc=0 (covers blur GPU vs CPU at 4 times x 2 cursors); live D3D11 smoke screenshot shows blurred square, stderr only missing asset; no fallback warning.
 - [x] Docs (README/m3-plan/spec/plan/win_scene.h), version 0.18.0, check/lint/test(55)/build, commit + push + CI watch.
 
+### Task 20: M3.2e particle oscillators (0.19.0)
+
+- [x] `ParticleOp` oscillator kinds/fields; parser for oscillatealpha/oscillatesize/oscillateposition; `ParticleAlive.seed`; `fb_phash`/`fb_pfade`; `fb_p_look` picks/swing/displacement; `ParticleLook.dx/dy` applied in CPU raster_particles + GPU particle vertices.
+- [x] Fixtures: dust adds oscillatesize (0.8..1.3, 0.8..1.6 Hz, blend 0..0.15..0.85..1) + oscillateposition (reach 0.4..0.9, 0.5..1 Hz, mask 1 1 0, blend 0..0.1..0.9..1); sparks adds oscillatealpha (0.7..1.0, 1..1.5 Hz, blend 0.0..0.1..0.9..1.0). Regenerated pkg 8790 bytes.
+- [x] Selftest oscillator math block (-78 alpha, -79 place, -80 blended size); full probe rc=0 scene / rc=0 gpu; live smoke; docs+version 0.19.0; check/lint/test(55)/build; commit+push+CI.
+
 ### Task 4: Verify + docs + push
 
 - [x] Local: two-screen screenshot — secondary DISPLAY2 shows `01-horizon`, primary DISPLAY1 shows `02-peak`, icons visible; rotation confirmed with 2s interval.
