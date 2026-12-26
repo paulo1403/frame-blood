@@ -210,6 +210,13 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 62: M3.4k shader #define macros + file-scope const declarations (0.61.0)
+
+- [x] Object-like #define/#undef preprocessor pass with token substitution; other directives dropped.
+- [x] Top-level `const type name = expr;` (and local const) with HLSL static const emission and CPU once-per-pass evaluation.
+- [x] Fixture tools/make_shaderglobal_fixture.ps1 + tests/fixtures/we-shaderglobal selftest -297..-299; GPU-vs-CPU selftest -107..-110.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build; live smokes; docs+version 0.61.0; commit+push+CI.
+
 ### Task 61: M3.4j user-defined functions in custom shaders (0.60.0)
 
 - [x] Parser/AST for typed helper functions; HLSL global-scope fb_fn_* emission with per-function type tracking and return-type inference.

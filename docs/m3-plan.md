@@ -314,6 +314,9 @@ deferred (`docs/linux-status.md`).
 - **M3.4j user-defined shader functions (DONE, 0.60.0)**: typed helpers with parameters,
   nested calls, loops/matrices/uniforms inside; HLSL fb_fn_* at global scope; CPU call
   frames; fixture we-shaderfunc (-294..-296) and GPU compare (-103..-106).
+- **M3.4k shader #define macros + file-scope const (DONE, 0.61.0)**: object-like
+  #define/#undef preprocessing, const globals -> HLSL static const + CPU once-per-pass eval;
+  fixture we-shaderglobal (-297..-299) and GPU compare (-107..-110).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);
