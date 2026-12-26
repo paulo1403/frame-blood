@@ -120,6 +120,12 @@
 - [x] Orchestrator merged `m30/video-resume` clean, then `m30/scene` resolving conflicts in `cli.blood` (enum/help) and `main.blood` (run_video_resume + run_scene + dispatch).
 - [x] Post-merge: 48 VM tests, check/lint/build; smoke scene fixture alive + expected diagnostics; `live <scene project>` alive; video save/resume works; cross-type errors clear; version 0.11.0; CI + cleanup.
 
+### Task 13: Windows polish + M3.0.1 subagents (0.12.0)
+
+- [x] `polish/infra` (`e17a917`): single-instance mutex, Win32 `autostart on|off|status`, lock-screen pause; smoke verified registry add/remove and duplicate launch exit.
+- [x] `polish/scene` (`ff2095a`): cached `FbScene` handles, parallaxDepth/cameraparallax compose, tick recomposite ≤30 fps on cursor move, tray Pause, `scene --resume` + `SceneConfig`; fixture parallax marker; smoke verified.
+- [x] Orchestrator: THIRD_PARTY_NOTICES.md, release.yml, docs/m3-plan.md; merged infra clean, then scene resolving cli.blood (enum/help/tests) + main.blood (run_scene_resume/autostart/dispatch) conflicts; 55 VM tests, check/lint/build; smoke autostart/single-instance/scene resume; version 0.12.0; CI; cleanup.
+
 ### Task 4: Verify + docs + push
 
 - [x] Local: two-screen screenshot — secondary DISPLAY2 shows `01-horizon`, primary DISPLAY1 shows `02-peak`, icons visible; rotation confirmed with 2s interval.

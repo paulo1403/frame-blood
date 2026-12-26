@@ -16,14 +16,14 @@ deferred (`docs/linux-status.md`).
 
 ## Slices
 
-### M3.0.1 — Scene polish (in progress, polish/scene)
-- Cached decoded scene per monitor; recomposite with cursor normalized position.
-- `parallaxDepth` + `general.cameraparallax*` → cursor parallax at ≤30 fps driven by
-  `fb_win_desktop_tick`; skip while paused (auto-pause or tray pause).
-- Tray: Pause toggles scene parallax; Quit exits. `scene --resume` via
-  `%APPDATA%\frame-blood\scene.json`.
-- Done when: fixture with parallax changes pixels on cursor move; `scene --resume` works; 48+
-  VM tests; no CPU cost when paused.
+### M3.0.1 — Scene polish (DONE, 0.12.0)
+- Cached `FbScene` per monitor (`fb_win_scene_open/compose/close`); cursor normalized per monitor
+  (0,0 center, clamped ±0.5) -> layer offset `dx = clamp(parallax_x * 100 * cameraScale * nx, ±200)`,
+  `dy = -clamp(parallax_y * 100 * cameraScale * ny, ±200)`; `cameraScale = clamp(cameraparallaxamount * cameraparallaxmouseinfluence, 0, 4)`;
+  optional `cameraparallaxdelay` smoothing. Calibration constants, not WE pixel parity.
+- `tick` recomposites ≤30 fps only when cursor moved; skipped while paused (auto/user); tray Pause/Resume
+  toggles parallax, Quit exits. `scene --resume` via `%APPDATA%\frame-blood\scene.json`.
+- Verified with fixture parallax marker (pixels change only in marker region) + `scene --resume` smoke.
 
 ### M3.1a — D3D11 quad pipeline (Windows) — next big item
 - Keep swapchain/visual per monitor; render scene quads into backbuffer RTV instead of CPU
@@ -67,7 +67,8 @@ deferred (`docs/linux-status.md`).
 
 ## Suggested execution order
 
-1. Finish M3.0.1 polish + infra polish (single instance, autostart, notices, toolchain pin).
+1. M3.0.1 polish + infra polish — **done (0.12.0)**: parallax, tick/30 fps, tray pause,
+   `scene --resume`, single-instance, autostart, lock-screen pause, notices, release workflow.
 2. M3.1a GPU quad pipeline (one owner; biggest risk of the "static scenes" line).
 3. M3.1b spritesheets/timeline; M3.1c effects whitelist + particles.
 4. In parallel if desired: web wallpapers spike (WebView2), real-scene corpus validation.
