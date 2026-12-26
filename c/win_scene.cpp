@@ -1056,6 +1056,51 @@ struct Timeline {
     }
 };
 
+/* ---- M3.2h minimal SceneScript (JS subset) bound to layer properties ---- */
+struct ScriptValue {
+    enum Type { Undef = 0, Num, Bool, Str, Arr, Builtin } type = Undef;
+    double num = 0.0;
+    bool b = false;
+    std::string s; /* string value, or builtin object name ("Math", "engine", "WEMath") */
+    std::vector<ScriptValue> arr;
+    static ScriptValue number(double v) {
+        ScriptValue x;
+        x.type = Num;
+        x.num = v;
+        return x;
+    }
+    static ScriptValue boolean(bool v) {
+        ScriptValue x;
+        x.type = Bool;
+        x.b = v;
+        return x;
+    }
+    static ScriptValue string(std::string v) {
+        ScriptValue x;
+        x.type = Str;
+        x.s = std::move(v);
+        return x;
+    }
+    static ScriptValue array(std::vector<ScriptValue> v) {
+        ScriptValue x;
+        x.type = Arr;
+        x.arr = std::move(v);
+        return x;
+    }
+    static ScriptValue builtin(std::string name) {
+        ScriptValue x;
+        x.type = Builtin;
+        x.s = std::move(name);
+        return x;
+    }
+};
+struct ScriptProgram;
+struct PropScript {
+    std::shared_ptr<ScriptProgram> prog;
+    std::vector<std::pair<std::string, ScriptValue>> props;
+    bool has() const { return prog != nullptr; }
+};
+
 /* ---- M3.1c effect whitelist (native approximations, not WE shader parity) ----
  * Built-in stock effect names recognised by path (effects/<kind>/effect.json) or by the
  * project-local effect definition/material text. Parameters are read from every pass's
@@ -1075,6 +1120,8 @@ struct LayerEffect {
     double blur_x = 1.0, blur_y = 1.0;      /* Blur: radius = scale * kBlurPxPerScale */
     /* M3.2b timelines on effect parameters (c0..) sampled at the scene clock */
     Timeline anim_color, anim_alpha, anim_brightness, anim_speed, anim_repeat, anim_blur;
+    /* M3.2j SceneScript-bound effect constants (applied after timelines) */
+    PropScript sc_color, sc_alpha, sc_brightness, sc_speed, sc_repeat, sc_blur;
 };
 
 /* ---- M3.1c particle subset (CPU simulation, native approximation) ---- */
@@ -1177,61 +1224,26 @@ struct ParticleSystem {
     std::vector<ParticleOp> ops;
     std::array<ParticleControl, 8> controls;
     uint64_t noise_seed = 0x243f6a8885a308d3ull; /* noise for turbulence and turbulent spawns */
+    /* M3.2j instanceoverride base factors + SceneScript bindings (evaluated per spawn/step) */
+    double ov_count = 1.0, ov_rate = 1.0, ov_lifetime = 1.0, ov_size = 1.0, ov_alpha = 1.0, ov_speed = 1.0;
+    double ov_color[3] = {1.0, 1.0, 1.0};
+    PropScript sc_ov_count, sc_ov_rate, sc_ov_lifetime, sc_ov_size, sc_ov_alpha, sc_ov_speed, sc_ov_color;
+    bool has_override_script() const {
+        return sc_ov_count.has() || sc_ov_rate.has() || sc_ov_lifetime.has() || sc_ov_size.has() ||
+               sc_ov_alpha.has() || sc_ov_speed.has() || sc_ov_color.has();
+    }
 
     /* runtime (reset when scene time jumps backwards) */
     bool started = false;
     bool burst_done = false;
     uint64_t rng = 0x243f6a8885a308d3ull;
     double sim_time = 0.0;
+    double script_now = 0.0; /* scene time for scripted overrides (set by advance) */
     double sim_clock = 0.0; /* seconds simulated since reset (incl. warmup), for turbulence */
     std::vector<ParticleAlive> parts;
     std::vector<double> emit_acc;
 };
 
-/* ---- M3.2h minimal SceneScript (JS subset) bound to layer properties ---- */
-struct ScriptValue {
-    enum Type { Undef = 0, Num, Bool, Str, Arr, Builtin } type = Undef;
-    double num = 0.0;
-    bool b = false;
-    std::string s; /* string value, or builtin object name ("Math", "engine", "WEMath") */
-    std::vector<ScriptValue> arr;
-    static ScriptValue number(double v) {
-        ScriptValue x;
-        x.type = Num;
-        x.num = v;
-        return x;
-    }
-    static ScriptValue boolean(bool v) {
-        ScriptValue x;
-        x.type = Bool;
-        x.b = v;
-        return x;
-    }
-    static ScriptValue string(std::string v) {
-        ScriptValue x;
-        x.type = Str;
-        x.s = std::move(v);
-        return x;
-    }
-    static ScriptValue array(std::vector<ScriptValue> v) {
-        ScriptValue x;
-        x.type = Arr;
-        x.arr = std::move(v);
-        return x;
-    }
-    static ScriptValue builtin(std::string name) {
-        ScriptValue x;
-        x.type = Builtin;
-        x.s = std::move(name);
-        return x;
-    }
-};
-struct ScriptProgram;
-struct PropScript {
-    std::shared_ptr<ScriptProgram> prog;
-    std::vector<std::pair<std::string, ScriptValue>> props;
-    bool has() const { return prog != nullptr; }
-};
 
 struct Layer {
     LayerKind kind = LayerKind::Solid;
@@ -1296,1603 +1308,6 @@ struct FbScene {
 };
 
 namespace {
-
-static std::shared_ptr<Texture> fb_load_texture(TexCache &cache, const std::string &raw,
-                                                const std::string &material_path, std::string &err) {
-    std::vector<std::string> cands;
-    auto addc = [&](const std::string &s) {
-        std::string n;
-        if (fb_normalize_rel(s, n) && std::find(cands.begin(), cands.end(), n) == cands.end()) cands.push_back(n);
-    };
-    addc(raw);
-    addc(raw + ".tex");
-    size_t ms = material_path.find_last_of('/');
-    if (ms != std::string::npos) addc(material_path.substr(0, ms + 1) + raw);
-    std::string base = raw;
-    size_t s2 = base.find_last_of("/\\");
-    if (s2 != std::string::npos) base = base.substr(s2 + 1);
-    addc("materials/" + base);
-    addc("materials/" + base + ".tex");
-    for (const auto &c : cands) {
-        auto it = cache.ok.find(c);
-        if (it != cache.ok.end()) return it->second;
-        auto bit = cache.bad.find(c);
-        if (bit != cache.bad.end()) {
-            err = bit->second;
-            continue;
-        }
-        std::vector<uint8_t> bytes;
-        std::string rerr;
-        if (!fb_vfs_read(*cache.vfs, c, bytes, rerr)) continue;
-        Texture t;
-        std::string derr;
-        if (!fb_decode_tex(bytes.data(), bytes.size(), t, derr)) {
-            cache.bad[c] = "texture '" + c + "': " + derr;
-            err = cache.bad[c];
-            continue;
-        }
-        auto sp = std::make_shared<Texture>(std::move(t));
-        cache.ok[c] = sp;
-        return sp;
-    }
-    if (err.empty()) err = "missing texture '" + raw + "'";
-    return nullptr;
-}
-
-static void fb_parse_color(const Json *v, double color[3]) {
-    double c[3] = {1, 1, 1};
-    double t[3] = {0, 0, 0};
-    if (v) {
-        int n = fb_json_vec(v, t, 3);
-        if (n > 0) {
-            for (int k = 0; k < 3 && k < n; k++) c[k] = t[k];
-        }
-    }
-    for (int k = 0; k < 3; k++) color[k] = c[k];
-}
-
-/* ---------------- M3.1b timeline parsing + evaluation ---------------- */
-
-static bool fb_json_handle_flag(const Json *h, const char *key, bool &out) {
-    if (!h || h->type != Json::Obj) return false;
-    const Json *v = h->get(key);
-    if (!v) return false;
-    if (v->type == Json::Bool) {
-        out = v->b;
-        return true;
-    }
-    if (v->type == Json::Num) {
-        out = v->n != 0.0;
-        return true;
-    }
-    return false;
-}
-
-static double fb_json_handle_num(const Json *h, const char *key) {
-    double v = 0.0;
-    if (h && h->type == Json::Obj && fb_json_num(h->get(key), v) && std::isfinite(v)) return v;
-    return 0.0;
-}
-
-/* Parses one property's `animation` object (channels c0..c3, options fps/length/mode/
- * wraploop/startpaused/name, relative). Keyframe handles: enabled=false -> straight chord
- * toward that neighbour; magic=true -> slope through both neighbours; hand-dragged ->
- * 5*y/(x*span). Returns true when at least one channel has keys; malformed animations are
- * reported through diag and ignored (the property keeps its base value). */
-static bool fb_parse_timeline(const Json *anim, const std::string &label, const char *prop,
-                              Timeline &out, Diag &diag) {
-    if (!anim || anim->type != Json::Obj) return false;
-    const Json *options = anim->get("options");
-    if (!options || options->type != Json::Obj) {
-        diag.add("%s: %s animation has no options; animation ignored", label.c_str(), prop);
-        return false;
-    }
-    Timeline tl;
-    if (options->get("fps")) {
-        double v = 0.0;
-        if (!fb_json_num(options->get("fps"), v) || !(v > 0.0) || v > 1000.0) {
-            diag.add("%s: %s animation fps is invalid; animation ignored", label.c_str(), prop);
-            return false;
-        }
-        tl.fps = v;
-    }
-    if (options->get("mode")) {
-        std::string mode;
-        fb_json_str(options->get("mode"), mode);
-        if (mode.empty() || mode == "loop") tl.mode = Timeline::Loop;
-        else if (mode == "single") tl.mode = Timeline::Single;
-        else if (mode == "mirror") tl.mode = Timeline::Mirror;
-        else {
-            diag.add("%s: %s animation mode '%s' is unsupported; animation ignored", label.c_str(), prop,
-                     mode.c_str());
-            return false;
-        }
-    }
-    if (options->get("wraploop")) fb_json_bool(options->get("wraploop"), tl.wrap);
-    if (options->get("startpaused")) fb_json_bool(options->get("startpaused"), tl.paused);
-    tl.wrap = tl.wrap && tl.mode == Timeline::Loop;
-    if (anim->get("relative")) fb_json_bool(anim->get("relative"), tl.relative);
-
-    struct RawKey {
-        double frame, value;
-        const Json *back;
-        const Json *front;
-    };
-    std::vector<RawKey> raws[4];
-    double max_frame = 0.0;
-    for (int c = 0; c < 4; c++) {
-        char key[4] = {'c', (char)('0' + c), 0, 0};
-        const Json *arr = anim->get(key);
-        if (!arr) continue;
-        if (arr->type != Json::Arr) {
-            diag.add("%s: %s animation %s is not an array; channel ignored", label.c_str(), prop, key);
-            continue;
-        }
-        bool bad_key = false;
-        for (const Json &kv : arr->a) {
-            if (kv.type != Json::Obj) {
-                bad_key = true;
-                continue;
-            }
-            double fr = 0.0, val = 0.0;
-            if (!fb_json_num(kv.get("frame"), fr) || !fb_json_num(kv.get("value"), val) || !std::isfinite(fr) ||
-                !std::isfinite(val) || std::fabs(fr) > 1e6 || std::fabs(val) > 1e9) {
-                bad_key = true;
-                continue;
-            }
-            if (raws[c].size() >= 1024) {
-                bad_key = true;
-                break;
-            }
-            const Json *back = kv.get("back"), *front = kv.get("front");
-            raws[c].push_back({fr, val, back && back->type == Json::Obj ? back : nullptr,
-                               front && front->type == Json::Obj ? front : nullptr});
-        }
-        if (bad_key)
-            diag.add("%s: %s animation %s has invalid or excess keyframes; bad keys skipped", label.c_str(), prop,
-                     key);
-        if (raws[c].empty()) continue;
-        std::stable_sort(raws[c].begin(), raws[c].end(),
-                         [](const RawKey &a, const RawKey &b) { return a.frame < b.frame; });
-        for (const RawKey &r : raws[c]) max_frame = std::max(max_frame, r.frame);
-    }
-    double length = 0.0;
-    if (options->get("length") && fb_json_num(options->get("length"), length) && length >= 1.0 &&
-        length <= 1e6) {
-        tl.length = length;
-    } else {
-        tl.length = std::max(1.0, max_frame);
-        bool any_keys = false;
-        for (int c = 0; c < 4; c++)
-            if (!raws[c].empty()) any_keys = true;
-        if (!any_keys) return false;
-        if (options->get("length"))
-            diag.add("%s: %s animation length is invalid; using %.3g frames", label.c_str(), prop, tl.length);
-    }
-
-    struct Neigh {
-        double frame, value;
-    };
-    bool any = false;
-    for (int c = 0; c < 4; c++) {
-        const std::vector<RawKey> &raw = raws[c];
-        const int n = (int)raw.size();
-        if (n == 0) continue;
-        any = true;
-        out.ch[c].resize((size_t)n);
-        for (int k = 0; k < n; k++) {
-            const RawKey &cur = raw[(size_t)k];
-            bool have_before = false, have_after = false;
-            Neigh before{}, after{};
-            if (k > 0) {
-                before = {raw[(size_t)k - 1].frame, raw[(size_t)k - 1].value};
-                have_before = true;
-            } else if (tl.wrap) {
-                for (int j = n - 1; j >= 0; j--) {
-                    double f = raw[(size_t)j].frame - tl.length;
-                    if (f < cur.frame) {
-                        before = {f, raw[(size_t)j].value};
-                        have_before = true;
-                        break;
-                    }
-                }
-            }
-            if (k + 1 < n) {
-                after = {raw[(size_t)k + 1].frame, raw[(size_t)k + 1].value};
-                have_after = true;
-            } else if (tl.wrap) {
-                for (int j = 0; j < n; j++) {
-                    double f = raw[(size_t)j].frame + tl.length;
-                    if (f > cur.frame) {
-                        after = {f, raw[(size_t)j].value};
-                        have_after = true;
-                        break;
-                    }
-                }
-            }
-            double through = 0.0;
-            if (have_before && have_after && after.frame > before.frame)
-                through = (after.value - before.value) / (after.frame - before.frame);
-            auto side_slope = [&](const Json *h, const Neigh &nb, bool have_nb) -> double {
-                bool enabled = true, magic = false;
-                bool have_enabled = fb_json_handle_flag(h, "enabled", enabled);
-                fb_json_handle_flag(h, "magic", magic);
-                if (have_enabled && !enabled) {
-                    if (have_nb && nb.frame != cur.frame) return (nb.value - cur.value) / (nb.frame - cur.frame);
-                    return 0.0;
-                }
-                if (magic) return through;
-                double x = fb_json_handle_num(h, "x"), y = fb_json_handle_num(h, "y");
-                double span = have_nb ? std::fabs(nb.frame - cur.frame) : 0.0;
-                if (std::fabs(x) < 1e-6 || span < 1e-6) return 0.0;
-                return std::clamp(5.0 * y / (x * span), -1e6, 1e6);
-            };
-            AnimKey key;
-            key.frame = cur.frame;
-            key.value = cur.value;
-            key.slope_in = side_slope(cur.back, before, have_before);
-            key.slope_out = side_slope(cur.front, after, have_after);
-            out.ch[c][(size_t)k] = key;
-        }
-    }
-    if (!any) return false;
-    out.fps = tl.fps;
-    out.length = tl.length;
-    out.mode = tl.mode;
-    out.wrap = tl.wrap;
-    out.paused = tl.paused;
-    out.relative = tl.relative;
-    return true;
-}
-
-static const Json *fb_prop_animation(const Json *prop) {
-    if (!prop || prop->type != Json::Obj) return nullptr;
-    const Json *a = prop->get("animation");
-    return (a && a->type == Json::Obj) ? a : nullptr;
-}
-
-/* Frame shown at scene time `time_s` seconds for loop / single / mirror modes. */
-static double fb_tl_frame_at(const Timeline &tl, double time_s) {
-    if (tl.paused || !(time_s > 0.0)) return 0.0;
-    const double L = tl.length;
-    if (!(L > 0.0)) return 0.0;
-    double pos = time_s * tl.fps;
-    if (tl.mode == Timeline::Single) return std::clamp(pos, 0.0, L);
-    if (tl.mode == Timeline::Mirror) {
-        double m = std::fmod(pos, 2.0 * L);
-        if (m < 0.0) m += 2.0 * L;
-        return m <= L ? m : 2.0 * L - m;
-    }
-    double m = std::fmod(pos, L);
-    if (m < 0.0) m += L;
-    return m;
-}
-
-static double fb_tl_hermite(const AnimKey &a, const AnimKey &b, double frame) {
-    double span = b.frame - a.frame;
-    if (!(span > 0.0)) return b.value;
-    double t = (frame - a.frame) / span;
-    double t2 = t * t, t3 = t2 * t;
-    return (2.0 * t3 - 3.0 * t2 + 1.0) * a.value + (t3 - 2.0 * t2 + t) * span * a.slope_out +
-           (3.0 * t2 - 2.0 * t3) * b.value + (t3 - t2) * span * b.slope_in;
-}
-
-/* Cubic Hermite sample of one channel at `frame`; clamps outside the key range unless a
- * wrapping loop bridges last -> first+length (and last-length -> first). */
-static bool fb_tl_sample_channel(const Timeline &tl, const std::vector<AnimKey> &keys, double frame,
-                                 double &out) {
-    if (keys.empty()) return false;
-    const AnimKey &first = keys.front(), &last = keys.back();
-    bool wraps = tl.wrap && tl.mode == Timeline::Loop && tl.length > 0.0;
-    if (frame >= last.frame) {
-        if (wraps) {
-            AnimKey b = first;
-            b.frame += tl.length;
-            if (b.frame > last.frame) {
-                out = fb_tl_hermite(last, b, frame);
-                return true;
-            }
-        }
-        out = last.value;
-        return true;
-    }
-    if (frame < first.frame) {
-        if (wraps) {
-            AnimKey a = last;
-            a.frame -= tl.length;
-            if (first.frame > a.frame) {
-                out = fb_tl_hermite(a, first, frame);
-                return true;
-            }
-        }
-        out = first.value;
-        return true;
-    }
-    size_t lo = 0, hi = keys.size() - 1;
-    while (hi - lo > 1) {
-        size_t mid = (lo + hi) / 2;
-        if (keys[mid].frame <= frame) lo = mid;
-        else hi = mid;
-    }
-    if (keys[lo].frame == keys[hi].frame) {
-        out = keys[hi].value;
-        return true;
-    }
-    out = fb_tl_hermite(keys[lo], keys[hi], frame);
-    return true;
-}
-
-/* Evaluates channels 0..n-1 from `base` into `out` at scene time `time_s`; channels without
- * keys keep the base value, `relative` adds to base. Returns true when any channel moved. */
-static bool fb_tl_eval(const Timeline &tl, const double *base, double *out, int n, double time_s) {
-    if (n > 4) n = 4;
-    for (int i = 0; i < n; i++) out[i] = base[i];
-    double frame = fb_tl_frame_at(tl, time_s);
-    bool any = false;
-    for (int i = 0; i < n; i++) {
-        double v = 0.0;
-        if (!fb_tl_sample_channel(tl, tl.ch[i], frame, v) || !std::isfinite(v)) continue;
-        out[i] = tl.relative ? base[i] + v : v;
-        any = true;
-    }
-    return any;
-}
-
-/* Sprite-sheet frame shown at `time_s`: each TEXS frame stays for its own seconds, the
- * sequence loops (frames with zero duration are skipped). -1 for a still texture. */
-static int fb_sprite_frame_at(const Texture &tex, double time_s) {
-    if (tex.frames.empty()) return -1;
-    double total = 0.0;
-    for (const TexFrame &f : tex.frames) total += std::round(f.seconds * 1e6) / 1e6;
-    if (!(total > 0.0) || !std::isfinite(time_s)) return 0;
-    double into = std::fmod(time_s, total);
-    if (into < 0.0) into += total;
-    double end = 0.0;
-    int pick = 0;
-    for (int i = 0; i < (int)tex.frames.size(); i++) {
-        end += std::round(tex.frames[i].seconds * 1e6) / 1e6;
-        pick = i;
-        if (end > into) break;
-    }
-    return pick;
-}
-
-static int fb_effect_kind_token(const std::string &text) {
-    std::string l;
-    l.reserve(text.size());
-    for (char ch : text) l.push_back((char)std::tolower((unsigned char)ch));
-    if (l.find("tint") != std::string::npos) return (int)EffectKind::Tint;
-    if (l.find("opacity") != std::string::npos) return (int)EffectKind::Opacity;
-    if (l.find("brightness") != std::string::npos) return (int)EffectKind::Brightness;
-    if (l.find("scroll") != std::string::npos) return (int)EffectKind::Scroll;
-    if (l.find("blur") != std::string::npos) return (int)EffectKind::Blur;
-    return -1;
-}
-
-/* Reads a numeric constant from the last pass that defines it (instance passes first, then
- * the project-local effect definition's passes, then material defaults if present). */
-static const Json *fb_passes_const_raw(const Json *passes, const char *key) {
-    if (!passes || passes->type != Json::Arr) return nullptr;
-    for (int pi = (int)passes->a.size() - 1; pi >= 0; pi--) {
-        const Json &p = passes->a[(size_t)pi];
-        if (p.type != Json::Obj) continue;
-        const Json *cs = p.get("constantshadervalues");
-        if (!cs || cs->type != Json::Obj) continue;
-        if (const Json *v = cs->get(key)) return v;
-    }
-    return nullptr;
-}
-
-static bool fb_passes_const_num(const Json *passes, const char *key, double &out) {
-    if (!passes || passes->type != Json::Arr) return false;
-    for (int pi = (int)passes->a.size() - 1; pi >= 0; pi--) {
-        const Json &p = passes->a[(size_t)pi];
-        if (p.type != Json::Obj) continue;
-        const Json *cs = p.get("constantshadervalues");
-        if (!cs || cs->type != Json::Obj) continue;
-        const Json *v = cs->get(key);
-        if (!v) continue;
-        double s = 0.0;
-        if (fb_json_num(v, s) && std::isfinite(s)) {
-            out = s;
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool fb_passes_const_vec(const Json *passes, const char *key, double *out, int n) {
-    if (!passes || passes->type != Json::Arr) return false;
-    for (int pi = (int)passes->a.size() - 1; pi >= 0; pi--) {
-        const Json &p = passes->a[(size_t)pi];
-        if (p.type != Json::Obj) continue;
-        const Json *cs = p.get("constantshadervalues");
-        if (!cs || cs->type != Json::Obj) continue;
-        const Json *v = cs->get(key);
-        if (!v) continue;
-        double s = 0.0;
-        if (fb_json_num(v, s) && std::isfinite(s)) {
-            for (int k = 0; k < n; k++) out[k] = s;
-            return true;
-        }
-        double t[4] = {0, 0, 0, 0};
-        int got = fb_json_vec(v, t, n);
-        if (got > 0) {
-            for (int k = 0; k < n; k++) out[k] = (k < got) ? t[k] : (n == 2 ? t[0] : 0.0);
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool fb_load_json_vfs(const Vfs &vfs, const std::string &rel, Json &out) {
-    std::vector<uint8_t> bytes;
-    std::string err;
-    if (!fb_vfs_read(vfs, rel, bytes, err)) return false;
-    std::string jerr;
-    if (!fb_parse_json(bytes.data(), bytes.size(), out, jerr)) return false;
-    return out.type == Json::Obj;
-}
-
-static int fb_detect_effect_kind(const std::string &file, const Vfs &vfs) {
-    int k = fb_effect_kind_token(file);
-    if (k >= 0) return k;
-    Json def;
-    if (!fb_load_json_vfs(vfs, file, def)) return -1;
-    std::string nm;
-    if (def.get("name") && fb_json_str(def.get("name"), nm)) {
-        k = fb_effect_kind_token(nm);
-        if (k >= 0) return k;
-    }
-    const Json *passes = def.get("passes");
-    if (passes && passes->type == Json::Arr) {
-        for (const Json &p : passes->a) {
-            if (p.type != Json::Obj) continue;
-            std::string mat;
-            if (p.get("material") && fb_json_str(p.get("material"), mat)) {
-                k = fb_effect_kind_token(mat);
-                if (k >= 0) return k;
-            }
-            if (const Json *mats = p.get("materials"); mats && mats->type == Json::Arr) {
-                for (const Json &m : mats->a)
-                    if (fb_json_str(&m, mat)) {
-                        k = fb_effect_kind_token(mat);
-                        if (k >= 0) return k;
-                    }
-            }
-        }
-    }
-    return -1;
-}
-
-static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, const std::string &label, Layer &L,
-                                   std::vector<std::string> &unsupported, int &unsupported_n, Diag &diag) {
-    if (!fx || fx->type != Json::Arr) return;
-    for (const Json &ef : fx->a) {
-        if (ef.type != Json::Obj) {
-            unsupported_n++;
-            continue;
-        }
-        bool visible = true;
-        if (ef.get("visible")) {
-            bool vb = true;
-            if (fb_json_bool(ef.get("visible"), vb)) visible = vb;
-        }
-        if (!visible) continue;
-        std::string file;
-        if (ef.get("file")) fb_json_str(ef.get("file"), file);
-        int kind = file.empty() ? -1 : fb_detect_effect_kind(file, vfs);
-        if (kind < 0) {
-            std::string name = file.empty() ? "(no file)" : file;
-            size_t slash = name.find_last_of('/');
-            if (slash != std::string::npos) name = name.substr(slash + 1);
-            if (name == "effect.json" && file.size() >= 8) {
-                std::string dir = file.substr(0, file.size() - 12);
-                size_t s2 = dir.find_last_of('/');
-                name = s2 != std::string::npos ? dir.substr(s2 + 1) : dir;
-            }
-            if (std::find(unsupported.begin(), unsupported.end(), name) == unsupported.end()) unsupported.push_back(name);
-            unsupported_n++;
-            continue;
-        }
-        const Json *inst_passes = ef.get("passes");
-        Json def;
-        const Json *def_passes = nullptr;
-        if (!file.empty() && fb_load_json_vfs(vfs, file, def)) def_passes = def.get("passes");
-        auto get_num = [&](const char *key, double fallback) {
-            double v = 0.0;
-            if (fb_passes_const_num(inst_passes, key, v)) return v;
-            if (fb_passes_const_num(def_passes, key, v)) return v;
-            return fallback;
-        };
-        auto get_vec = [&](const char *key, double *out, int n) {
-            if (fb_passes_const_vec(inst_passes, key, out, n)) return true;
-            if (fb_passes_const_vec(def_passes, key, out, n)) return true;
-            return false;
-        };
-        auto parse_fx_anim = [&](const char *key, const char *prop, Timeline &slot) {
-            const Json *raw = fb_passes_const_raw(inst_passes, key);
-            if (!raw) raw = fb_passes_const_raw(def_passes, key);
-            const Json *anim = fb_prop_animation(raw);
-            if (!anim) return;
-            Timeline tl;
-            if (fb_parse_timeline(anim, label, prop, tl, diag)) slot = std::move(tl);
-        };
-        LayerEffect le;
-        le.kind = (EffectKind)kind;
-        switch (le.kind) {
-        case EffectKind::Tint: {
-            double c[3] = {1.0, 1.0, 1.0};
-            get_vec("ui_editor_properties_color", c, 3);
-            le.r = std::clamp(c[0], 0.0, 4.0);
-            le.g = std::clamp(c[1], 0.0, 4.0);
-            le.b = std::clamp(c[2], 0.0, 4.0);
-            parse_fx_anim("ui_editor_properties_color", "tint.color", le.anim_color);
-            break;
-        }
-        case EffectKind::Opacity: {
-            double a = get_num("ui_editor_properties_opacity", 1.0);
-            const char *akey = "ui_editor_properties_opacity";
-            if (a == 1.0 && get_num("ui_editor_properties_alpha", 1.0) != 1.0) {
-                a = get_num("ui_editor_properties_alpha", 1.0);
-                akey = "ui_editor_properties_alpha";
-            }
-            le.alpha = std::clamp(a, 0.0, 4.0);
-            parse_fx_anim(akey, "opacity.alpha", le.anim_alpha);
-            break;
-        }
-        case EffectKind::Brightness: {
-            le.brightness = std::clamp(get_num("ui_editor_properties_brightness", 1.0), 0.0, 8.0);
-            parse_fx_anim("ui_editor_properties_brightness", "brightness.value", le.anim_brightness);
-            break;
-        }
-        case EffectKind::Scroll: {
-            double sp[2] = {0.2, 0.2}, rp[2] = {1.0, 1.0};
-            get_vec("ui_editor_properties_speed", sp, 2);
-            get_vec("ui_editor_properties_repeat", rp, 2);
-            le.scroll_x = std::clamp(sp[0], -100.0, 100.0);
-            le.scroll_y = std::clamp(sp[1], -100.0, 100.0);
-            for (int k = 0; k < 2; k++) {
-                if (!std::isfinite(rp[k]) || std::fabs(rp[k]) < 1e-3) rp[k] = rp[k] < 0.0 ? -0.01 : 0.01;
-            }
-            le.repeat_x = std::clamp(rp[0], -100.0, 100.0);
-            le.repeat_y = std::clamp(rp[1], -100.0, 100.0);
-            parse_fx_anim("ui_editor_properties_speed", "scroll.speed", le.anim_speed);
-            parse_fx_anim("ui_editor_properties_repeat", "scroll.repeat", le.anim_repeat);
-            break;
-        }
-        case EffectKind::Blur: {
-            double sc[2] = {1.0, 1.0};
-            get_vec("ui_editor_properties_scale", sc, 2);
-            le.blur_x = std::clamp(std::fabs(sc[0]), 0.0, 32.0);
-            le.blur_y = std::clamp(std::fabs(sc[1]), 0.0, 32.0);
-            parse_fx_anim("ui_editor_properties_scale", "blur.scale", le.anim_blur);
-            break;
-        }
-        }
-        L.effects.push_back(le);
-    }
-}
-
-/* ---------------- M3.1c particle subset: parsing + CPU simulation ---------------- */
-
-static double fb_pj_num(const Json *o, const char *key, double fill) {
-    if (o && o->type == Json::Obj) {
-        const Json *v = o->get(key);
-        double x = fill;
-        if (v && fb_json_num(v, x) && std::isfinite(x)) return x;
-    }
-    return fill;
-}
-
-static void fb_pj_vec(const Json *o, const char *key, double *out, int n, const double *fill) {
-    for (int i = 0; i < n; i++) out[i] = fill ? fill[i] : 0.0;
-    if (!o || o->type != Json::Obj) return;
-    const Json *v = o->get(key);
-    if (!v) return;
-    double t[4] = {0, 0, 0, 0};
-    int got = fb_json_vec(v, t, n);
-    if (got > 0)
-        for (int i = 0; i < got && i < n; i++) out[i] = std::isfinite(t[i]) ? t[i] : out[i];
-}
-
-/* ---------------- M3.2f noise (clean-room gradient noise for particle turbulence) ---------------- */
-static const double kNoiseEdges[12][3] = {
-    {1, 1, 0},  {-1, 1, 0},  {1, -1, 0}, {-1, -1, 0}, {1, 0, 1},  {-1, 0, 1},
-    {1, 0, -1}, {-1, 0, -1}, {0, 1, 1},  {0, -1, 1},  {0, 1, -1}, {0, -1, -1},
-};
-
-static uint64_t fb_noise_hash(uint64_t seed, int64_t x, int64_t y, int64_t z) {
-    static const uint64_t mixes[3] = {0x9E3779B97F4A7C15ull, 0xC2B2AE3D27D4EB4Full,
-                                      0x165667B19E3779F9ull};
-    const int64_t at[3] = {x, y, z};
-    uint64_t h = seed;
-    for (int a = 0; a < 3; a++) {
-        h ^= (uint64_t)at[a] * mixes[a];
-        h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ull;
-        h = (h ^ (h >> 27)) * 0x94D049BB133111EBull;
-    }
-    return h ^ (h >> 31);
-}
-
-static inline double fb_noise_ease(double t) { return t * t * t * (t * (t * 6.0 - 15.0) + 10.0); }
-
-/* One smooth gradient noise about -1..1; same for a seed everywhere. */
-static double fb_noise3(uint64_t seed, double x, double y, double z) {
-    const double cell[3] = {std::floor(x), std::floor(y), std::floor(z)};
-    const double within[3] = {x - cell[0], y - cell[1], z - cell[2]};
-    const double eased[3] = {fb_noise_ease(within[0]), fb_noise_ease(within[1]), fb_noise_ease(within[2])};
-    double total = 0.0;
-    for (int corner = 0; corner < 8; corner++) {
-        const int side[3] = {corner & 1, (corner >> 1) & 1, (corner >> 2) & 1};
-        uint64_t hash = fb_noise_hash(seed, (int64_t)cell[0] + side[0], (int64_t)cell[1] + side[1],
-                                      (int64_t)cell[2] + side[2]);
-        const double *g = kNoiseEdges[(size_t)(hash % 12ull)];
-        double dot = 0.0, weight = 1.0;
-        for (int axis = 0; axis < 3; axis++) {
-            dot += g[axis] * (within[axis] - (double)side[axis]);
-            weight *= side[axis] ? eased[axis] : (1.0 - eased[axis]);
-        }
-        total += dot * weight;
-    }
-    return std::clamp(total, -1.0, 1.0);
-}
-
-/* Three noises sharing the lattice and weights (one push direction per corner hash). */
-static void fb_noise_field(uint64_t seed, double x, double y, double z, double out[3]) {
-    const double cell[3] = {std::floor(x), std::floor(y), std::floor(z)};
-    const double within[3] = {x - cell[0], y - cell[1], z - cell[2]};
-    const double eased[3] = {fb_noise_ease(within[0]), fb_noise_ease(within[1]), fb_noise_ease(within[2])};
-    double total[3] = {0.0, 0.0, 0.0};
-    for (int corner = 0; corner < 8; corner++) {
-        const int side[3] = {corner & 1, (corner >> 1) & 1, (corner >> 2) & 1};
-        double weight = 1.0, offset[3];
-        for (int axis = 0; axis < 3; axis++) {
-            offset[axis] = within[axis] - (double)side[axis];
-            weight *= side[axis] ? eased[axis] : (1.0 - eased[axis]);
-        }
-        uint64_t hash = fb_noise_hash(seed, (int64_t)cell[0] + side[0], (int64_t)cell[1] + side[1],
-                                      (int64_t)cell[2] + side[2]);
-        for (int n = 0; n < 3; n++) {
-            const double *g = kNoiseEdges[(size_t)(((hash >> (n * 21)) & 0x1FFFFFull) % 12ull)];
-            double dot = g[0] * offset[0] + g[1] * offset[1] + g[2] * offset[2];
-            total[n] += dot * weight;
-        }
-    }
-    for (int n = 0; n < 3; n++) out[n] = std::clamp(total[n], -1.0, 1.0);
-}
-
-static double fb_prng(uint64_t &s) {
-    s = s * 6364136223846793005ull + 1442695040888963407ull;
-    return (double)(s >> 11) * (1.0 / 9007199254740992.0);
-}
-
-static double fb_prange(uint64_t &s, double lo, double hi, double exponent) {
-    double r = fb_prng(s);
-    if (exponent != 1.0 && exponent > 0.0) r = std::pow(r, exponent);
-    if (hi < lo) {
-        double t = lo;
-        lo = hi;
-        hi = t;
-    }
-    return lo + (hi - lo) * r;
-}
-
-static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const std::string &label,
-                       std::shared_ptr<ParticleSystem> &out, Diag &diag) {
-    auto refuse = [&](const std::string &why) {
-        diag.add("%s: particle layer skipped (%s)", label.c_str(), why.c_str());
-        return false;
-    };
-    std::string pfile;
-    if (obj && obj->get("particle")) fb_json_str(obj->get("particle"), pfile);
-    if (pfile.empty()) return refuse("no particle file");
-    std::vector<uint8_t> bytes;
-    std::string rerr;
-    if (!fb_vfs_read(vfs, pfile, bytes, rerr)) return refuse(rerr);
-    Json root;
-    std::string jerr;
-    if (!fb_parse_json(bytes.data(), bytes.size(), root, jerr) || root.type != Json::Obj) {
-        char b[160];
-        snprintf(b, sizeof(b), "bytes %zu, %s", bytes.size(), jerr.empty() ? "not an object" : jerr.c_str());
-        return refuse("particle file '" + pfile + "' is not valid JSON (" + b + ")");
-    }
-    auto ps = std::make_shared<ParticleSystem>();
-    double flags_d = fb_pj_num(&root, "flags", 0.0);
-    if (flags_d < 0.0 || flags_d != std::floor(flags_d) || ((int)flags_d & ~1) != 0)
-        return refuse("unsupported particle flags");
-    ps->world_space = ((int)flags_d & 1) != 0;
-    ps->max = (int)std::clamp(fb_pj_num(&root, "maxcount", 100.0), 0.0, 2000.0);
-    ps->warmup = std::clamp(fb_pj_num(&root, "starttime", 0.0), 0.0, 30.0);
-    std::string amode;
-    if (root.get("animationmode")) fb_json_str(root.get("animationmode"), amode);
-    if (amode.empty() || amode == "sequence") ps->animation_random = false;
-    else if (amode == "randomframe") ps->animation_random = true;
-    else return refuse("unsupported particle sprite animation mode '" + amode + "'");
-    ps->sequence_mult = std::clamp(fb_pj_num(&root, "sequencemultiplier", 1.0), 0.001, 1000.0);
-    if (const Json *ch = root.get("children"); ch && ch->type == Json::Arr && !ch->a.empty())
-        return refuse("child particle systems unsupported");
-    if (const Json *cps = root.get("controlpoint"); cps && cps->type == Json::Arr) {
-        for (const Json &cj : cps->a) {
-            if (cj.type != Json::Obj) continue;
-            double idv = fb_pj_num(&cj, "id", -1.0);
-            if (!std::isfinite(idv) || idv < 0.0 || idv >= 8.0 || idv != std::floor(idv)) continue;
-            ParticleControl c;
-            double z3[3] = {0, 0, 0};
-            fb_pj_vec(&cj, "offset", c.offset, 3, z3);
-            double fl = fb_pj_num(&cj, "flags", 0.0);
-            if (fl < 0.0 || fl != std::floor(fl)) return refuse("bad control point flags");
-            uint32_t uf = (uint32_t)fl;
-            c.pointer = (uf & 1u) != 0u;
-            c.unknown = (uf & ~1u) != 0u;
-            bool lp = false;
-            if (const Json *lt = cj.get("locktopointer"); lt && fb_json_bool(lt, lp) && lp) c.pointer = true;
-            ps->controls[(size_t)(int)idv] = c;
-        }
-    }
-    if (const Json *rd = root.get("renderer"); rd && rd->type == Json::Arr && !rd->a.empty()) {
-        if (rd->a.size() != 1) return refuse("only one particle renderer is supported");
-        const Json &r = rd->a[0];
-        std::string nm, ori;
-        if (r.type == Json::Obj && r.get("name")) fb_json_str(r.get("name"), nm);
-        if (nm == "sprite") {
-            if (r.type == Json::Obj && r.get("orientation")) fb_json_str(r.get("orientation"), ori);
-            if (!ori.empty() && ori != "screen") return refuse("particle sprite orientation unsupported");
-            ps->renderer_kind = 0;
-        } else if (nm == "spritetrail") {
-            ps->renderer_kind = 1;
-            auto field = [&](const char *k, double fill) {
-                return std::clamp(fb_pj_num(&r, k, fill), 0.0, 10000.0);
-            };
-            ps->trail_length = field("length", 0.05);
-            ps->trail_min = field("minlength", 0.0);
-            ps->trail_max = std::max(ps->trail_min, field("maxlength", 10.0));
-        } else if (nm == "ropetrail") {
-            ps->renderer_kind = 2;
-            ps->trail_length = std::clamp(fb_pj_num(&r, "length", 1.0), 0.0, 60.0);
-        } else {
-            return refuse("particle renderer '" + (nm.empty() ? std::string("?") : nm) + "' unsupported");
-        }
-    }
-    const Json *ems = root.get("emitter");
-    if (!ems || ems->type != Json::Arr || ems->a.empty()) return refuse("particle system has no emitter");
-    if (ems->a.size() > 8) return refuse("too many particle emitters");
-    for (const Json &ej : ems->a) {
-        if (ej.type != Json::Obj) return refuse("bad emitter entry");
-        std::string nm;
-        if (ej.get("name")) fb_json_str(ej.get("name"), nm);
-        ParticleEmitter em;
-        if (nm == "boxrandom") em.shape = 0;
-        else if (nm == "sphererandom") em.shape = 1;
-        else return refuse("emitter '" + nm + "' unsupported");
-        if (fb_pj_num(&ej, "flags", 0.0) != 0.0 || fb_pj_num(&ej, "duration", 0.0) != 0.0)
-            return refuse("emitter flags/duration unsupported");
-        em.rate = std::clamp(fb_pj_num(&ej, "rate", 5.0), 0.0, 100000.0);
-        em.burst = (int)std::clamp(fb_pj_num(&ej, "instantaneous", 0.0), 0.0, 10000.0);
-        double z3[3] = {0, 0, 0};
-        fb_pj_vec(&ej, "origin", em.origin, 3, z3);
-        double dirfill[3] = {1, 1, 0};
-        fb_pj_vec(&ej, "directions", em.directions, 3, dirfill);
-        if (em.shape == 0) {
-            double mn[3] = {0, 0, 0}, mx[3] = {256, 256, 256};
-            fb_pj_vec(&ej, "distancemin", em.min, 3, mn);
-            fb_pj_vec(&ej, "distancemax", em.max, 3, mx);
-            for (int a = 0; a < 3; a++) {
-                em.min[a] = std::max(0.0, em.min[a]);
-                em.max[a] = std::max(em.min[a], em.max[a]);
-            }
-            em.speed_min = em.speed_max = 0.0;
-        } else {
-            double dmin = std::max(0.0, fb_pj_num(&ej, "distancemin", 0.0));
-            double dmax = std::max(dmin, fb_pj_num(&ej, "distancemax", 256.0));
-            em.min[0] = em.min[1] = dmin;
-            em.max[0] = em.max[1] = dmax;
-            em.speed_min = fb_pj_num(&ej, "speedmin", 0.0);
-            em.speed_max = std::max(em.speed_min, fb_pj_num(&ej, "speedmax", 0.0));
-        }
-        ps->emitters.push_back(em);
-    }
-    if (const Json *inits = root.get("initializer"); inits && inits->type == Json::Arr) {
-        for (const Json &ij : inits->a) {
-            if (ij.type != Json::Obj) continue;
-            std::string nm;
-            if (ij.get("name")) fb_json_str(ij.get("name"), nm);
-            double ex = std::clamp(fb_pj_num(&ij, "exponent", 1.0), 0.01, 100.0);
-            if (nm == "turbulentvelocityrandom") {
-                /* M3.2f: a starting velocity along `forward`, turned by `offset` and by noise
-                 * over the birth time; speed/speed and phase ranges per particle. */
-                ParticleSpawn &sp = ps->spawn;
-                sp.has_turbulent = true;
-                double f0[3] = {0.0, 1.0, 0.0};
-                fb_pj_vec(&ij, "forward", sp.turb_forward, 3, f0);
-                sp.turb_offset = fb_pj_num(&ij, "offset", 0.0);
-                sp.turb_scale = fb_pj_num(&ij, "scale", 1.0);
-                sp.turb_timescale = std::clamp(fb_pj_num(&ij, "timescale", 1.0), 0.001, 1000.0);
-                double lo = fb_pj_num(&ij, "speedmin", 100.0);
-                double hi = std::max(lo, fb_pj_num(&ij, "speedmax", 250.0));
-                sp.turb_speed[0] = lo;
-                sp.turb_speed[1] = hi;
-                double p0 = fb_pj_num(&ij, "phasemin", 0.0), p1 = fb_pj_num(&ij, "phasemax", 0.1);
-                if (p1 < p0) std::swap(p0, p1);
-                sp.turb_phase[0] = p0;
-                sp.turb_phase[1] = p1;
-            } else if (nm == "lifetimerandom") {
-                double lo = fb_pj_num(&ij, "min", 1.0), hi = fb_pj_num(&ij, "max", 1.0);
-                if (hi < lo) std::swap(lo, hi);
-                ps->spawn.life = {std::clamp(lo, 0.001, 600.0), std::clamp(hi, 0.001, 600.0), ex};
-            } else if (nm == "sizerandom") {
-                ps->spawn.size = {fb_pj_num(&ij, "min", 20.0), fb_pj_num(&ij, "max", 20.0), ex};
-            } else if (nm == "alpharandom") {
-                ps->spawn.alpha = {fb_pj_num(&ij, "min", 1.0), fb_pj_num(&ij, "max", 1.0), ex};
-            } else if (nm == "rotationrandom" || nm == "angularvelocityrandom") {
-                double z3[3] = {0, 0, 0};
-                ParticleVecRange r{{0, 0, 0}, {0, 0, 0}, ex};
-                fb_pj_vec(&ij, "min", r.lo, 3, z3);
-                fb_pj_vec(&ij, "max", r.hi, 3, z3);
-                if (nm == "rotationrandom") ps->spawn.rotation = {r.lo[0], r.hi[0], ex};
-                else ps->spawn.spin = {r.lo[0], r.hi[0], ex};
-            } else if (nm == "colorrandom") {
-                double c255[3] = {255, 255, 255};
-                ParticleVecRange r{{1, 1, 1}, {1, 1, 1}, ex};
-                fb_pj_vec(&ij, "min", r.lo, 3, c255);
-                fb_pj_vec(&ij, "max", r.hi, 3, c255);
-                for (int k = 0; k < 3; k++) {
-                    r.lo[k] = std::clamp(r.lo[k] / 255.0, 0.0, 1.0);
-                    r.hi[k] = std::clamp(r.hi[k] / 255.0, 0.0, 1.0);
-                }
-                ps->spawn.color = r;
-            } else if (nm == "velocityrandom") {
-                double z3[3] = {0, 0, 0};
-                ParticleVecRange r{{0, 0, 0}, {0, 0, 0}, ex};
-                fb_pj_vec(&ij, "min", r.lo, 3, z3);
-                fb_pj_vec(&ij, "max", r.hi, 3, z3);
-                ps->spawn.velocity = r;
-            } else {
-                return refuse("particle initializer '" + nm + "' unsupported");
-            }
-        }
-    }
-    if (const Json *ops = root.get("operator"); ops && ops->type == Json::Arr) {
-        for (const Json &oj : ops->a) {
-            if (oj.type != Json::Obj) continue;
-            std::string nm;
-            if (oj.get("name")) fb_json_str(oj.get("name"), nm);
-            ParticleOp op;
-            if (nm == "movement") {
-                op.kind = ParticleOp::Movement;
-                double z3[3] = {0, 0, 0};
-                fb_pj_vec(&oj, "gravity", op.gravity, 3, z3);
-                op.drag = std::max(0.0, fb_pj_num(&oj, "drag", 0.0));
-            } else if (nm == "alphafade") {
-                op.kind = ParticleOp::AlphaFade;
-                op.fade_in = std::clamp(fb_pj_num(&oj, "fadeintime", 0.5), 0.0, 1.0);
-                op.fade_out = std::clamp(fb_pj_num(&oj, "fadeouttime", 0.5), 0.0, 1.0);
-            } else if (nm == "sizechange" || nm == "alphachange") {
-                op.kind = nm == "sizechange" ? ParticleOp::SizeChange : ParticleOp::AlphaChange;
-                op.t0 = fb_pj_num(&oj, "starttime", 0.0);
-                op.t1 = fb_pj_num(&oj, "endtime", 1.0);
-                op.start = fb_pj_num(&oj, "startvalue", 1.0);
-                op.end = fb_pj_num(&oj, "endvalue", 0.0);
-            } else if (nm == "colorchange") {
-                op.kind = ParticleOp::ColorChange;
-                op.t0 = fb_pj_num(&oj, "starttime", 0.0);
-                op.t1 = fb_pj_num(&oj, "endtime", 1.0);
-                double one[3] = {1, 1, 1};
-                fb_pj_vec(&oj, "startvalue", op.start3, 3, one);
-                fb_pj_vec(&oj, "endvalue", op.end3, 3, one);
-            } else if (nm == "oscillatealpha" || nm == "oscillatesize" || nm == "oscillateposition") {
-                op.kind = nm == "oscillatealpha"   ? ParticleOp::OscillateAlpha
-                          : nm == "oscillatesize"  ? ParticleOp::OscillateSize
-                                                   : ParticleOp::OscillatePlace;
-                double f0 = fb_pj_num(&oj, "frequencymin", 0.0), f1 = fb_pj_num(&oj, "frequencymax", 10.0);
-                if (f1 < f0) std::swap(f0, f1);
-                double s0 = fb_pj_num(&oj, "scalemin", 0.0), s1 = fb_pj_num(&oj, "scalemax", 1.0);
-                if (s1 < s0) std::swap(s0, s1);
-                double p0 = fb_pj_num(&oj, "phasemin", 0.0), p1 = fb_pj_num(&oj, "phasemax", 6.28318530717958647692);
-                if (p1 < p0) std::swap(p0, p1);
-                op.frequency[0] = f0;
-                op.frequency[1] = f1;
-                op.osc_scale[0] = s0;
-                op.osc_scale[1] = s1;
-                op.phase[0] = p0;
-                op.phase[1] = p1;
-                double mfill[3] = {1.0, 1.0, 0.0};
-                fb_pj_vec(&oj, "mask", op.mask, 3, mfill);
-                auto bnd = [&](const char *k, double fill) {
-                    return std::clamp(fb_pj_num(&oj, k, fill), 0.0, 1.0);
-                };
-                op.blend[0] = bnd("blendinstart", 0.0);
-                op.blend[1] = bnd("blendinend", 0.0);
-                op.blend[2] = bnd("blendoutstart", 1.0);
-                op.blend[3] = bnd("blendoutend", 1.0);
-            } else if (nm == "turbulence") {
-                op.kind = ParticleOp::Turbulence;
-                op.turb_scale = fb_pj_num(&oj, "scale", 0.01);
-                op.turb_timescale = std::clamp(fb_pj_num(&oj, "timescale", 1.0), 0.001, 1000.0);
-                double lo = fb_pj_num(&oj, "speedmin", 500.0), hi = std::max(lo, fb_pj_num(&oj, "speedmax", 1000.0));
-                op.turb_speed[0] = lo;
-                op.turb_speed[1] = hi;
-                double p0 = fb_pj_num(&oj, "phasemin", 0.0), p1 = fb_pj_num(&oj, "phasemax", 0.1);
-                if (p1 < p0) std::swap(p0, p1);
-                op.turb_phase[0] = p0;
-                op.turb_phase[1] = p1;
-                double mfill[3] = {1.0, 1.0, 0.0};
-                fb_pj_vec(&oj, "mask", op.mask, 3, mfill);
-                auto bnd = [&](const char *k, double fill) {
-                    return std::clamp(fb_pj_num(&oj, k, fill), 0.0, 1.0);
-                };
-                op.blend[0] = bnd("blendinstart", 0.0);
-                op.blend[1] = bnd("blendinend", 0.0);
-                op.blend[2] = bnd("blendoutstart", 1.0);
-                op.blend[3] = bnd("blendoutend", 1.0);
-            } else if (nm == "controlpointattract") {
-                op.kind = ParticleOp::ControlPointAttract;
-                double cp = fb_pj_num(&oj, "controlpoint", 0.0);
-                if (!std::isfinite(cp) || cp != std::floor(cp) || cp < 0.0 || cp >= 8.0)
-                    return refuse("controlpointattract needs a control point 0..7");
-                int ci = (int)cp;
-                if (ps->controls[(size_t)ci].unknown) return refuse("control point flags unsupported");
-                if (fb_pj_num(&oj, "flags", 0.0) != 0.0) return refuse("controlpointattract flags unsupported");
-                op.control = ci;
-                double z3[3] = {0, 0, 0};
-                fb_pj_vec(&oj, "origin", op.attract_origin, 3, z3);
-                op.attract_scale = fb_pj_num(&oj, "scale", 0.0);
-                op.attract_threshold = std::max(0.0, fb_pj_num(&oj, "threshold", 128.0));
-                auto bnd = [&](const char *k, double fill) {
-                    return std::clamp(fb_pj_num(&oj, k, fill), 0.0, 1.0);
-                };
-                op.blend[0] = bnd("blendinstart", 0.0);
-                op.blend[1] = bnd("blendinend", 0.0);
-                op.blend[2] = bnd("blendoutstart", 1.0);
-                op.blend[3] = bnd("blendoutend", 1.0);
-            } else {
-                return refuse("particle operator '" + nm + "' unsupported");
-            }
-            ps->ops.push_back(op);
-        }
-    }
-    std::string matfile;
-    if (root.get("material")) fb_json_str(root.get("material"), matfile);
-    if (matfile.empty()) return refuse("no particle material");
-    std::vector<uint8_t> mb;
-    std::string me;
-    if (!fb_vfs_read(vfs, matfile, mb, me)) return refuse(me);
-    Json mat;
-    std::string mjerr;
-    if (!fb_parse_json(mb.data(), mb.size(), mat, mjerr) || mat.type != Json::Obj)
-        return refuse("particle material is not valid JSON");
-    const Json *passes = mat.get("passes");
-    if (!passes || passes->type != Json::Arr || passes->a.empty() || passes->a[0].type != Json::Obj)
-        return refuse("particle material has no pass");
-    const Json &p0 = passes->a[0];
-    std::string shader;
-    if (p0.get("shader")) fb_json_str(p0.get("shader"), shader);
-    if (!shader.empty() && shader != "genericparticle")
-        return refuse("particle shader '" + shader + "' unsupported");
-    if (const Json *combos = p0.get("combos"); combos && combos->type == Json::Obj) {
-        for (const auto &kv : combos->o) {
-            double cv = 0.0;
-            if (fb_json_num(&kv.second, cv) && cv != 0.0)
-                return refuse("particle shader combo '" + kv.first + "' unsupported");
-        }
-    }
-    std::string blending = "translucent";
-    if (p0.get("blending")) fb_json_str(p0.get("blending"), blending);
-    if (blending == "translucent" || blending.empty()) {
-        ps->additive = false;
-    } else if (blending == "additive") {
-        ps->additive = true;
-    } else if (blending == "normal" || blending == "disabled" || blending == "opaque") {
-        ps->additive = false;
-        ps->opaque = true;
-    } else {
-        return refuse("particle blending '" + blending + "' unsupported");
-    }
-    if (const Json *cs = p0.get("constantshadervalues"); cs && cs->type == Json::Obj) {
-        for (const auto &kv : cs->o) {
-            if (kv.first == "ui_editor_properties_overbright") {
-                double ob = 1.0;
-                if (fb_json_num(&kv.second, ob) && std::isfinite(ob)) ps->overbright = std::clamp(ob, 0.0, 100.0);
-            } else {
-                return refuse("particle material constant '" + kv.first + "' unsupported");
-            }
-        }
-    }
-    std::string tex_raw;
-    const Json *textures = p0.get("textures");
-    if (textures && textures->type == Json::Arr && !textures->a.empty()) {
-        const Json *t0 = fb_dyn_value(&textures->a[0]);
-        if (t0 && t0->type == Json::Str) tex_raw = t0->s;
-    }
-    if (tex_raw.empty() || tex_raw.rfind("_rt_", 0) == 0) return refuse("particle material needs one texture");
-    std::string terr;
-    ps->tex = fb_load_texture(cache, tex_raw, matfile, terr);
-    if (!ps->tex) return refuse(terr);
-    if (!ps->tex->frames.empty()) {
-        const TexFrame &f0 = ps->tex->frames[0];
-        for (const TexFrame &f : ps->tex->frames) {
-            if (std::fabs(f.ax - f0.ax) > 1e-6 || std::fabs(f.ay - f0.ay) > 1e-6 || std::fabs(f.bx - f0.bx) > 1e-6 ||
-                std::fabs(f.by - f0.by) > 1e-6)
-                return refuse("animated particle sprites need equal frame sizes");
-        }
-    }
-    /* Layer-level instanceoverride scales the system's base values (factors 0..100; colorn is
-     * 0..1 rgb, older color is 0..255 rgb; scripted/animated entries are left for later). */
-    if (const Json *ov = obj ? obj->get("instanceoverride") : nullptr; ov && ov->type == Json::Obj) {
-        const bool has_colorn = ov->get("colorn") != nullptr;
-        for (const auto &kv : ov->o) {
-            const std::string &k = kv.first;
-            const Json &v = kv.second;
-            if (k == "id") continue;
-            if (v.type == Json::Obj && (v.get("script") || v.get("animation"))) continue;
-            if (k == "color" && has_colorn) continue;
-            auto factor = [&](double &f) {
-                if (!fb_json_num(&v, f) || !std::isfinite(f) || f < 0.0 || f > 100.0) {
-                    diag.add("%s: particle layer skipped (override '%s' out of range)", label.c_str(), k.c_str());
-                    return false;
-                }
-                return true;
-            };
-            if (k == "count") {
-                double f = 0;
-                if (!factor(f)) return false;
-                ps->max = (int)std::clamp((double)ps->max * f, 0.0, 2000.0);
-            } else if (k == "rate") {
-                double f = 0;
-                if (!factor(f)) return false;
-                for (ParticleEmitter &em : ps->emitters) em.rate *= f;
-            } else if (k == "lifetime" || k == "size" || k == "alpha") {
-                double f = 0;
-                if (!factor(f)) return false;
-                ParticleRange &r = k == "lifetime" ? ps->spawn.life : (k == "size" ? ps->spawn.size : ps->spawn.alpha);
-                r.lo *= f;
-                r.hi *= f;
-            } else if (k == "speed") {
-                double f = 0;
-                if (!factor(f)) return false;
-                for (int a = 0; a < 3; a++) {
-                    ps->spawn.velocity.lo[a] *= f;
-                    ps->spawn.velocity.hi[a] *= f;
-                }
-                for (ParticleEmitter &em : ps->emitters) {
-                    em.speed_min *= f;
-                    em.speed_max *= f;
-                }
-            } else if (k == "colorn" || k == "color") {
-                const double div = k == "color" ? 255.0 : 1.0;
-                double t[3] = {1, 1, 1};
-                double s = 0;
-                if (fb_json_num(&v, s) && std::isfinite(s)) {
-                    for (int c = 0; c < 3; c++) t[c] = s;
-                } else {
-                    double got3[3] = {1, 1, 1};
-                    int n = fb_json_vec(&v, got3, 3);
-                    if (n > 0)
-                        for (int c = 0; c < 3; c++) t[c] = c < n ? got3[c] : got3[0];
-                }
-                for (int c = 0; c < 3; c++) {
-                    double tint = std::clamp(t[c] / div, 0.0, 10.0);
-                    ps->spawn.color.lo[c] = std::clamp(ps->spawn.color.lo[c] * tint, 0.0, 1.0);
-                    ps->spawn.color.hi[c] = std::clamp(ps->spawn.color.hi[c] * tint, 0.0, 1.0);
-                }
-            } else {
-                diag.add("%s: particle layer skipped (unsupported override '%s')", label.c_str(), k.c_str());
-                return false;
-            }
-        }
-        if (ps->spawn.life.lo < 0.001 || ps->spawn.life.hi < 0.001) {
-            diag.add("%s: particle layer skipped (override leaves no lifetime)", label.c_str());
-            return false;
-        }
-        ps->spawn.life.lo = std::clamp(ps->spawn.life.lo, 0.001, 600.0);
-        ps->spawn.life.hi = std::clamp(ps->spawn.life.hi, 0.001, 600.0);
-    }
-    out = ps;
-    return true;
-}
-
-static bool fb_p_spawn_one(ParticleSystem &ps, int ei) {
-    int slot = -1;
-    for (int i = 0; i < (int)ps.parts.size(); i++) {
-        if (!ps.parts[(size_t)i].alive) {
-            slot = i;
-            break;
-        }
-    }
-    if (slot < 0) return false;
-    const ParticleEmitter &em = ps.emitters[(size_t)ei];
-    ParticleAlive pt;
-    pt.alive = true;
-    if (em.shape == 0) {
-        double r1 = fb_prange(ps.rng, em.min[0], em.max[0], 1.0);
-        double r2 = fb_prange(ps.rng, em.min[1], em.max[1], 1.0);
-        if (fb_prng(ps.rng) < 0.5) r1 = -r1;
-        if (fb_prng(ps.rng) < 0.5) r2 = -r2;
-        pt.px = em.origin[0] + r1 * em.directions[0];
-        pt.py = em.origin[1] + r2 * em.directions[1];
-    } else {
-        double ang = fb_prng(ps.rng) * 6.28318530717958647692;
-        double rad = fb_prange(ps.rng, em.min[0], em.max[0], 1.0);
-        pt.px = em.origin[0] + std::cos(ang) * rad * em.directions[0];
-        pt.py = em.origin[1] + std::sin(ang) * rad * em.directions[1];
-        if (em.speed_max > 0.0) {
-            double sp = fb_prange(ps.rng, em.speed_min, em.speed_max, 1.0);
-            pt.vx += std::cos(ang) * sp;
-            pt.vy += std::sin(ang) * sp;
-        }
-    }
-    pt.vx += fb_prange(ps.rng, ps.spawn.velocity.lo[0], ps.spawn.velocity.hi[0], ps.spawn.velocity.exponent);
-    pt.vy += fb_prange(ps.rng, ps.spawn.velocity.lo[1], ps.spawn.velocity.hi[1], ps.spawn.velocity.exponent);
-    if (ps.spawn.has_turbulent) {
-        const ParticleSpawn &sp = ps.spawn;
-        double phase = fb_prange(ps.rng, sp.turb_phase[0], sp.turb_phase[1], 1.0);
-        double speed = fb_prange(ps.rng, sp.turb_speed[0], sp.turb_speed[1], 1.0);
-        double at = ps.sim_clock * sp.turb_timescale + phase;
-        double swing = fb_noise3(ps.noise_seed, at, 0.5, 0.5);
-        double turn = sp.turb_offset + sp.turb_scale * 3.14159265358979323846 * swing;
-        double x = sp.turb_forward[0], y = sp.turb_forward[1], z = sp.turb_forward[2];
-        double len = std::sqrt(x * x + y * y + z * z);
-        if (len >= 1e-6) {
-            double cs = std::cos(turn), sn = std::sin(turn);
-            pt.vx += (x * cs - y * sn) / len * speed;
-            pt.vy += (x * sn + y * cs) / len * speed;
-        }
-    }
-    pt.life = std::clamp(fb_prange(ps.rng, ps.spawn.life.lo, ps.spawn.life.hi, ps.spawn.life.exponent), 0.001, 600.0);
-    pt.age = 0.0;
-    pt.size = std::max(0.0, fb_prange(ps.rng, ps.spawn.size.lo, ps.spawn.size.hi, ps.spawn.size.exponent));
-    pt.alpha = std::clamp(fb_prange(ps.rng, ps.spawn.alpha.lo, ps.spawn.alpha.hi, ps.spawn.alpha.exponent), 0.0, 1.0);
-    pt.r = std::clamp(fb_prange(ps.rng, ps.spawn.color.lo[0], ps.spawn.color.hi[0], ps.spawn.color.exponent), 0.0, 1.0);
-    pt.g = std::clamp(fb_prange(ps.rng, ps.spawn.color.lo[1], ps.spawn.color.hi[1], ps.spawn.color.exponent), 0.0, 1.0);
-    pt.b = std::clamp(fb_prange(ps.rng, ps.spawn.color.lo[2], ps.spawn.color.hi[2], ps.spawn.color.exponent), 0.0, 1.0);
-    pt.rot = fb_prange(ps.rng, ps.spawn.rotation.lo, ps.spawn.rotation.hi, ps.spawn.rotation.exponent);
-    pt.spin = fb_prange(ps.rng, ps.spawn.spin.lo, ps.spawn.spin.hi, ps.spawn.spin.exponent);
-    if (ps.tex && !ps.tex->frames.empty())
-        pt.rand_frame = (int)(fb_prng(ps.rng) * (double)ps.tex->frames.size()) % (int)ps.tex->frames.size();
-    pt.seed = ps.rng;
-    if (ps.renderer_kind == 2) {
-        pt.hist_count = 1;
-        pt.hist[0].x = pt.px;
-        pt.hist[0].y = pt.py;
-        pt.hist[0].t = 0.0;
-    }
-    ps.parts[(size_t)slot] = pt;
-    return true;
-}
-
-/* Splitmix64 hash pick (0..1) used by oscillators and turbulence picks. */
-static double fb_phash(uint64_t seed, uint64_t which) {
-    uint64_t z = seed ^ (which * 0x9E3779B97F4A7C15ull);
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-    z ^= z >> 31;
-    return (double)(z >> 40) / (double)(1ull << 24);
-}
-
-static double fb_prange_hash(uint64_t seed, uint64_t which, double lo, double hi) {
-    if (hi < lo) std::swap(lo, hi);
-    return lo + (hi - lo) * fb_phash(seed, which);
-}
-
-static double fb_pfade(double t, const double blend[4]);
-
-static void fb_p_reset(ParticleSystem &ps) {
-    ps.started = false;
-    ps.burst_done = false;
-    ps.rng = 0x243f6a8885a308d3ull;
-    ps.sim_time = 0.0;
-    ps.sim_clock = 0.0;
-    ps.parts.assign((size_t)std::max(0, ps.max), ParticleAlive{});
-    ps.emit_acc.assign(ps.emitters.size(), 0.0);
-}
-
-static void fb_p_step(ParticleSystem &ps, double dt) {
-    if (!ps.burst_done) {
-        for (size_t e = 0; e < ps.emitters.size(); e++) {
-            for (int k = 0; k < ps.emitters[e].burst; k++) {
-                if (!fb_p_spawn_one(ps, (int)e)) break;
-            }
-        }
-        ps.burst_done = true;
-    }
-    if (dt > 0.0) {
-        for (size_t e = 0; e < ps.emitters.size(); e++) {
-            const double rate = ps.emitters[e].rate;
-            if (rate <= 0.0) continue;
-            ps.emit_acc[e] += rate * dt;
-            int guard = 0;
-            while (ps.emit_acc[e] >= 1.0 && guard < 256) {
-                ps.emit_acc[e] -= 1.0;
-                guard++;
-                if (!fb_p_spawn_one(ps, (int)e)) break;
-            }
-            if (ps.emit_acc[e] >= 1.0) ps.emit_acc[e] = 0.0;
-        }
-        bool has_movement = false;
-        for (const ParticleOp &op : ps.ops)
-            if (op.kind == ParticleOp::Movement) has_movement = true;
-        for (ParticleAlive &pt : ps.parts) {
-            if (!pt.alive) continue;
-            pt.age += dt;
-            if (pt.age >= pt.life) {
-                pt.alive = false;
-                continue;
-            }
-            const double u = pt.life > 0.0 ? std::clamp(pt.age / pt.life, 0.0, 1.0) : 0.0;
-            for (size_t oi = 0; oi < ps.ops.size(); oi++) {
-                const ParticleOp &op = ps.ops[oi];
-                if (op.kind == ParticleOp::Movement) {
-                    pt.vx += op.gravity[0] * dt;
-                    pt.vy += op.gravity[1] * dt;
-                    if (op.drag > 0.0) {
-                        const double damp = std::exp(-op.drag * dt);
-                        pt.vx *= damp;
-                        pt.vy *= damp;
-                    }
-                    pt.px += pt.vx * dt;
-                    pt.py += pt.vy * dt;
-                } else if (op.kind == ParticleOp::ControlPointAttract) {
-                    /* M3.2f: pull toward control point + origin when within threshold. */
-                    const ParticleControl &ctl = ps.controls[(size_t)std::clamp(op.control, 0, 7)];
-                    const double tx = ctl.offset[0] + op.attract_origin[0] - pt.px;
-                    const double ty = ctl.offset[1] + op.attract_origin[1] - pt.py;
-                    const double tz = ctl.offset[2] + op.attract_origin[2];
-                    const double dist = std::sqrt(tx * tx + ty * ty + tz * tz);
-                    if (dist > 1e-3 && dist < op.attract_threshold) {
-                        const double pull = op.attract_scale * fb_pfade(u, op.blend) * dt / dist;
-                        pt.vx += tx * pull;
-                        pt.vy += ty * pull;
-                    }
-                } else if (op.kind == ParticleOp::Turbulence) {
-                    /* M3.2f: noise field pushes velocity each step (same per-particle picks). */
-                    const double phase = fb_prange_hash(pt.seed, (uint64_t)oi * 8ull + 0ull, op.turb_phase[0], op.turb_phase[1]);
-                    const double speed = fb_prange_hash(pt.seed, (uint64_t)oi * 8ull + 1ull, op.turb_speed[0], op.turb_speed[1]);
-                    const double along = ps.sim_clock * op.turb_timescale + phase;
-                    double push[3] = {0, 0, 0};
-                    fb_noise_field(ps.noise_seed, pt.px * op.turb_scale, pt.py * op.turb_scale, along, push);
-                    const double strength = speed * fb_pfade(u, op.blend) * dt;
-                    pt.vx += push[0] * op.mask[0] * strength;
-                    pt.vy += push[1] * op.mask[1] * strength;
-                }
-            }
-            if (!has_movement) {
-                pt.px += pt.vx * dt;
-                pt.py += pt.vy * dt;
-            }
-            if (ps.renderer_kind == 2) {
-                /* ropetrail: keep up to 32 position samples spanning ~trail_length seconds. */
-                if (pt.hist_count == 0) {
-                    pt.hist[0].x = pt.px;
-                    pt.hist[0].y = pt.py;
-                    pt.hist[0].t = 0.0;
-                    pt.hist_count = 1;
-                }
-                const double interval = ps.trail_length > 1e-6 ? std::max(1.0 / 60.0, ps.trail_length / 31.0) : 1e9;
-                const double last_t = pt.hist[pt.hist_count - 1].t;
-                if (pt.age - last_t >= interval - 1e-9) {
-                    if (pt.hist_count >= 32) {
-                        memmove(pt.hist, pt.hist + 1, 31 * sizeof(ParticleHistSample));
-                        pt.hist_count = 31;
-                    }
-                    pt.hist[pt.hist_count].x = pt.px;
-                    pt.hist[pt.hist_count].y = pt.py;
-                    pt.hist[pt.hist_count].t = pt.age;
-                    pt.hist_count++;
-                }
-            }
-        }
-        ps.sim_clock += dt;
-    }
-}
-
-/* Advances the deterministic simulation to scene time `target` (seconds). Steps are 1/60 s;
- * time going backwards resets and replays. */
-static void fb_p_advance_to(ParticleSystem &ps, double target) {
-    if (!std::isfinite(target) || target < 0.0) target = 0.0;
-    const double step = 1.0 / 60.0;
-    if (!ps.started || target < ps.sim_time - 1e-9) {
-        fb_p_reset(ps);
-        int warm = (int)std::ceil(ps.warmup / step);
-        for (int i = 0; i < warm; i++) fb_p_step(ps, step);
-        ps.started = true;
-        ps.sim_time = 0.0;
-    }
-    double todo = target - ps.sim_time;
-    if (todo <= 1e-9) return;
-    /* ponytail: a jump longer than 4 s resyncs with 2 s of history instead of replaying it. */
-    if (todo > 4.0) {
-        fb_p_reset(ps);
-        int warm = (int)std::ceil(ps.warmup / step);
-        for (int i = 0; i < warm; i++) fb_p_step(ps, step);
-        ps.started = true;
-        ps.sim_time = target - 2.0;
-        todo = 2.0;
-    }
-    int steps = std::clamp((int)std::ceil(todo / step), 1, 480);
-    const double dt = todo / steps;
-    for (int i = 0; i < steps; i++) fb_p_step(ps, dt);
-    ps.sim_time = target;
-}
-
-struct ParticleLook {
-    double size = 1.0, len = 1.0, alpha = 1.0, r = 1.0, g = 1.0, b = 1.0, rot = 0.0;
-    double dx = 0.0, dy = 0.0; /* M3.2e oscillateposition displacement (layer units) */
-    int frame = 0;
-};
-
-/* M3.2e: deterministic per-particle oscillator blend envelope. */
-static double fb_pfade(double t, const double blend[4]) {
-    auto rise = [&](double from, double to) {
-        if (to - from < 1e-6) return t >= from ? 1.0 : 0.0;
-        return std::clamp((t - from) / (to - from), 0.0, 1.0);
-    };
-    double out = blend[2] >= 1.0 ? 1.0 : 1.0 - rise(blend[2], blend[3]);
-    return rise(blend[0], blend[1]) * out;
-}
-
-static void fb_p_look(const ParticleSystem &ps, const ParticleAlive &pt, ParticleLook &out) {
-    const double u = pt.life > 0.0 ? std::clamp(pt.age / pt.life, 0.0, 1.0) : 0.0;
-    out.size = pt.size;
-    out.len = pt.size;
-    out.alpha = pt.alpha;
-    out.r = pt.r;
-    out.g = pt.g;
-    out.b = pt.b;
-    out.rot = pt.rot + pt.spin * pt.age;
-    out.dx = 0.0;
-    out.dy = 0.0;
-    constexpr double kTau = 6.28318530717958647692;
-    for (size_t oi = 0; oi < ps.ops.size(); oi++) {
-        const ParticleOp &op = ps.ops[oi];
-        auto pick = [&](const double *range, uint64_t which) {
-            return range[0] + (range[1] - range[0]) * fb_phash(pt.seed, (uint64_t)oi * 8ull + which);
-        };
-        switch (op.kind) {
-        case ParticleOp::AlphaFade: {
-            double fi = op.fade_in > 0.0 ? std::min(1.0, u / op.fade_in) : 1.0;
-            double fo = op.fade_out > 0.0 ? std::min(1.0, (1.0 - u) / op.fade_out) : 1.0;
-            out.alpha *= fi * fo;
-            break;
-        }
-        case ParticleOp::SizeChange: {
-            double t = op.t1 > op.t0 ? std::clamp((u - op.t0) / (op.t1 - op.t0), 0.0, 1.0)
-                                     : (u >= op.t0 ? 1.0 : 0.0);
-            out.size *= op.start + (op.end - op.start) * t;
-            break;
-        }
-        case ParticleOp::AlphaChange: {
-            double t = op.t1 > op.t0 ? std::clamp((u - op.t0) / (op.t1 - op.t0), 0.0, 1.0)
-                                     : (u >= op.t0 ? 1.0 : 0.0);
-            out.alpha *= op.start + (op.end - op.start) * t;
-            break;
-        }
-        case ParticleOp::ColorChange: {
-            double t = op.t1 > op.t0 ? std::clamp((u - op.t0) / (op.t1 - op.t0), 0.0, 1.0)
-                                     : (u >= op.t0 ? 1.0 : 0.0);
-            out.r *= op.start3[0] + (op.end3[0] - op.start3[0]) * t;
-            out.g *= op.start3[1] + (op.end3[1] - op.start3[1]) * t;
-            out.b *= op.start3[2] + (op.end3[2] - op.start3[2]) * t;
-            break;
-        }
-        case ParticleOp::OscillateAlpha:
-        case ParticleOp::OscillateSize: {
-            /* frequency and phase picked per particle; value swings between the scale bounds,
-             * then blends from 1 toward that value over the blend envelope. */
-            double freq = pick(op.frequency, 0);
-            double phase = pick(op.phase, 1);
-            double sw = std::sin(kTau * freq * u + phase);
-            double val = op.osc_scale[0] + (op.osc_scale[1] - op.osc_scale[0]) * (0.5 + 0.5 * sw);
-            double weight = fb_pfade(u, op.blend);
-            val = 1.0 + (val - 1.0) * weight;
-            if (op.kind == ParticleOp::OscillateAlpha) out.alpha *= val;
-            else out.size *= val;
-            break;
-        }
-        case ParticleOp::OscillatePlace: {
-            /* displacement = mask * reach * (swing(u)*fade(u) - swing(0)*fade(0)) per axis;
-             * everything random is picked per particle (reach = scale pick slot 6). */
-            double reach = pick(op.osc_scale, 6);
-            for (int axis = 0; axis < 2; axis++) {
-                uint64_t which = (uint64_t)(2 * axis);
-                double freq = pick(op.frequency, which);
-                double phase = pick(op.phase, which + 1);
-                auto offset = [&](double tt) {
-                    return op.mask[axis] * reach * std::sin(kTau * freq * tt + phase) * fb_pfade(tt, op.blend);
-                };
-                double delta = offset(u) - offset(0.0);
-                if (axis == 0) out.dx += delta;
-                else out.dy += delta;
-            }
-            break;
-        }
-        default: break;
-        }
-    }
-    out.alpha = std::clamp(out.alpha, 0.0, 1.0);
-    out.r = std::clamp(out.r * ps.overbright, 0.0, 1.0);
-    out.g = std::clamp(out.g * ps.overbright, 0.0, 1.0);
-    out.b = std::clamp(out.b * ps.overbright, 0.0, 1.0);
-    /* M3.2g spritetrail: stretch along the velocity by length*speed, clamped to
-     * [minlength, maxlength] * particle size; the quad's local +v axis follows motion. */
-    out.len = out.size;
-    if (ps.renderer_kind == 1 && out.size > 0.0) {
-        const double speed = std::hypot(pt.vx, pt.vy);
-        if (speed > 1e-9) {
-            out.rot = std::atan2(-pt.vx, pt.vy);
-            const double lo = ps.trail_min * out.size;
-            const double hi = std::max(lo, ps.trail_max * out.size);
-            out.len = std::clamp(speed * ps.trail_length, lo, hi);
-        }
-    }
-    out.frame = 0;
-    if (ps.tex && !ps.tex->frames.empty()) {
-        int n = (int)ps.tex->frames.size();
-        if (ps.animation_random) {
-            out.frame = std::clamp(pt.rand_frame, 0, n - 1);
-        } else {
-            int f = (int)std::floor(u * ps.sequence_mult * (double)n);
-            out.frame = ((f % n) + n) % n;
-        }
-    }
-}
-
-/* ---------------- M3.2a text layers (Win32 GDI raster -> RGBA texture) ---------------- */
-
-/* Text is rasterized at 4x the scene-unit size (point size is treated as scene units, so a
- * 10-unit glyph gets a 40 px bitmap) and the layer's quad uses the 1x logical size. */
-constexpr double kTextSupersample = 4.0;
-
-static std::wstring fb_utf16(const std::string &s) {
-    if (s.empty()) return std::wstring();
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
-    if (n <= 0) return std::wstring();
-    std::wstring w((size_t)n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], n);
-    return w;
-}
-
-/* Rasterizes UTF-8 text into a white RGBA bitmap whose alpha is glyph coverage. Text is
- * drawn black on white into a top-down 32-bit DIB with grayscale antialiasing, then
- * alpha = 255 - luminance. `font` is a VFS font file (fonts/*.ttf/.otf, registered privately
- * with AddFontMemResourceEx) or a system face name. `alignment` left|center|right aligns
- * lines horizontally. point size is treated as pixel height (clamped 4..512). */
-static bool fb_raster_text(const std::string &text, const std::string &font, double pointsize,
-                           const std::string &alignment, const Vfs &vfs, Texture &out, std::string &err) {
-    std::wstring wtext = fb_utf16(text);
-    if (wtext.empty()) wtext = L" ";
-    HDC dc = CreateCompatibleDC(nullptr);
-    if (!dc) {
-        err = "CreateCompatibleDC failed";
-        return false;
-    }
-    HANDLE font_res = nullptr;
-    std::string face = font.empty() ? "Segoe UI" : font;
-    bool is_file = face.find('/') != std::string::npos || face.find('\\') != std::string::npos;
-    std::string low = face;
-    for (char &ch : low) ch = (char)std::tolower((unsigned char)ch);
-    if (low.size() > 4 && (low.substr(low.size() - 4) == ".ttf" || low.substr(low.size() - 4) == ".otf"))
-        is_file = true;
-    if (is_file) {
-        std::vector<uint8_t> fbytes;
-        std::string ferr;
-        if (fb_vfs_read(vfs, face, fbytes, ferr) && !fbytes.empty() && fbytes.size() < 64u * 1024 * 1024) {
-            DWORD num = 0;
-            font_res = AddFontMemResourceEx(fbytes.data(), (DWORD)fbytes.size(), nullptr, &num);
-        }
-        size_t sl = face.find_last_of("/\\");
-        face = sl != std::string::npos ? face.substr(sl + 1) : face;
-        size_t dot = face.find_last_of('.');
-        if (dot != std::string::npos) face = face.substr(0, dot);
-    }
-    const int px = (int)std::lround(std::clamp(pointsize <= 0.0 ? 32.0 : pointsize, 4.0, 512.0) * kTextSupersample);
-    std::wstring wface = fb_utf16(face);
-    HFONT font_h = CreateFontW(-px, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                               CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
-                               wface.empty() ? L"Segoe UI" : wface.c_str());
-    if (!font_h) {
-        DeleteDC(dc);
-        if (font_res) RemoveFontMemResourceEx(font_res);
-        err = "CreateFontW failed";
-        return false;
-    }
-    HGDIOBJ old_font = SelectObject(dc, font_h);
-    std::vector<std::wstring> lines;
-    size_t start = 0;
-    for (size_t i = 0; i <= wtext.size(); i++) {
-        if (i == wtext.size() || wtext[i] == L'\n') {
-            size_t e = i;
-            if (e > start && wtext[e - 1] == L'\r') e--;
-            lines.push_back(wtext.substr(start, e - start));
-            start = i + 1;
-        }
-    }
-    if (lines.empty()) lines.push_back(L" ");
-    TEXTMETRICW tm;
-    GetTextMetricsW(dc, &tm);
-    int line_h = (int)tm.tmHeight + (int)tm.tmExternalLeading;
-    if (line_h <= 0) line_h = px + 2;
-    int max_w = 1;
-    std::vector<int> line_w;
-    for (const auto &ln : lines) {
-        SIZE sz = {0, 0};
-        if (!ln.empty()) GetTextExtentPoint32W(dc, ln.c_str(), (int)ln.size(), &sz);
-        line_w.push_back((int)sz.cx);
-        max_w = std::max(max_w, (int)sz.cx);
-    }
-    const int pad = 2;
-    int bw = max_w + pad * 2, bh = line_h * (int)lines.size() + pad * 2;
-    if (bw > 8192 || bh > 8192) {
-        SelectObject(dc, old_font);
-        DeleteObject(font_h);
-        DeleteDC(dc);
-        if (font_res) RemoveFontMemResourceEx(font_res);
-        err = "text bitmap too large";
-        return false;
-    }
-    BITMAPINFO bi = {};
-    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth = bw;
-    bi.bmiHeader.biHeight = -bh;
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = BI_RGB;
-    void *bits = nullptr;
-    HDC memdc = CreateCompatibleDC(dc);
-    HBITMAP bmp = CreateDIBSection(memdc ? memdc : dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (!memdc || !bmp || !bits) {
-        if (bmp) DeleteObject(bmp);
-        if (memdc) DeleteDC(memdc);
-        SelectObject(dc, old_font);
-        DeleteObject(font_h);
-        DeleteDC(dc);
-        if (font_res) RemoveFontMemResourceEx(font_res);
-        err = "CreateDIBSection failed";
-        return false;
-    }
-    HGDIOBJ old_bmp = SelectObject(memdc, bmp);
-    memset(bits, 0xFF, (size_t)bw * (size_t)bh * 4);
-    SelectObject(memdc, font_h);
-    SetBkMode(memdc, TRANSPARENT);
-    SetTextColor(memdc, RGB(0, 0, 0));
-    std::string al = alignment;
-    for (char &ch : al) ch = (char)std::tolower((unsigned char)ch);
-    int align_mode = 1; /* center */
-    if (al == "left") align_mode = 0;
-    else if (al == "right") align_mode = 2;
-    for (size_t i = 0; i < lines.size(); i++) {
-        int lw = line_w[i];
-        int x = pad;
-        if (align_mode == 1) x = pad + (max_w - lw) / 2;
-        else if (align_mode == 2) x = pad + (max_w - lw);
-        int y = pad + (int)i * line_h;
-        RECT rc = {x, y, bw - pad, y + line_h};
-        DrawTextW(memdc, lines[i].c_str(), (int)lines[i].size(), &rc, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
-    }
-    GdiFlush();
-    out.w = bw;
-    out.h = bh;
-    out.nearest = false;
-    out.extra.clear();
-    out.frames.clear();
-    out.rgba.assign((size_t)bw * (size_t)bh * 4, 0);
-    const uint8_t *src = (const uint8_t *)bits;
-    for (size_t i = 0; i < (size_t)bw * (size_t)bh; i++) {
-        unsigned lum = (src[i * 4 + 0] * 77u + src[i * 4 + 1] * 150u + src[i * 4 + 2] * 29u) >> 8;
-        unsigned a = 255u - std::min(255u, lum);
-        out.rgba[i * 4 + 0] = 255;
-        out.rgba[i * 4 + 1] = 255;
-        out.rgba[i * 4 + 2] = 255;
-        out.rgba[i * 4 + 3] = (uint8_t)a;
-    }
-    SelectObject(memdc, old_bmp);
-    DeleteObject(bmp);
-    DeleteDC(memdc);
-    SelectObject(dc, old_font);
-    DeleteObject(font_h);
-    DeleteDC(dc);
-    if (font_res) RemoveFontMemResourceEx(font_res);
-    return true;
-}
 
 /* ---------------- M3.2h minimal SceneScript (JS subset) runtime ----------------
  * Clean-room tiny interpreter for the common `export function update(value) { ... }` form:
@@ -3993,6 +2408,1676 @@ static void fb_eval_scripts(const Layer &base, Layer &out, double t) {
     }
 }
 
+static std::shared_ptr<Texture> fb_load_texture(TexCache &cache, const std::string &raw,
+                                                const std::string &material_path, std::string &err) {
+    std::vector<std::string> cands;
+    auto addc = [&](const std::string &s) {
+        std::string n;
+        if (fb_normalize_rel(s, n) && std::find(cands.begin(), cands.end(), n) == cands.end()) cands.push_back(n);
+    };
+    addc(raw);
+    addc(raw + ".tex");
+    size_t ms = material_path.find_last_of('/');
+    if (ms != std::string::npos) addc(material_path.substr(0, ms + 1) + raw);
+    std::string base = raw;
+    size_t s2 = base.find_last_of("/\\");
+    if (s2 != std::string::npos) base = base.substr(s2 + 1);
+    addc("materials/" + base);
+    addc("materials/" + base + ".tex");
+    for (const auto &c : cands) {
+        auto it = cache.ok.find(c);
+        if (it != cache.ok.end()) return it->second;
+        auto bit = cache.bad.find(c);
+        if (bit != cache.bad.end()) {
+            err = bit->second;
+            continue;
+        }
+        std::vector<uint8_t> bytes;
+        std::string rerr;
+        if (!fb_vfs_read(*cache.vfs, c, bytes, rerr)) continue;
+        Texture t;
+        std::string derr;
+        if (!fb_decode_tex(bytes.data(), bytes.size(), t, derr)) {
+            cache.bad[c] = "texture '" + c + "': " + derr;
+            err = cache.bad[c];
+            continue;
+        }
+        auto sp = std::make_shared<Texture>(std::move(t));
+        cache.ok[c] = sp;
+        return sp;
+    }
+    if (err.empty()) err = "missing texture '" + raw + "'";
+    return nullptr;
+}
+
+static void fb_parse_color(const Json *v, double color[3]) {
+    double c[3] = {1, 1, 1};
+    double t[3] = {0, 0, 0};
+    if (v) {
+        int n = fb_json_vec(v, t, 3);
+        if (n > 0) {
+            for (int k = 0; k < 3 && k < n; k++) c[k] = t[k];
+        }
+    }
+    for (int k = 0; k < 3; k++) color[k] = c[k];
+}
+
+/* ---------------- M3.1b timeline parsing + evaluation ---------------- */
+
+static bool fb_json_handle_flag(const Json *h, const char *key, bool &out) {
+    if (!h || h->type != Json::Obj) return false;
+    const Json *v = h->get(key);
+    if (!v) return false;
+    if (v->type == Json::Bool) {
+        out = v->b;
+        return true;
+    }
+    if (v->type == Json::Num) {
+        out = v->n != 0.0;
+        return true;
+    }
+    return false;
+}
+
+static double fb_json_handle_num(const Json *h, const char *key) {
+    double v = 0.0;
+    if (h && h->type == Json::Obj && fb_json_num(h->get(key), v) && std::isfinite(v)) return v;
+    return 0.0;
+}
+
+/* Parses one property's `animation` object (channels c0..c3, options fps/length/mode/
+ * wraploop/startpaused/name, relative). Keyframe handles: enabled=false -> straight chord
+ * toward that neighbour; magic=true -> slope through both neighbours; hand-dragged ->
+ * 5*y/(x*span). Returns true when at least one channel has keys; malformed animations are
+ * reported through diag and ignored (the property keeps its base value). */
+static bool fb_parse_timeline(const Json *anim, const std::string &label, const char *prop,
+                              Timeline &out, Diag &diag) {
+    if (!anim || anim->type != Json::Obj) return false;
+    const Json *options = anim->get("options");
+    if (!options || options->type != Json::Obj) {
+        diag.add("%s: %s animation has no options; animation ignored", label.c_str(), prop);
+        return false;
+    }
+    Timeline tl;
+    if (options->get("fps")) {
+        double v = 0.0;
+        if (!fb_json_num(options->get("fps"), v) || !(v > 0.0) || v > 1000.0) {
+            diag.add("%s: %s animation fps is invalid; animation ignored", label.c_str(), prop);
+            return false;
+        }
+        tl.fps = v;
+    }
+    if (options->get("mode")) {
+        std::string mode;
+        fb_json_str(options->get("mode"), mode);
+        if (mode.empty() || mode == "loop") tl.mode = Timeline::Loop;
+        else if (mode == "single") tl.mode = Timeline::Single;
+        else if (mode == "mirror") tl.mode = Timeline::Mirror;
+        else {
+            diag.add("%s: %s animation mode '%s' is unsupported; animation ignored", label.c_str(), prop,
+                     mode.c_str());
+            return false;
+        }
+    }
+    if (options->get("wraploop")) fb_json_bool(options->get("wraploop"), tl.wrap);
+    if (options->get("startpaused")) fb_json_bool(options->get("startpaused"), tl.paused);
+    tl.wrap = tl.wrap && tl.mode == Timeline::Loop;
+    if (anim->get("relative")) fb_json_bool(anim->get("relative"), tl.relative);
+
+    struct RawKey {
+        double frame, value;
+        const Json *back;
+        const Json *front;
+    };
+    std::vector<RawKey> raws[4];
+    double max_frame = 0.0;
+    for (int c = 0; c < 4; c++) {
+        char key[4] = {'c', (char)('0' + c), 0, 0};
+        const Json *arr = anim->get(key);
+        if (!arr) continue;
+        if (arr->type != Json::Arr) {
+            diag.add("%s: %s animation %s is not an array; channel ignored", label.c_str(), prop, key);
+            continue;
+        }
+        bool bad_key = false;
+        for (const Json &kv : arr->a) {
+            if (kv.type != Json::Obj) {
+                bad_key = true;
+                continue;
+            }
+            double fr = 0.0, val = 0.0;
+            if (!fb_json_num(kv.get("frame"), fr) || !fb_json_num(kv.get("value"), val) || !std::isfinite(fr) ||
+                !std::isfinite(val) || std::fabs(fr) > 1e6 || std::fabs(val) > 1e9) {
+                bad_key = true;
+                continue;
+            }
+            if (raws[c].size() >= 1024) {
+                bad_key = true;
+                break;
+            }
+            const Json *back = kv.get("back"), *front = kv.get("front");
+            raws[c].push_back({fr, val, back && back->type == Json::Obj ? back : nullptr,
+                               front && front->type == Json::Obj ? front : nullptr});
+        }
+        if (bad_key)
+            diag.add("%s: %s animation %s has invalid or excess keyframes; bad keys skipped", label.c_str(), prop,
+                     key);
+        if (raws[c].empty()) continue;
+        std::stable_sort(raws[c].begin(), raws[c].end(),
+                         [](const RawKey &a, const RawKey &b) { return a.frame < b.frame; });
+        for (const RawKey &r : raws[c]) max_frame = std::max(max_frame, r.frame);
+    }
+    double length = 0.0;
+    if (options->get("length") && fb_json_num(options->get("length"), length) && length >= 1.0 &&
+        length <= 1e6) {
+        tl.length = length;
+    } else {
+        tl.length = std::max(1.0, max_frame);
+        bool any_keys = false;
+        for (int c = 0; c < 4; c++)
+            if (!raws[c].empty()) any_keys = true;
+        if (!any_keys) return false;
+        if (options->get("length"))
+            diag.add("%s: %s animation length is invalid; using %.3g frames", label.c_str(), prop, tl.length);
+    }
+
+    struct Neigh {
+        double frame, value;
+    };
+    bool any = false;
+    for (int c = 0; c < 4; c++) {
+        const std::vector<RawKey> &raw = raws[c];
+        const int n = (int)raw.size();
+        if (n == 0) continue;
+        any = true;
+        out.ch[c].resize((size_t)n);
+        for (int k = 0; k < n; k++) {
+            const RawKey &cur = raw[(size_t)k];
+            bool have_before = false, have_after = false;
+            Neigh before{}, after{};
+            if (k > 0) {
+                before = {raw[(size_t)k - 1].frame, raw[(size_t)k - 1].value};
+                have_before = true;
+            } else if (tl.wrap) {
+                for (int j = n - 1; j >= 0; j--) {
+                    double f = raw[(size_t)j].frame - tl.length;
+                    if (f < cur.frame) {
+                        before = {f, raw[(size_t)j].value};
+                        have_before = true;
+                        break;
+                    }
+                }
+            }
+            if (k + 1 < n) {
+                after = {raw[(size_t)k + 1].frame, raw[(size_t)k + 1].value};
+                have_after = true;
+            } else if (tl.wrap) {
+                for (int j = 0; j < n; j++) {
+                    double f = raw[(size_t)j].frame + tl.length;
+                    if (f > cur.frame) {
+                        after = {f, raw[(size_t)j].value};
+                        have_after = true;
+                        break;
+                    }
+                }
+            }
+            double through = 0.0;
+            if (have_before && have_after && after.frame > before.frame)
+                through = (after.value - before.value) / (after.frame - before.frame);
+            auto side_slope = [&](const Json *h, const Neigh &nb, bool have_nb) -> double {
+                bool enabled = true, magic = false;
+                bool have_enabled = fb_json_handle_flag(h, "enabled", enabled);
+                fb_json_handle_flag(h, "magic", magic);
+                if (have_enabled && !enabled) {
+                    if (have_nb && nb.frame != cur.frame) return (nb.value - cur.value) / (nb.frame - cur.frame);
+                    return 0.0;
+                }
+                if (magic) return through;
+                double x = fb_json_handle_num(h, "x"), y = fb_json_handle_num(h, "y");
+                double span = have_nb ? std::fabs(nb.frame - cur.frame) : 0.0;
+                if (std::fabs(x) < 1e-6 || span < 1e-6) return 0.0;
+                return std::clamp(5.0 * y / (x * span), -1e6, 1e6);
+            };
+            AnimKey key;
+            key.frame = cur.frame;
+            key.value = cur.value;
+            key.slope_in = side_slope(cur.back, before, have_before);
+            key.slope_out = side_slope(cur.front, after, have_after);
+            out.ch[c][(size_t)k] = key;
+        }
+    }
+    if (!any) return false;
+    out.fps = tl.fps;
+    out.length = tl.length;
+    out.mode = tl.mode;
+    out.wrap = tl.wrap;
+    out.paused = tl.paused;
+    out.relative = tl.relative;
+    return true;
+}
+
+static const Json *fb_prop_animation(const Json *prop) {
+    if (!prop || prop->type != Json::Obj) return nullptr;
+    const Json *a = prop->get("animation");
+    return (a && a->type == Json::Obj) ? a : nullptr;
+}
+
+/* Frame shown at scene time `time_s` seconds for loop / single / mirror modes. */
+static double fb_tl_frame_at(const Timeline &tl, double time_s) {
+    if (tl.paused || !(time_s > 0.0)) return 0.0;
+    const double L = tl.length;
+    if (!(L > 0.0)) return 0.0;
+    double pos = time_s * tl.fps;
+    if (tl.mode == Timeline::Single) return std::clamp(pos, 0.0, L);
+    if (tl.mode == Timeline::Mirror) {
+        double m = std::fmod(pos, 2.0 * L);
+        if (m < 0.0) m += 2.0 * L;
+        return m <= L ? m : 2.0 * L - m;
+    }
+    double m = std::fmod(pos, L);
+    if (m < 0.0) m += L;
+    return m;
+}
+
+static double fb_tl_hermite(const AnimKey &a, const AnimKey &b, double frame) {
+    double span = b.frame - a.frame;
+    if (!(span > 0.0)) return b.value;
+    double t = (frame - a.frame) / span;
+    double t2 = t * t, t3 = t2 * t;
+    return (2.0 * t3 - 3.0 * t2 + 1.0) * a.value + (t3 - 2.0 * t2 + t) * span * a.slope_out +
+           (3.0 * t2 - 2.0 * t3) * b.value + (t3 - t2) * span * b.slope_in;
+}
+
+/* Cubic Hermite sample of one channel at `frame`; clamps outside the key range unless a
+ * wrapping loop bridges last -> first+length (and last-length -> first). */
+static bool fb_tl_sample_channel(const Timeline &tl, const std::vector<AnimKey> &keys, double frame,
+                                 double &out) {
+    if (keys.empty()) return false;
+    const AnimKey &first = keys.front(), &last = keys.back();
+    bool wraps = tl.wrap && tl.mode == Timeline::Loop && tl.length > 0.0;
+    if (frame >= last.frame) {
+        if (wraps) {
+            AnimKey b = first;
+            b.frame += tl.length;
+            if (b.frame > last.frame) {
+                out = fb_tl_hermite(last, b, frame);
+                return true;
+            }
+        }
+        out = last.value;
+        return true;
+    }
+    if (frame < first.frame) {
+        if (wraps) {
+            AnimKey a = last;
+            a.frame -= tl.length;
+            if (first.frame > a.frame) {
+                out = fb_tl_hermite(a, first, frame);
+                return true;
+            }
+        }
+        out = first.value;
+        return true;
+    }
+    size_t lo = 0, hi = keys.size() - 1;
+    while (hi - lo > 1) {
+        size_t mid = (lo + hi) / 2;
+        if (keys[mid].frame <= frame) lo = mid;
+        else hi = mid;
+    }
+    if (keys[lo].frame == keys[hi].frame) {
+        out = keys[hi].value;
+        return true;
+    }
+    out = fb_tl_hermite(keys[lo], keys[hi], frame);
+    return true;
+}
+
+/* Evaluates channels 0..n-1 from `base` into `out` at scene time `time_s`; channels without
+ * keys keep the base value, `relative` adds to base. Returns true when any channel moved. */
+static bool fb_tl_eval(const Timeline &tl, const double *base, double *out, int n, double time_s) {
+    if (n > 4) n = 4;
+    for (int i = 0; i < n; i++) out[i] = base[i];
+    double frame = fb_tl_frame_at(tl, time_s);
+    bool any = false;
+    for (int i = 0; i < n; i++) {
+        double v = 0.0;
+        if (!fb_tl_sample_channel(tl, tl.ch[i], frame, v) || !std::isfinite(v)) continue;
+        out[i] = tl.relative ? base[i] + v : v;
+        any = true;
+    }
+    return any;
+}
+
+/* Sprite-sheet frame shown at `time_s`: each TEXS frame stays for its own seconds, the
+ * sequence loops (frames with zero duration are skipped). -1 for a still texture. */
+static int fb_sprite_frame_at(const Texture &tex, double time_s) {
+    if (tex.frames.empty()) return -1;
+    double total = 0.0;
+    for (const TexFrame &f : tex.frames) total += std::round(f.seconds * 1e6) / 1e6;
+    if (!(total > 0.0) || !std::isfinite(time_s)) return 0;
+    double into = std::fmod(time_s, total);
+    if (into < 0.0) into += total;
+    double end = 0.0;
+    int pick = 0;
+    for (int i = 0; i < (int)tex.frames.size(); i++) {
+        end += std::round(tex.frames[i].seconds * 1e6) / 1e6;
+        pick = i;
+        if (end > into) break;
+    }
+    return pick;
+}
+
+static int fb_effect_kind_token(const std::string &text) {
+    std::string l;
+    l.reserve(text.size());
+    for (char ch : text) l.push_back((char)std::tolower((unsigned char)ch));
+    if (l.find("tint") != std::string::npos) return (int)EffectKind::Tint;
+    if (l.find("opacity") != std::string::npos) return (int)EffectKind::Opacity;
+    if (l.find("brightness") != std::string::npos) return (int)EffectKind::Brightness;
+    if (l.find("scroll") != std::string::npos) return (int)EffectKind::Scroll;
+    if (l.find("blur") != std::string::npos) return (int)EffectKind::Blur;
+    return -1;
+}
+
+/* Reads a numeric constant from the last pass that defines it (instance passes first, then
+ * the project-local effect definition's passes, then material defaults if present). */
+static const Json *fb_passes_const_raw(const Json *passes, const char *key) {
+    if (!passes || passes->type != Json::Arr) return nullptr;
+    for (int pi = (int)passes->a.size() - 1; pi >= 0; pi--) {
+        const Json &p = passes->a[(size_t)pi];
+        if (p.type != Json::Obj) continue;
+        const Json *cs = p.get("constantshadervalues");
+        if (!cs || cs->type != Json::Obj) continue;
+        if (const Json *v = cs->get(key)) return v;
+    }
+    return nullptr;
+}
+
+static bool fb_passes_const_num(const Json *passes, const char *key, double &out) {
+    if (!passes || passes->type != Json::Arr) return false;
+    for (int pi = (int)passes->a.size() - 1; pi >= 0; pi--) {
+        const Json &p = passes->a[(size_t)pi];
+        if (p.type != Json::Obj) continue;
+        const Json *cs = p.get("constantshadervalues");
+        if (!cs || cs->type != Json::Obj) continue;
+        const Json *v = cs->get(key);
+        if (!v) continue;
+        double s = 0.0;
+        if (fb_json_num(v, s) && std::isfinite(s)) {
+            out = s;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool fb_passes_const_vec(const Json *passes, const char *key, double *out, int n) {
+    if (!passes || passes->type != Json::Arr) return false;
+    for (int pi = (int)passes->a.size() - 1; pi >= 0; pi--) {
+        const Json &p = passes->a[(size_t)pi];
+        if (p.type != Json::Obj) continue;
+        const Json *cs = p.get("constantshadervalues");
+        if (!cs || cs->type != Json::Obj) continue;
+        const Json *v = cs->get(key);
+        if (!v) continue;
+        double s = 0.0;
+        if (fb_json_num(v, s) && std::isfinite(s)) {
+            for (int k = 0; k < n; k++) out[k] = s;
+            return true;
+        }
+        double t[4] = {0, 0, 0, 0};
+        int got = fb_json_vec(v, t, n);
+        if (got > 0) {
+            for (int k = 0; k < n; k++) out[k] = (k < got) ? t[k] : (n == 2 ? t[0] : 0.0);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool fb_load_json_vfs(const Vfs &vfs, const std::string &rel, Json &out) {
+    std::vector<uint8_t> bytes;
+    std::string err;
+    if (!fb_vfs_read(vfs, rel, bytes, err)) return false;
+    std::string jerr;
+    if (!fb_parse_json(bytes.data(), bytes.size(), out, jerr)) return false;
+    return out.type == Json::Obj;
+}
+
+static int fb_detect_effect_kind(const std::string &file, const Vfs &vfs) {
+    int k = fb_effect_kind_token(file);
+    if (k >= 0) return k;
+    Json def;
+    if (!fb_load_json_vfs(vfs, file, def)) return -1;
+    std::string nm;
+    if (def.get("name") && fb_json_str(def.get("name"), nm)) {
+        k = fb_effect_kind_token(nm);
+        if (k >= 0) return k;
+    }
+    const Json *passes = def.get("passes");
+    if (passes && passes->type == Json::Arr) {
+        for (const Json &p : passes->a) {
+            if (p.type != Json::Obj) continue;
+            std::string mat;
+            if (p.get("material") && fb_json_str(p.get("material"), mat)) {
+                k = fb_effect_kind_token(mat);
+                if (k >= 0) return k;
+            }
+            if (const Json *mats = p.get("materials"); mats && mats->type == Json::Arr) {
+                for (const Json &m : mats->a)
+                    if (fb_json_str(&m, mat)) {
+                        k = fb_effect_kind_token(mat);
+                        if (k >= 0) return k;
+                    }
+            }
+        }
+    }
+    return -1;
+}
+
+static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, const std::string &label, Layer &L,
+                                   std::vector<std::string> &unsupported, int &unsupported_n, Diag &diag) {
+    if (!fx || fx->type != Json::Arr) return;
+    for (const Json &ef : fx->a) {
+        if (ef.type != Json::Obj) {
+            unsupported_n++;
+            continue;
+        }
+        bool visible = true;
+        if (ef.get("visible")) {
+            bool vb = true;
+            if (fb_json_bool(ef.get("visible"), vb)) visible = vb;
+        }
+        if (!visible) continue;
+        std::string file;
+        if (ef.get("file")) fb_json_str(ef.get("file"), file);
+        int kind = file.empty() ? -1 : fb_detect_effect_kind(file, vfs);
+        if (kind < 0) {
+            std::string name = file.empty() ? "(no file)" : file;
+            size_t slash = name.find_last_of('/');
+            if (slash != std::string::npos) name = name.substr(slash + 1);
+            if (name == "effect.json" && file.size() >= 8) {
+                std::string dir = file.substr(0, file.size() - 12);
+                size_t s2 = dir.find_last_of('/');
+                name = s2 != std::string::npos ? dir.substr(s2 + 1) : dir;
+            }
+            if (std::find(unsupported.begin(), unsupported.end(), name) == unsupported.end()) unsupported.push_back(name);
+            unsupported_n++;
+            continue;
+        }
+        const Json *inst_passes = ef.get("passes");
+        Json def;
+        const Json *def_passes = nullptr;
+        if (!file.empty() && fb_load_json_vfs(vfs, file, def)) def_passes = def.get("passes");
+        auto get_num = [&](const char *key, double fallback) {
+            double v = 0.0;
+            if (fb_passes_const_num(inst_passes, key, v)) return v;
+            if (fb_passes_const_num(def_passes, key, v)) return v;
+            return fallback;
+        };
+        auto get_vec = [&](const char *key, double *out, int n) {
+            if (fb_passes_const_vec(inst_passes, key, out, n)) return true;
+            if (fb_passes_const_vec(def_passes, key, out, n)) return true;
+            return false;
+        };
+        auto parse_fx_anim = [&](const char *key, const char *prop, Timeline &slot) {
+            const Json *raw = fb_passes_const_raw(inst_passes, key);
+            if (!raw) raw = fb_passes_const_raw(def_passes, key);
+            const Json *anim = fb_prop_animation(raw);
+            if (!anim) return;
+            Timeline tl;
+            if (fb_parse_timeline(anim, label, prop, tl, diag)) slot = std::move(tl);
+        };
+        auto parse_fx_script = [&](const char *key, const char *prop, PropScript &slot) {
+            const Json *raw = fb_passes_const_raw(inst_passes, key);
+            if (!raw) raw = fb_passes_const_raw(def_passes, key);
+            if (!fb_prop_script_src(raw)) return;
+            (void)fb_compile_script(raw, label, prop, slot, diag);
+        };
+        LayerEffect le;
+        le.kind = (EffectKind)kind;
+        switch (le.kind) {
+        case EffectKind::Tint: {
+            double c[3] = {1.0, 1.0, 1.0};
+            get_vec("ui_editor_properties_color", c, 3);
+            le.r = std::clamp(c[0], 0.0, 4.0);
+            le.g = std::clamp(c[1], 0.0, 4.0);
+            le.b = std::clamp(c[2], 0.0, 4.0);
+            parse_fx_anim("ui_editor_properties_color", "tint.color", le.anim_color);
+            parse_fx_script("ui_editor_properties_color", "tint.color", le.sc_color);
+            break;
+        }
+        case EffectKind::Opacity: {
+            double a = get_num("ui_editor_properties_opacity", 1.0);
+            const char *akey = "ui_editor_properties_opacity";
+            if (a == 1.0 && get_num("ui_editor_properties_alpha", 1.0) != 1.0) {
+                a = get_num("ui_editor_properties_alpha", 1.0);
+                akey = "ui_editor_properties_alpha";
+            }
+            le.alpha = std::clamp(a, 0.0, 4.0);
+            parse_fx_anim(akey, "opacity.alpha", le.anim_alpha);
+            parse_fx_script(akey, "opacity.alpha", le.sc_alpha);
+            break;
+        }
+        case EffectKind::Brightness: {
+            le.brightness = std::clamp(get_num("ui_editor_properties_brightness", 1.0), 0.0, 8.0);
+            parse_fx_anim("ui_editor_properties_brightness", "brightness.value", le.anim_brightness);
+            parse_fx_script("ui_editor_properties_brightness", "brightness.value", le.sc_brightness);
+            break;
+        }
+        case EffectKind::Scroll: {
+            double sp[2] = {0.2, 0.2}, rp[2] = {1.0, 1.0};
+            get_vec("ui_editor_properties_speed", sp, 2);
+            get_vec("ui_editor_properties_repeat", rp, 2);
+            le.scroll_x = std::clamp(sp[0], -100.0, 100.0);
+            le.scroll_y = std::clamp(sp[1], -100.0, 100.0);
+            for (int k = 0; k < 2; k++) {
+                if (!std::isfinite(rp[k]) || std::fabs(rp[k]) < 1e-3) rp[k] = rp[k] < 0.0 ? -0.01 : 0.01;
+            }
+            le.repeat_x = std::clamp(rp[0], -100.0, 100.0);
+            le.repeat_y = std::clamp(rp[1], -100.0, 100.0);
+            parse_fx_anim("ui_editor_properties_speed", "scroll.speed", le.anim_speed);
+            parse_fx_anim("ui_editor_properties_repeat", "scroll.repeat", le.anim_repeat);
+            parse_fx_script("ui_editor_properties_speed", "scroll.speed", le.sc_speed);
+            parse_fx_script("ui_editor_properties_repeat", "scroll.repeat", le.sc_repeat);
+            break;
+        }
+        case EffectKind::Blur: {
+            double sc[2] = {1.0, 1.0};
+            get_vec("ui_editor_properties_scale", sc, 2);
+            le.blur_x = std::clamp(std::fabs(sc[0]), 0.0, 32.0);
+            le.blur_y = std::clamp(std::fabs(sc[1]), 0.0, 32.0);
+            parse_fx_anim("ui_editor_properties_scale", "blur.scale", le.anim_blur);
+            parse_fx_script("ui_editor_properties_scale", "blur.scale", le.sc_blur);
+            break;
+        }
+        }
+        L.effects.push_back(le);
+    }
+}
+
+/* ---------------- M3.1c particle subset: parsing + CPU simulation ---------------- */
+
+static double fb_pj_num(const Json *o, const char *key, double fill) {
+    if (o && o->type == Json::Obj) {
+        const Json *v = o->get(key);
+        double x = fill;
+        if (v && fb_json_num(v, x) && std::isfinite(x)) return x;
+    }
+    return fill;
+}
+
+static void fb_pj_vec(const Json *o, const char *key, double *out, int n, const double *fill) {
+    for (int i = 0; i < n; i++) out[i] = fill ? fill[i] : 0.0;
+    if (!o || o->type != Json::Obj) return;
+    const Json *v = o->get(key);
+    if (!v) return;
+    double t[4] = {0, 0, 0, 0};
+    int got = fb_json_vec(v, t, n);
+    if (got > 0)
+        for (int i = 0; i < got && i < n; i++) out[i] = std::isfinite(t[i]) ? t[i] : out[i];
+}
+
+/* ---------------- M3.2f noise (clean-room gradient noise for particle turbulence) ---------------- */
+static const double kNoiseEdges[12][3] = {
+    {1, 1, 0},  {-1, 1, 0},  {1, -1, 0}, {-1, -1, 0}, {1, 0, 1},  {-1, 0, 1},
+    {1, 0, -1}, {-1, 0, -1}, {0, 1, 1},  {0, -1, 1},  {0, 1, -1}, {0, -1, -1},
+};
+
+static uint64_t fb_noise_hash(uint64_t seed, int64_t x, int64_t y, int64_t z) {
+    static const uint64_t mixes[3] = {0x9E3779B97F4A7C15ull, 0xC2B2AE3D27D4EB4Full,
+                                      0x165667B19E3779F9ull};
+    const int64_t at[3] = {x, y, z};
+    uint64_t h = seed;
+    for (int a = 0; a < 3; a++) {
+        h ^= (uint64_t)at[a] * mixes[a];
+        h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ull;
+        h = (h ^ (h >> 27)) * 0x94D049BB133111EBull;
+    }
+    return h ^ (h >> 31);
+}
+
+static inline double fb_noise_ease(double t) { return t * t * t * (t * (t * 6.0 - 15.0) + 10.0); }
+
+/* One smooth gradient noise about -1..1; same for a seed everywhere. */
+static double fb_noise3(uint64_t seed, double x, double y, double z) {
+    const double cell[3] = {std::floor(x), std::floor(y), std::floor(z)};
+    const double within[3] = {x - cell[0], y - cell[1], z - cell[2]};
+    const double eased[3] = {fb_noise_ease(within[0]), fb_noise_ease(within[1]), fb_noise_ease(within[2])};
+    double total = 0.0;
+    for (int corner = 0; corner < 8; corner++) {
+        const int side[3] = {corner & 1, (corner >> 1) & 1, (corner >> 2) & 1};
+        uint64_t hash = fb_noise_hash(seed, (int64_t)cell[0] + side[0], (int64_t)cell[1] + side[1],
+                                      (int64_t)cell[2] + side[2]);
+        const double *g = kNoiseEdges[(size_t)(hash % 12ull)];
+        double dot = 0.0, weight = 1.0;
+        for (int axis = 0; axis < 3; axis++) {
+            dot += g[axis] * (within[axis] - (double)side[axis]);
+            weight *= side[axis] ? eased[axis] : (1.0 - eased[axis]);
+        }
+        total += dot * weight;
+    }
+    return std::clamp(total, -1.0, 1.0);
+}
+
+/* Three noises sharing the lattice and weights (one push direction per corner hash). */
+static void fb_noise_field(uint64_t seed, double x, double y, double z, double out[3]) {
+    const double cell[3] = {std::floor(x), std::floor(y), std::floor(z)};
+    const double within[3] = {x - cell[0], y - cell[1], z - cell[2]};
+    const double eased[3] = {fb_noise_ease(within[0]), fb_noise_ease(within[1]), fb_noise_ease(within[2])};
+    double total[3] = {0.0, 0.0, 0.0};
+    for (int corner = 0; corner < 8; corner++) {
+        const int side[3] = {corner & 1, (corner >> 1) & 1, (corner >> 2) & 1};
+        double weight = 1.0, offset[3];
+        for (int axis = 0; axis < 3; axis++) {
+            offset[axis] = within[axis] - (double)side[axis];
+            weight *= side[axis] ? eased[axis] : (1.0 - eased[axis]);
+        }
+        uint64_t hash = fb_noise_hash(seed, (int64_t)cell[0] + side[0], (int64_t)cell[1] + side[1],
+                                      (int64_t)cell[2] + side[2]);
+        for (int n = 0; n < 3; n++) {
+            const double *g = kNoiseEdges[(size_t)(((hash >> (n * 21)) & 0x1FFFFFull) % 12ull)];
+            double dot = g[0] * offset[0] + g[1] * offset[1] + g[2] * offset[2];
+            total[n] += dot * weight;
+        }
+    }
+    for (int n = 0; n < 3; n++) out[n] = std::clamp(total[n], -1.0, 1.0);
+}
+
+static double fb_prng(uint64_t &s) {
+    s = s * 6364136223846793005ull + 1442695040888963407ull;
+    return (double)(s >> 11) * (1.0 / 9007199254740992.0);
+}
+
+static double fb_prange(uint64_t &s, double lo, double hi, double exponent) {
+    double r = fb_prng(s);
+    if (exponent != 1.0 && exponent > 0.0) r = std::pow(r, exponent);
+    if (hi < lo) {
+        double t = lo;
+        lo = hi;
+        hi = t;
+    }
+    return lo + (hi - lo) * r;
+}
+
+static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const std::string &label,
+                       std::shared_ptr<ParticleSystem> &out, Diag &diag) {
+    auto refuse = [&](const std::string &why) {
+        diag.add("%s: particle layer skipped (%s)", label.c_str(), why.c_str());
+        return false;
+    };
+    std::string pfile;
+    if (obj && obj->get("particle")) fb_json_str(obj->get("particle"), pfile);
+    if (pfile.empty()) return refuse("no particle file");
+    std::vector<uint8_t> bytes;
+    std::string rerr;
+    if (!fb_vfs_read(vfs, pfile, bytes, rerr)) return refuse(rerr);
+    Json root;
+    std::string jerr;
+    if (!fb_parse_json(bytes.data(), bytes.size(), root, jerr) || root.type != Json::Obj) {
+        char b[160];
+        snprintf(b, sizeof(b), "bytes %zu, %s", bytes.size(), jerr.empty() ? "not an object" : jerr.c_str());
+        return refuse("particle file '" + pfile + "' is not valid JSON (" + b + ")");
+    }
+    auto ps = std::make_shared<ParticleSystem>();
+    double flags_d = fb_pj_num(&root, "flags", 0.0);
+    if (flags_d < 0.0 || flags_d != std::floor(flags_d) || ((int)flags_d & ~1) != 0)
+        return refuse("unsupported particle flags");
+    ps->world_space = ((int)flags_d & 1) != 0;
+    ps->max = (int)std::clamp(fb_pj_num(&root, "maxcount", 100.0), 0.0, 2000.0);
+    ps->warmup = std::clamp(fb_pj_num(&root, "starttime", 0.0), 0.0, 30.0);
+    std::string amode;
+    if (root.get("animationmode")) fb_json_str(root.get("animationmode"), amode);
+    if (amode.empty() || amode == "sequence") ps->animation_random = false;
+    else if (amode == "randomframe") ps->animation_random = true;
+    else return refuse("unsupported particle sprite animation mode '" + amode + "'");
+    ps->sequence_mult = std::clamp(fb_pj_num(&root, "sequencemultiplier", 1.0), 0.001, 1000.0);
+    if (const Json *ch = root.get("children"); ch && ch->type == Json::Arr && !ch->a.empty())
+        return refuse("child particle systems unsupported");
+    if (const Json *cps = root.get("controlpoint"); cps && cps->type == Json::Arr) {
+        for (const Json &cj : cps->a) {
+            if (cj.type != Json::Obj) continue;
+            double idv = fb_pj_num(&cj, "id", -1.0);
+            if (!std::isfinite(idv) || idv < 0.0 || idv >= 8.0 || idv != std::floor(idv)) continue;
+            ParticleControl c;
+            double z3[3] = {0, 0, 0};
+            fb_pj_vec(&cj, "offset", c.offset, 3, z3);
+            double fl = fb_pj_num(&cj, "flags", 0.0);
+            if (fl < 0.0 || fl != std::floor(fl)) return refuse("bad control point flags");
+            uint32_t uf = (uint32_t)fl;
+            c.pointer = (uf & 1u) != 0u;
+            c.unknown = (uf & ~1u) != 0u;
+            bool lp = false;
+            if (const Json *lt = cj.get("locktopointer"); lt && fb_json_bool(lt, lp) && lp) c.pointer = true;
+            ps->controls[(size_t)(int)idv] = c;
+        }
+    }
+    if (const Json *rd = root.get("renderer"); rd && rd->type == Json::Arr && !rd->a.empty()) {
+        if (rd->a.size() != 1) return refuse("only one particle renderer is supported");
+        const Json &r = rd->a[0];
+        std::string nm, ori;
+        if (r.type == Json::Obj && r.get("name")) fb_json_str(r.get("name"), nm);
+        if (nm == "sprite") {
+            if (r.type == Json::Obj && r.get("orientation")) fb_json_str(r.get("orientation"), ori);
+            if (!ori.empty() && ori != "screen") return refuse("particle sprite orientation unsupported");
+            ps->renderer_kind = 0;
+        } else if (nm == "spritetrail") {
+            ps->renderer_kind = 1;
+            auto field = [&](const char *k, double fill) {
+                return std::clamp(fb_pj_num(&r, k, fill), 0.0, 10000.0);
+            };
+            ps->trail_length = field("length", 0.05);
+            ps->trail_min = field("minlength", 0.0);
+            ps->trail_max = std::max(ps->trail_min, field("maxlength", 10.0));
+        } else if (nm == "ropetrail") {
+            ps->renderer_kind = 2;
+            ps->trail_length = std::clamp(fb_pj_num(&r, "length", 1.0), 0.0, 60.0);
+        } else {
+            return refuse("particle renderer '" + (nm.empty() ? std::string("?") : nm) + "' unsupported");
+        }
+    }
+    const Json *ems = root.get("emitter");
+    if (!ems || ems->type != Json::Arr || ems->a.empty()) return refuse("particle system has no emitter");
+    if (ems->a.size() > 8) return refuse("too many particle emitters");
+    for (const Json &ej : ems->a) {
+        if (ej.type != Json::Obj) return refuse("bad emitter entry");
+        std::string nm;
+        if (ej.get("name")) fb_json_str(ej.get("name"), nm);
+        ParticleEmitter em;
+        if (nm == "boxrandom") em.shape = 0;
+        else if (nm == "sphererandom") em.shape = 1;
+        else return refuse("emitter '" + nm + "' unsupported");
+        if (fb_pj_num(&ej, "flags", 0.0) != 0.0 || fb_pj_num(&ej, "duration", 0.0) != 0.0)
+            return refuse("emitter flags/duration unsupported");
+        em.rate = std::clamp(fb_pj_num(&ej, "rate", 5.0), 0.0, 100000.0);
+        em.burst = (int)std::clamp(fb_pj_num(&ej, "instantaneous", 0.0), 0.0, 10000.0);
+        double z3[3] = {0, 0, 0};
+        fb_pj_vec(&ej, "origin", em.origin, 3, z3);
+        double dirfill[3] = {1, 1, 0};
+        fb_pj_vec(&ej, "directions", em.directions, 3, dirfill);
+        if (em.shape == 0) {
+            double mn[3] = {0, 0, 0}, mx[3] = {256, 256, 256};
+            fb_pj_vec(&ej, "distancemin", em.min, 3, mn);
+            fb_pj_vec(&ej, "distancemax", em.max, 3, mx);
+            for (int a = 0; a < 3; a++) {
+                em.min[a] = std::max(0.0, em.min[a]);
+                em.max[a] = std::max(em.min[a], em.max[a]);
+            }
+            em.speed_min = em.speed_max = 0.0;
+        } else {
+            double dmin = std::max(0.0, fb_pj_num(&ej, "distancemin", 0.0));
+            double dmax = std::max(dmin, fb_pj_num(&ej, "distancemax", 256.0));
+            em.min[0] = em.min[1] = dmin;
+            em.max[0] = em.max[1] = dmax;
+            em.speed_min = fb_pj_num(&ej, "speedmin", 0.0);
+            em.speed_max = std::max(em.speed_min, fb_pj_num(&ej, "speedmax", 0.0));
+        }
+        ps->emitters.push_back(em);
+    }
+    if (const Json *inits = root.get("initializer"); inits && inits->type == Json::Arr) {
+        for (const Json &ij : inits->a) {
+            if (ij.type != Json::Obj) continue;
+            std::string nm;
+            if (ij.get("name")) fb_json_str(ij.get("name"), nm);
+            double ex = std::clamp(fb_pj_num(&ij, "exponent", 1.0), 0.01, 100.0);
+            if (nm == "turbulentvelocityrandom") {
+                /* M3.2f: a starting velocity along `forward`, turned by `offset` and by noise
+                 * over the birth time; speed/speed and phase ranges per particle. */
+                ParticleSpawn &sp = ps->spawn;
+                sp.has_turbulent = true;
+                double f0[3] = {0.0, 1.0, 0.0};
+                fb_pj_vec(&ij, "forward", sp.turb_forward, 3, f0);
+                sp.turb_offset = fb_pj_num(&ij, "offset", 0.0);
+                sp.turb_scale = fb_pj_num(&ij, "scale", 1.0);
+                sp.turb_timescale = std::clamp(fb_pj_num(&ij, "timescale", 1.0), 0.001, 1000.0);
+                double lo = fb_pj_num(&ij, "speedmin", 100.0);
+                double hi = std::max(lo, fb_pj_num(&ij, "speedmax", 250.0));
+                sp.turb_speed[0] = lo;
+                sp.turb_speed[1] = hi;
+                double p0 = fb_pj_num(&ij, "phasemin", 0.0), p1 = fb_pj_num(&ij, "phasemax", 0.1);
+                if (p1 < p0) std::swap(p0, p1);
+                sp.turb_phase[0] = p0;
+                sp.turb_phase[1] = p1;
+            } else if (nm == "lifetimerandom") {
+                double lo = fb_pj_num(&ij, "min", 1.0), hi = fb_pj_num(&ij, "max", 1.0);
+                if (hi < lo) std::swap(lo, hi);
+                ps->spawn.life = {std::clamp(lo, 0.001, 600.0), std::clamp(hi, 0.001, 600.0), ex};
+            } else if (nm == "sizerandom") {
+                ps->spawn.size = {fb_pj_num(&ij, "min", 20.0), fb_pj_num(&ij, "max", 20.0), ex};
+            } else if (nm == "alpharandom") {
+                ps->spawn.alpha = {fb_pj_num(&ij, "min", 1.0), fb_pj_num(&ij, "max", 1.0), ex};
+            } else if (nm == "rotationrandom" || nm == "angularvelocityrandom") {
+                double z3[3] = {0, 0, 0};
+                ParticleVecRange r{{0, 0, 0}, {0, 0, 0}, ex};
+                fb_pj_vec(&ij, "min", r.lo, 3, z3);
+                fb_pj_vec(&ij, "max", r.hi, 3, z3);
+                if (nm == "rotationrandom") ps->spawn.rotation = {r.lo[0], r.hi[0], ex};
+                else ps->spawn.spin = {r.lo[0], r.hi[0], ex};
+            } else if (nm == "colorrandom") {
+                double c255[3] = {255, 255, 255};
+                ParticleVecRange r{{1, 1, 1}, {1, 1, 1}, ex};
+                fb_pj_vec(&ij, "min", r.lo, 3, c255);
+                fb_pj_vec(&ij, "max", r.hi, 3, c255);
+                for (int k = 0; k < 3; k++) {
+                    r.lo[k] = std::clamp(r.lo[k] / 255.0, 0.0, 1.0);
+                    r.hi[k] = std::clamp(r.hi[k] / 255.0, 0.0, 1.0);
+                }
+                ps->spawn.color = r;
+            } else if (nm == "velocityrandom") {
+                double z3[3] = {0, 0, 0};
+                ParticleVecRange r{{0, 0, 0}, {0, 0, 0}, ex};
+                fb_pj_vec(&ij, "min", r.lo, 3, z3);
+                fb_pj_vec(&ij, "max", r.hi, 3, z3);
+                ps->spawn.velocity = r;
+            } else {
+                return refuse("particle initializer '" + nm + "' unsupported");
+            }
+        }
+    }
+    if (const Json *ops = root.get("operator"); ops && ops->type == Json::Arr) {
+        for (const Json &oj : ops->a) {
+            if (oj.type != Json::Obj) continue;
+            std::string nm;
+            if (oj.get("name")) fb_json_str(oj.get("name"), nm);
+            ParticleOp op;
+            if (nm == "movement") {
+                op.kind = ParticleOp::Movement;
+                double z3[3] = {0, 0, 0};
+                fb_pj_vec(&oj, "gravity", op.gravity, 3, z3);
+                op.drag = std::max(0.0, fb_pj_num(&oj, "drag", 0.0));
+            } else if (nm == "alphafade") {
+                op.kind = ParticleOp::AlphaFade;
+                op.fade_in = std::clamp(fb_pj_num(&oj, "fadeintime", 0.5), 0.0, 1.0);
+                op.fade_out = std::clamp(fb_pj_num(&oj, "fadeouttime", 0.5), 0.0, 1.0);
+            } else if (nm == "sizechange" || nm == "alphachange") {
+                op.kind = nm == "sizechange" ? ParticleOp::SizeChange : ParticleOp::AlphaChange;
+                op.t0 = fb_pj_num(&oj, "starttime", 0.0);
+                op.t1 = fb_pj_num(&oj, "endtime", 1.0);
+                op.start = fb_pj_num(&oj, "startvalue", 1.0);
+                op.end = fb_pj_num(&oj, "endvalue", 0.0);
+            } else if (nm == "colorchange") {
+                op.kind = ParticleOp::ColorChange;
+                op.t0 = fb_pj_num(&oj, "starttime", 0.0);
+                op.t1 = fb_pj_num(&oj, "endtime", 1.0);
+                double one[3] = {1, 1, 1};
+                fb_pj_vec(&oj, "startvalue", op.start3, 3, one);
+                fb_pj_vec(&oj, "endvalue", op.end3, 3, one);
+            } else if (nm == "oscillatealpha" || nm == "oscillatesize" || nm == "oscillateposition") {
+                op.kind = nm == "oscillatealpha"   ? ParticleOp::OscillateAlpha
+                          : nm == "oscillatesize"  ? ParticleOp::OscillateSize
+                                                   : ParticleOp::OscillatePlace;
+                double f0 = fb_pj_num(&oj, "frequencymin", 0.0), f1 = fb_pj_num(&oj, "frequencymax", 10.0);
+                if (f1 < f0) std::swap(f0, f1);
+                double s0 = fb_pj_num(&oj, "scalemin", 0.0), s1 = fb_pj_num(&oj, "scalemax", 1.0);
+                if (s1 < s0) std::swap(s0, s1);
+                double p0 = fb_pj_num(&oj, "phasemin", 0.0), p1 = fb_pj_num(&oj, "phasemax", 6.28318530717958647692);
+                if (p1 < p0) std::swap(p0, p1);
+                op.frequency[0] = f0;
+                op.frequency[1] = f1;
+                op.osc_scale[0] = s0;
+                op.osc_scale[1] = s1;
+                op.phase[0] = p0;
+                op.phase[1] = p1;
+                double mfill[3] = {1.0, 1.0, 0.0};
+                fb_pj_vec(&oj, "mask", op.mask, 3, mfill);
+                auto bnd = [&](const char *k, double fill) {
+                    return std::clamp(fb_pj_num(&oj, k, fill), 0.0, 1.0);
+                };
+                op.blend[0] = bnd("blendinstart", 0.0);
+                op.blend[1] = bnd("blendinend", 0.0);
+                op.blend[2] = bnd("blendoutstart", 1.0);
+                op.blend[3] = bnd("blendoutend", 1.0);
+            } else if (nm == "turbulence") {
+                op.kind = ParticleOp::Turbulence;
+                op.turb_scale = fb_pj_num(&oj, "scale", 0.01);
+                op.turb_timescale = std::clamp(fb_pj_num(&oj, "timescale", 1.0), 0.001, 1000.0);
+                double lo = fb_pj_num(&oj, "speedmin", 500.0), hi = std::max(lo, fb_pj_num(&oj, "speedmax", 1000.0));
+                op.turb_speed[0] = lo;
+                op.turb_speed[1] = hi;
+                double p0 = fb_pj_num(&oj, "phasemin", 0.0), p1 = fb_pj_num(&oj, "phasemax", 0.1);
+                if (p1 < p0) std::swap(p0, p1);
+                op.turb_phase[0] = p0;
+                op.turb_phase[1] = p1;
+                double mfill[3] = {1.0, 1.0, 0.0};
+                fb_pj_vec(&oj, "mask", op.mask, 3, mfill);
+                auto bnd = [&](const char *k, double fill) {
+                    return std::clamp(fb_pj_num(&oj, k, fill), 0.0, 1.0);
+                };
+                op.blend[0] = bnd("blendinstart", 0.0);
+                op.blend[1] = bnd("blendinend", 0.0);
+                op.blend[2] = bnd("blendoutstart", 1.0);
+                op.blend[3] = bnd("blendoutend", 1.0);
+            } else if (nm == "controlpointattract") {
+                op.kind = ParticleOp::ControlPointAttract;
+                double cp = fb_pj_num(&oj, "controlpoint", 0.0);
+                if (!std::isfinite(cp) || cp != std::floor(cp) || cp < 0.0 || cp >= 8.0)
+                    return refuse("controlpointattract needs a control point 0..7");
+                int ci = (int)cp;
+                if (ps->controls[(size_t)ci].unknown) return refuse("control point flags unsupported");
+                if (fb_pj_num(&oj, "flags", 0.0) != 0.0) return refuse("controlpointattract flags unsupported");
+                op.control = ci;
+                double z3[3] = {0, 0, 0};
+                fb_pj_vec(&oj, "origin", op.attract_origin, 3, z3);
+                op.attract_scale = fb_pj_num(&oj, "scale", 0.0);
+                op.attract_threshold = std::max(0.0, fb_pj_num(&oj, "threshold", 128.0));
+                auto bnd = [&](const char *k, double fill) {
+                    return std::clamp(fb_pj_num(&oj, k, fill), 0.0, 1.0);
+                };
+                op.blend[0] = bnd("blendinstart", 0.0);
+                op.blend[1] = bnd("blendinend", 0.0);
+                op.blend[2] = bnd("blendoutstart", 1.0);
+                op.blend[3] = bnd("blendoutend", 1.0);
+            } else {
+                return refuse("particle operator '" + nm + "' unsupported");
+            }
+            ps->ops.push_back(op);
+        }
+    }
+    std::string matfile;
+    if (root.get("material")) fb_json_str(root.get("material"), matfile);
+    if (matfile.empty()) return refuse("no particle material");
+    std::vector<uint8_t> mb;
+    std::string me;
+    if (!fb_vfs_read(vfs, matfile, mb, me)) return refuse(me);
+    Json mat;
+    std::string mjerr;
+    if (!fb_parse_json(mb.data(), mb.size(), mat, mjerr) || mat.type != Json::Obj)
+        return refuse("particle material is not valid JSON");
+    const Json *passes = mat.get("passes");
+    if (!passes || passes->type != Json::Arr || passes->a.empty() || passes->a[0].type != Json::Obj)
+        return refuse("particle material has no pass");
+    const Json &p0 = passes->a[0];
+    std::string shader;
+    if (p0.get("shader")) fb_json_str(p0.get("shader"), shader);
+    if (!shader.empty() && shader != "genericparticle")
+        return refuse("particle shader '" + shader + "' unsupported");
+    if (const Json *combos = p0.get("combos"); combos && combos->type == Json::Obj) {
+        for (const auto &kv : combos->o) {
+            double cv = 0.0;
+            if (fb_json_num(&kv.second, cv) && cv != 0.0)
+                return refuse("particle shader combo '" + kv.first + "' unsupported");
+        }
+    }
+    std::string blending = "translucent";
+    if (p0.get("blending")) fb_json_str(p0.get("blending"), blending);
+    if (blending == "translucent" || blending.empty()) {
+        ps->additive = false;
+    } else if (blending == "additive") {
+        ps->additive = true;
+    } else if (blending == "normal" || blending == "disabled" || blending == "opaque") {
+        ps->additive = false;
+        ps->opaque = true;
+    } else {
+        return refuse("particle blending '" + blending + "' unsupported");
+    }
+    if (const Json *cs = p0.get("constantshadervalues"); cs && cs->type == Json::Obj) {
+        for (const auto &kv : cs->o) {
+            if (kv.first == "ui_editor_properties_overbright") {
+                double ob = 1.0;
+                if (fb_json_num(&kv.second, ob) && std::isfinite(ob)) ps->overbright = std::clamp(ob, 0.0, 100.0);
+            } else {
+                return refuse("particle material constant '" + kv.first + "' unsupported");
+            }
+        }
+    }
+    std::string tex_raw;
+    const Json *textures = p0.get("textures");
+    if (textures && textures->type == Json::Arr && !textures->a.empty()) {
+        const Json *t0 = fb_dyn_value(&textures->a[0]);
+        if (t0 && t0->type == Json::Str) tex_raw = t0->s;
+    }
+    if (tex_raw.empty() || tex_raw.rfind("_rt_", 0) == 0) return refuse("particle material needs one texture");
+    std::string terr;
+    ps->tex = fb_load_texture(cache, tex_raw, matfile, terr);
+    if (!ps->tex) return refuse(terr);
+    if (!ps->tex->frames.empty()) {
+        const TexFrame &f0 = ps->tex->frames[0];
+        for (const TexFrame &f : ps->tex->frames) {
+            if (std::fabs(f.ax - f0.ax) > 1e-6 || std::fabs(f.ay - f0.ay) > 1e-6 || std::fabs(f.bx - f0.bx) > 1e-6 ||
+                std::fabs(f.by - f0.by) > 1e-6)
+                return refuse("animated particle sprites need equal frame sizes");
+        }
+    }
+    /* Layer-level instanceoverride scales the system's values at run time (factors 0..100;
+     * colorn is 0..1 rgb, older color is 0..255 rgb). A scripted entry ({value, script})
+     * keeps its default as the base and is evaluated per spawn/step (M3.2j). */
+    if (const Json *ov = obj ? obj->get("instanceoverride") : nullptr; ov && ov->type == Json::Obj) {
+        const bool has_colorn = ov->get("colorn") != nullptr;
+        for (const auto &kv : ov->o) {
+            const std::string &k = kv.first;
+            const Json &v = kv.second;
+            if (k == "id") continue;
+            const bool scripted = fb_prop_script_src(&v) != nullptr;
+            if (v.type == Json::Obj && v.get("animation") && !scripted) continue;
+            if (k == "color" && has_colorn) continue;
+            auto factor = [&](double &f) {
+                if (scripted) {
+                    double bv = 1.0;
+                    if (fb_json_num(&v, bv)) f = bv;
+                } else if (!fb_json_num(&v, f)) {
+                    f = std::nan("");
+                }
+                if (!std::isfinite(f) || f < 0.0 || f > 100.0) {
+                    diag.add("%s: particle layer skipped (override '%s' out of range)", label.c_str(), k.c_str());
+                    return false;
+                }
+                return true;
+            };
+            double *slot = nullptr;
+            PropScript *psc = nullptr;
+            if (k == "count") {
+                slot = &ps->ov_count;
+                psc = &ps->sc_ov_count;
+            } else if (k == "rate") {
+                slot = &ps->ov_rate;
+                psc = &ps->sc_ov_rate;
+            } else if (k == "lifetime") {
+                slot = &ps->ov_lifetime;
+                psc = &ps->sc_ov_lifetime;
+            } else if (k == "size") {
+                slot = &ps->ov_size;
+                psc = &ps->sc_ov_size;
+            } else if (k == "alpha") {
+                slot = &ps->ov_alpha;
+                psc = &ps->sc_ov_alpha;
+            } else if (k == "speed") {
+                slot = &ps->ov_speed;
+                psc = &ps->sc_ov_speed;
+            } else if (k == "colorn" || k == "color") {
+                const double div = k == "color" ? 255.0 : 1.0;
+                double t[3] = {1, 1, 1};
+                double s = 0.0;
+                if (fb_json_num(&v, s) && std::isfinite(s)) {
+                    for (int c = 0; c < 3; c++) t[c] = s;
+                } else {
+                    double got3[3] = {1, 1, 1};
+                    int n = fb_json_vec(&v, got3, 3);
+                    if (n > 0)
+                        for (int c = 0; c < 3; c++) t[c] = c < n ? got3[c] : got3[0];
+                }
+                for (int c = 0; c < 3; c++) ps->ov_color[c] = std::clamp(t[c] / div, 0.0, 10.0);
+                if (scripted) {
+                    std::string pn = "instanceoverride." + k;
+                    (void)fb_compile_script(&v, label, pn.c_str(), ps->sc_ov_color, diag);
+                }
+                continue;
+            } else {
+                diag.add("%s: particle layer skipped (unsupported override '%s')", label.c_str(), k.c_str());
+                return false;
+            }
+            double f = 1.0;
+            if (!factor(f)) return false;
+            *slot = f;
+            if (scripted) {
+                std::string pn = "instanceoverride." + k;
+                (void)fb_compile_script(&v, label, pn.c_str(), *psc, diag);
+            }
+        }
+        if (!ps->sc_ov_lifetime.has() && ps->ov_lifetime < 0.001) {
+            diag.add("%s: particle layer skipped (override leaves no lifetime)", label.c_str());
+            return false;
+        }
+    }
+    out = ps;
+    return true;
+}
+
+/* Effective instanceoverride values at `now` (scripts override base factors when they return
+ * a usable value; static overrides just return their stored bases). */
+struct ParticleOv {
+    double count = 1.0, rate = 1.0, lifetime = 1.0, size = 1.0, alpha = 1.0, speed = 1.0;
+    double color[3] = {1.0, 1.0, 1.0};
+};
+
+static ParticleOv fb_p_eval_ov(const ParticleSystem &ps, double now) {
+    ParticleOv o;
+    o.count = ps.ov_count;
+    o.rate = ps.ov_rate;
+    o.lifetime = ps.ov_lifetime;
+    o.size = ps.ov_size;
+    o.alpha = ps.ov_alpha;
+    o.speed = ps.ov_speed;
+    for (int c = 0; c < 3; c++) o.color[c] = ps.ov_color[c];
+    ScriptValue r;
+    auto ev1 = [&](const PropScript &sc, double base, double &out) {
+        if (!sc.has()) return;
+        if (fb_script_eval(sc, ScriptValue::number(base), now, r)) {
+            double v = 0.0;
+            if (fb_script_to_num(r, v) && std::isfinite(v)) out = std::clamp(v, 0.0, 100.0);
+        }
+    };
+    ev1(ps.sc_ov_count, ps.ov_count, o.count);
+    ev1(ps.sc_ov_rate, ps.ov_rate, o.rate);
+    ev1(ps.sc_ov_lifetime, ps.ov_lifetime, o.lifetime);
+    ev1(ps.sc_ov_size, ps.ov_size, o.size);
+    ev1(ps.sc_ov_alpha, ps.ov_alpha, o.alpha);
+    ev1(ps.sc_ov_speed, ps.ov_speed, o.speed);
+    if (ps.sc_ov_color.has()) {
+        ScriptValue arg = ScriptValue::array({ScriptValue::number(ps.ov_color[0]),
+                                              ScriptValue::number(ps.ov_color[1]),
+                                              ScriptValue::number(ps.ov_color[2])});
+        if (fb_script_eval(ps.sc_ov_color, arg, now, r)) {
+            double v[3];
+            if (fb_script_to_vec(r, v, 3))
+                for (int c = 0; c < 3; c++) o.color[c] = std::clamp(v[c], 0.0, 10.0);
+        }
+    }
+    o.lifetime = std::clamp(o.lifetime, 0.001, 100.0);
+    return o;
+}
+
+static bool fb_p_spawn_one(ParticleSystem &ps, int ei) {
+    const ParticleOv ov = fb_p_eval_ov(ps, ps.script_now);
+    const int eff_max = (int)std::clamp((double)std::llround((double)ps.max * std::clamp(ov.count, 0.0, 100.0)), 0.0,
+                                        (double)ps.parts.size());
+    int slot = -1;
+    for (int i = 0; i < eff_max; i++) {
+        if (!ps.parts[(size_t)i].alive) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) return false;
+    const ParticleEmitter &em = ps.emitters[(size_t)ei];
+    ParticleAlive pt;
+    pt.alive = true;
+    if (em.shape == 0) {
+        double r1 = fb_prange(ps.rng, em.min[0], em.max[0], 1.0);
+        double r2 = fb_prange(ps.rng, em.min[1], em.max[1], 1.0);
+        if (fb_prng(ps.rng) < 0.5) r1 = -r1;
+        if (fb_prng(ps.rng) < 0.5) r2 = -r2;
+        pt.px = em.origin[0] + r1 * em.directions[0];
+        pt.py = em.origin[1] + r2 * em.directions[1];
+    } else {
+        double ang = fb_prng(ps.rng) * 6.28318530717958647692;
+        double rad = fb_prange(ps.rng, em.min[0], em.max[0], 1.0);
+        pt.px = em.origin[0] + std::cos(ang) * rad * em.directions[0];
+        pt.py = em.origin[1] + std::sin(ang) * rad * em.directions[1];
+        if (em.speed_max > 0.0) {
+            double sp = fb_prange(ps.rng, em.speed_min, em.speed_max, 1.0) * ov.speed;
+            pt.vx += std::cos(ang) * sp;
+            pt.vy += std::sin(ang) * sp;
+        }
+    }
+    pt.vx += fb_prange(ps.rng, ps.spawn.velocity.lo[0], ps.spawn.velocity.hi[0], ps.spawn.velocity.exponent) * ov.speed;
+    pt.vy += fb_prange(ps.rng, ps.spawn.velocity.lo[1], ps.spawn.velocity.hi[1], ps.spawn.velocity.exponent) * ov.speed;
+    if (ps.spawn.has_turbulent) {
+        const ParticleSpawn &sp = ps.spawn;
+        double phase = fb_prange(ps.rng, sp.turb_phase[0], sp.turb_phase[1], 1.0);
+        double speed = fb_prange(ps.rng, sp.turb_speed[0], sp.turb_speed[1], 1.0) * ov.speed;
+        double at = ps.sim_clock * sp.turb_timescale + phase;
+        double swing = fb_noise3(ps.noise_seed, at, 0.5, 0.5);
+        double turn = sp.turb_offset + sp.turb_scale * 3.14159265358979323846 * swing;
+        double x = sp.turb_forward[0], y = sp.turb_forward[1], z = sp.turb_forward[2];
+        double len = std::sqrt(x * x + y * y + z * z);
+        if (len >= 1e-6) {
+            double cs = std::cos(turn), sn = std::sin(turn);
+            pt.vx += (x * cs - y * sn) / len * speed;
+            pt.vy += (x * sn + y * cs) / len * speed;
+        }
+    }
+    pt.life = std::clamp(fb_prange(ps.rng, ps.spawn.life.lo, ps.spawn.life.hi, ps.spawn.life.exponent) * ov.lifetime,
+                         0.001, 600.0);
+    pt.age = 0.0;
+    pt.size = std::max(0.0, fb_prange(ps.rng, ps.spawn.size.lo, ps.spawn.size.hi, ps.spawn.size.exponent) * ov.size);
+    pt.alpha = std::clamp(fb_prange(ps.rng, ps.spawn.alpha.lo, ps.spawn.alpha.hi, ps.spawn.alpha.exponent) * ov.alpha,
+                          0.0, 1.0);
+    pt.r = std::clamp(fb_prange(ps.rng, ps.spawn.color.lo[0], ps.spawn.color.hi[0], ps.spawn.color.exponent) * ov.color[0], 0.0, 1.0);
+    pt.g = std::clamp(fb_prange(ps.rng, ps.spawn.color.lo[1], ps.spawn.color.hi[1], ps.spawn.color.exponent) * ov.color[1], 0.0, 1.0);
+    pt.b = std::clamp(fb_prange(ps.rng, ps.spawn.color.lo[2], ps.spawn.color.hi[2], ps.spawn.color.exponent) * ov.color[2], 0.0, 1.0);
+    pt.rot = fb_prange(ps.rng, ps.spawn.rotation.lo, ps.spawn.rotation.hi, ps.spawn.rotation.exponent);
+    pt.spin = fb_prange(ps.rng, ps.spawn.spin.lo, ps.spawn.spin.hi, ps.spawn.spin.exponent);
+    if (ps.tex && !ps.tex->frames.empty())
+        pt.rand_frame = (int)(fb_prng(ps.rng) * (double)ps.tex->frames.size()) % (int)ps.tex->frames.size();
+    pt.seed = ps.rng;
+    if (ps.renderer_kind == 2) {
+        pt.hist_count = 1;
+        pt.hist[0].x = pt.px;
+        pt.hist[0].y = pt.py;
+        pt.hist[0].t = 0.0;
+    }
+    ps.parts[(size_t)slot] = pt;
+    return true;
+}
+
+/* Splitmix64 hash pick (0..1) used by oscillators and turbulence picks. */
+static double fb_phash(uint64_t seed, uint64_t which) {
+    uint64_t z = seed ^ (which * 0x9E3779B97F4A7C15ull);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z ^= z >> 31;
+    return (double)(z >> 40) / (double)(1ull << 24);
+}
+
+static double fb_prange_hash(uint64_t seed, uint64_t which, double lo, double hi) {
+    if (hi < lo) std::swap(lo, hi);
+    return lo + (hi - lo) * fb_phash(seed, which);
+}
+
+static double fb_pfade(double t, const double blend[4]);
+
+static void fb_p_reset(ParticleSystem &ps) {
+    ps.started = false;
+    ps.burst_done = false;
+    ps.rng = 0x243f6a8885a308d3ull;
+    ps.sim_time = 0.0;
+    ps.sim_clock = 0.0;
+    ps.script_now = 0.0;
+    ps.parts.assign((size_t)std::max(0, ps.max), ParticleAlive{});
+    ps.emit_acc.assign(ps.emitters.size(), 0.0);
+}
+
+static void fb_p_step(ParticleSystem &ps, double dt) {
+    if (!ps.burst_done) {
+        for (size_t e = 0; e < ps.emitters.size(); e++) {
+            for (int k = 0; k < ps.emitters[e].burst; k++) {
+                if (!fb_p_spawn_one(ps, (int)e)) break;
+            }
+        }
+        ps.burst_done = true;
+    }
+    if (dt > 0.0) {
+        const ParticleOv ov_step = fb_p_eval_ov(ps, ps.script_now);
+        for (size_t e = 0; e < ps.emitters.size(); e++) {
+            const double rate = ps.emitters[e].rate * ov_step.rate;
+            if (rate <= 0.0) continue;
+            ps.emit_acc[e] += rate * dt;
+            int guard = 0;
+            while (ps.emit_acc[e] >= 1.0 && guard < 256) {
+                ps.emit_acc[e] -= 1.0;
+                guard++;
+                if (!fb_p_spawn_one(ps, (int)e)) break;
+            }
+            if (ps.emit_acc[e] >= 1.0) ps.emit_acc[e] = 0.0;
+        }
+        bool has_movement = false;
+        for (const ParticleOp &op : ps.ops)
+            if (op.kind == ParticleOp::Movement) has_movement = true;
+        for (ParticleAlive &pt : ps.parts) {
+            if (!pt.alive) continue;
+            pt.age += dt;
+            if (pt.age >= pt.life) {
+                pt.alive = false;
+                continue;
+            }
+            const double u = pt.life > 0.0 ? std::clamp(pt.age / pt.life, 0.0, 1.0) : 0.0;
+            for (size_t oi = 0; oi < ps.ops.size(); oi++) {
+                const ParticleOp &op = ps.ops[oi];
+                if (op.kind == ParticleOp::Movement) {
+                    pt.vx += op.gravity[0] * dt;
+                    pt.vy += op.gravity[1] * dt;
+                    if (op.drag > 0.0) {
+                        const double damp = std::exp(-op.drag * dt);
+                        pt.vx *= damp;
+                        pt.vy *= damp;
+                    }
+                    pt.px += pt.vx * dt;
+                    pt.py += pt.vy * dt;
+                } else if (op.kind == ParticleOp::ControlPointAttract) {
+                    /* M3.2f: pull toward control point + origin when within threshold. */
+                    const ParticleControl &ctl = ps.controls[(size_t)std::clamp(op.control, 0, 7)];
+                    const double tx = ctl.offset[0] + op.attract_origin[0] - pt.px;
+                    const double ty = ctl.offset[1] + op.attract_origin[1] - pt.py;
+                    const double tz = ctl.offset[2] + op.attract_origin[2];
+                    const double dist = std::sqrt(tx * tx + ty * ty + tz * tz);
+                    if (dist > 1e-3 && dist < op.attract_threshold) {
+                        const double pull = op.attract_scale * fb_pfade(u, op.blend) * dt / dist;
+                        pt.vx += tx * pull;
+                        pt.vy += ty * pull;
+                    }
+                } else if (op.kind == ParticleOp::Turbulence) {
+                    /* M3.2f: noise field pushes velocity each step (same per-particle picks). */
+                    const double phase = fb_prange_hash(pt.seed, (uint64_t)oi * 8ull + 0ull, op.turb_phase[0], op.turb_phase[1]);
+                    const double speed = fb_prange_hash(pt.seed, (uint64_t)oi * 8ull + 1ull, op.turb_speed[0], op.turb_speed[1]);
+                    const double along = ps.sim_clock * op.turb_timescale + phase;
+                    double push[3] = {0, 0, 0};
+                    fb_noise_field(ps.noise_seed, pt.px * op.turb_scale, pt.py * op.turb_scale, along, push);
+                    const double strength = speed * fb_pfade(u, op.blend) * dt;
+                    pt.vx += push[0] * op.mask[0] * strength;
+                    pt.vy += push[1] * op.mask[1] * strength;
+                }
+            }
+            if (!has_movement) {
+                pt.px += pt.vx * dt;
+                pt.py += pt.vy * dt;
+            }
+            if (ps.renderer_kind == 2) {
+                /* ropetrail: keep up to 32 position samples spanning ~trail_length seconds. */
+                if (pt.hist_count == 0) {
+                    pt.hist[0].x = pt.px;
+                    pt.hist[0].y = pt.py;
+                    pt.hist[0].t = 0.0;
+                    pt.hist_count = 1;
+                }
+                const double interval = ps.trail_length > 1e-6 ? std::max(1.0 / 60.0, ps.trail_length / 31.0) : 1e9;
+                const double last_t = pt.hist[pt.hist_count - 1].t;
+                if (pt.age - last_t >= interval - 1e-9) {
+                    if (pt.hist_count >= 32) {
+                        memmove(pt.hist, pt.hist + 1, 31 * sizeof(ParticleHistSample));
+                        pt.hist_count = 31;
+                    }
+                    pt.hist[pt.hist_count].x = pt.px;
+                    pt.hist[pt.hist_count].y = pt.py;
+                    pt.hist[pt.hist_count].t = pt.age;
+                    pt.hist_count++;
+                }
+            }
+        }
+        ps.sim_clock += dt;
+    }
+}
+
+/* Advances the deterministic simulation to scene time `target` (seconds). Steps are 1/60 s;
+ * time going backwards resets and replays. */
+static void fb_p_advance_to(ParticleSystem &ps, double target) {
+    if (!std::isfinite(target) || target < 0.0) target = 0.0;
+    ps.script_now = target;
+    const double step = 1.0 / 60.0;
+    if (!ps.started || target < ps.sim_time - 1e-9) {
+        fb_p_reset(ps);
+        int warm = (int)std::ceil(ps.warmup / step);
+        for (int i = 0; i < warm; i++) fb_p_step(ps, step);
+        ps.started = true;
+        ps.sim_time = 0.0;
+    }
+    double todo = target - ps.sim_time;
+    if (todo <= 1e-9) return;
+    /* ponytail: a jump longer than 4 s resyncs with 2 s of history instead of replaying it. */
+    if (todo > 4.0) {
+        fb_p_reset(ps);
+        int warm = (int)std::ceil(ps.warmup / step);
+        for (int i = 0; i < warm; i++) fb_p_step(ps, step);
+        ps.started = true;
+        ps.sim_time = target - 2.0;
+        todo = 2.0;
+    }
+    int steps = std::clamp((int)std::ceil(todo / step), 1, 480);
+    const double dt = todo / steps;
+    for (int i = 0; i < steps; i++) fb_p_step(ps, dt);
+    ps.sim_time = target;
+}
+
+struct ParticleLook {
+    double size = 1.0, len = 1.0, alpha = 1.0, r = 1.0, g = 1.0, b = 1.0, rot = 0.0;
+    double dx = 0.0, dy = 0.0; /* M3.2e oscillateposition displacement (layer units) */
+    int frame = 0;
+};
+
+/* M3.2e: deterministic per-particle oscillator blend envelope. */
+static double fb_pfade(double t, const double blend[4]) {
+    auto rise = [&](double from, double to) {
+        if (to - from < 1e-6) return t >= from ? 1.0 : 0.0;
+        return std::clamp((t - from) / (to - from), 0.0, 1.0);
+    };
+    double out = blend[2] >= 1.0 ? 1.0 : 1.0 - rise(blend[2], blend[3]);
+    return rise(blend[0], blend[1]) * out;
+}
+
+static void fb_p_look(const ParticleSystem &ps, const ParticleAlive &pt, ParticleLook &out) {
+    const double u = pt.life > 0.0 ? std::clamp(pt.age / pt.life, 0.0, 1.0) : 0.0;
+    out.size = pt.size;
+    out.len = pt.size;
+    out.alpha = pt.alpha;
+    out.r = pt.r;
+    out.g = pt.g;
+    out.b = pt.b;
+    out.rot = pt.rot + pt.spin * pt.age;
+    out.dx = 0.0;
+    out.dy = 0.0;
+    constexpr double kTau = 6.28318530717958647692;
+    for (size_t oi = 0; oi < ps.ops.size(); oi++) {
+        const ParticleOp &op = ps.ops[oi];
+        auto pick = [&](const double *range, uint64_t which) {
+            return range[0] + (range[1] - range[0]) * fb_phash(pt.seed, (uint64_t)oi * 8ull + which);
+        };
+        switch (op.kind) {
+        case ParticleOp::AlphaFade: {
+            double fi = op.fade_in > 0.0 ? std::min(1.0, u / op.fade_in) : 1.0;
+            double fo = op.fade_out > 0.0 ? std::min(1.0, (1.0 - u) / op.fade_out) : 1.0;
+            out.alpha *= fi * fo;
+            break;
+        }
+        case ParticleOp::SizeChange: {
+            double t = op.t1 > op.t0 ? std::clamp((u - op.t0) / (op.t1 - op.t0), 0.0, 1.0)
+                                     : (u >= op.t0 ? 1.0 : 0.0);
+            out.size *= op.start + (op.end - op.start) * t;
+            break;
+        }
+        case ParticleOp::AlphaChange: {
+            double t = op.t1 > op.t0 ? std::clamp((u - op.t0) / (op.t1 - op.t0), 0.0, 1.0)
+                                     : (u >= op.t0 ? 1.0 : 0.0);
+            out.alpha *= op.start + (op.end - op.start) * t;
+            break;
+        }
+        case ParticleOp::ColorChange: {
+            double t = op.t1 > op.t0 ? std::clamp((u - op.t0) / (op.t1 - op.t0), 0.0, 1.0)
+                                     : (u >= op.t0 ? 1.0 : 0.0);
+            out.r *= op.start3[0] + (op.end3[0] - op.start3[0]) * t;
+            out.g *= op.start3[1] + (op.end3[1] - op.start3[1]) * t;
+            out.b *= op.start3[2] + (op.end3[2] - op.start3[2]) * t;
+            break;
+        }
+        case ParticleOp::OscillateAlpha:
+        case ParticleOp::OscillateSize: {
+            /* frequency and phase picked per particle; value swings between the scale bounds,
+             * then blends from 1 toward that value over the blend envelope. */
+            double freq = pick(op.frequency, 0);
+            double phase = pick(op.phase, 1);
+            double sw = std::sin(kTau * freq * u + phase);
+            double val = op.osc_scale[0] + (op.osc_scale[1] - op.osc_scale[0]) * (0.5 + 0.5 * sw);
+            double weight = fb_pfade(u, op.blend);
+            val = 1.0 + (val - 1.0) * weight;
+            if (op.kind == ParticleOp::OscillateAlpha) out.alpha *= val;
+            else out.size *= val;
+            break;
+        }
+        case ParticleOp::OscillatePlace: {
+            /* displacement = mask * reach * (swing(u)*fade(u) - swing(0)*fade(0)) per axis;
+             * everything random is picked per particle (reach = scale pick slot 6). */
+            double reach = pick(op.osc_scale, 6);
+            for (int axis = 0; axis < 2; axis++) {
+                uint64_t which = (uint64_t)(2 * axis);
+                double freq = pick(op.frequency, which);
+                double phase = pick(op.phase, which + 1);
+                auto offset = [&](double tt) {
+                    return op.mask[axis] * reach * std::sin(kTau * freq * tt + phase) * fb_pfade(tt, op.blend);
+                };
+                double delta = offset(u) - offset(0.0);
+                if (axis == 0) out.dx += delta;
+                else out.dy += delta;
+            }
+            break;
+        }
+        default: break;
+        }
+    }
+    out.alpha = std::clamp(out.alpha, 0.0, 1.0);
+    out.r = std::clamp(out.r * ps.overbright, 0.0, 1.0);
+    out.g = std::clamp(out.g * ps.overbright, 0.0, 1.0);
+    out.b = std::clamp(out.b * ps.overbright, 0.0, 1.0);
+    /* M3.2g spritetrail: stretch along the velocity by length*speed, clamped to
+     * [minlength, maxlength] * particle size; the quad's local +v axis follows motion. */
+    out.len = out.size;
+    if (ps.renderer_kind == 1 && out.size > 0.0) {
+        const double speed = std::hypot(pt.vx, pt.vy);
+        if (speed > 1e-9) {
+            out.rot = std::atan2(-pt.vx, pt.vy);
+            const double lo = ps.trail_min * out.size;
+            const double hi = std::max(lo, ps.trail_max * out.size);
+            out.len = std::clamp(speed * ps.trail_length, lo, hi);
+        }
+    }
+    out.frame = 0;
+    if (ps.tex && !ps.tex->frames.empty()) {
+        int n = (int)ps.tex->frames.size();
+        if (ps.animation_random) {
+            out.frame = std::clamp(pt.rand_frame, 0, n - 1);
+        } else {
+            int f = (int)std::floor(u * ps.sequence_mult * (double)n);
+            out.frame = ((f % n) + n) % n;
+        }
+    }
+}
+
+/* ---------------- M3.2a text layers (Win32 GDI raster -> RGBA texture) ---------------- */
+
+/* Text is rasterized at 4x the scene-unit size (point size is treated as scene units, so a
+ * 10-unit glyph gets a 40 px bitmap) and the layer's quad uses the 1x logical size. */
+constexpr double kTextSupersample = 4.0;
+
+static std::wstring fb_utf16(const std::string &s) {
+    if (s.empty()) return std::wstring();
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    if (n <= 0) return std::wstring();
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], n);
+    return w;
+}
+
+/* Rasterizes UTF-8 text into a white RGBA bitmap whose alpha is glyph coverage. Text is
+ * drawn black on white into a top-down 32-bit DIB with grayscale antialiasing, then
+ * alpha = 255 - luminance. `font` is a VFS font file (fonts/*.ttf/.otf, registered privately
+ * with AddFontMemResourceEx) or a system face name. `alignment` left|center|right aligns
+ * lines horizontally. point size is treated as pixel height (clamped 4..512). */
+static bool fb_raster_text(const std::string &text, const std::string &font, double pointsize,
+                           const std::string &alignment, const Vfs &vfs, Texture &out, std::string &err) {
+    std::wstring wtext = fb_utf16(text);
+    if (wtext.empty()) wtext = L" ";
+    HDC dc = CreateCompatibleDC(nullptr);
+    if (!dc) {
+        err = "CreateCompatibleDC failed";
+        return false;
+    }
+    HANDLE font_res = nullptr;
+    std::string face = font.empty() ? "Segoe UI" : font;
+    bool is_file = face.find('/') != std::string::npos || face.find('\\') != std::string::npos;
+    std::string low = face;
+    for (char &ch : low) ch = (char)std::tolower((unsigned char)ch);
+    if (low.size() > 4 && (low.substr(low.size() - 4) == ".ttf" || low.substr(low.size() - 4) == ".otf"))
+        is_file = true;
+    if (is_file) {
+        std::vector<uint8_t> fbytes;
+        std::string ferr;
+        if (fb_vfs_read(vfs, face, fbytes, ferr) && !fbytes.empty() && fbytes.size() < 64u * 1024 * 1024) {
+            DWORD num = 0;
+            font_res = AddFontMemResourceEx(fbytes.data(), (DWORD)fbytes.size(), nullptr, &num);
+        }
+        size_t sl = face.find_last_of("/\\");
+        face = sl != std::string::npos ? face.substr(sl + 1) : face;
+        size_t dot = face.find_last_of('.');
+        if (dot != std::string::npos) face = face.substr(0, dot);
+    }
+    const int px = (int)std::lround(std::clamp(pointsize <= 0.0 ? 32.0 : pointsize, 4.0, 512.0) * kTextSupersample);
+    std::wstring wface = fb_utf16(face);
+    HFONT font_h = CreateFontW(-px, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                               CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
+                               wface.empty() ? L"Segoe UI" : wface.c_str());
+    if (!font_h) {
+        DeleteDC(dc);
+        if (font_res) RemoveFontMemResourceEx(font_res);
+        err = "CreateFontW failed";
+        return false;
+    }
+    HGDIOBJ old_font = SelectObject(dc, font_h);
+    std::vector<std::wstring> lines;
+    size_t start = 0;
+    for (size_t i = 0; i <= wtext.size(); i++) {
+        if (i == wtext.size() || wtext[i] == L'\n') {
+            size_t e = i;
+            if (e > start && wtext[e - 1] == L'\r') e--;
+            lines.push_back(wtext.substr(start, e - start));
+            start = i + 1;
+        }
+    }
+    if (lines.empty()) lines.push_back(L" ");
+    TEXTMETRICW tm;
+    GetTextMetricsW(dc, &tm);
+    int line_h = (int)tm.tmHeight + (int)tm.tmExternalLeading;
+    if (line_h <= 0) line_h = px + 2;
+    int max_w = 1;
+    std::vector<int> line_w;
+    for (const auto &ln : lines) {
+        SIZE sz = {0, 0};
+        if (!ln.empty()) GetTextExtentPoint32W(dc, ln.c_str(), (int)ln.size(), &sz);
+        line_w.push_back((int)sz.cx);
+        max_w = std::max(max_w, (int)sz.cx);
+    }
+    const int pad = 2;
+    int bw = max_w + pad * 2, bh = line_h * (int)lines.size() + pad * 2;
+    if (bw > 8192 || bh > 8192) {
+        SelectObject(dc, old_font);
+        DeleteObject(font_h);
+        DeleteDC(dc);
+        if (font_res) RemoveFontMemResourceEx(font_res);
+        err = "text bitmap too large";
+        return false;
+    }
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = bw;
+    bi.bmiHeader.biHeight = -bh;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void *bits = nullptr;
+    HDC memdc = CreateCompatibleDC(dc);
+    HBITMAP bmp = CreateDIBSection(memdc ? memdc : dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!memdc || !bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
+        if (memdc) DeleteDC(memdc);
+        SelectObject(dc, old_font);
+        DeleteObject(font_h);
+        DeleteDC(dc);
+        if (font_res) RemoveFontMemResourceEx(font_res);
+        err = "CreateDIBSection failed";
+        return false;
+    }
+    HGDIOBJ old_bmp = SelectObject(memdc, bmp);
+    memset(bits, 0xFF, (size_t)bw * (size_t)bh * 4);
+    SelectObject(memdc, font_h);
+    SetBkMode(memdc, TRANSPARENT);
+    SetTextColor(memdc, RGB(0, 0, 0));
+    std::string al = alignment;
+    for (char &ch : al) ch = (char)std::tolower((unsigned char)ch);
+    int align_mode = 1; /* center */
+    if (al == "left") align_mode = 0;
+    else if (al == "right") align_mode = 2;
+    for (size_t i = 0; i < lines.size(); i++) {
+        int lw = line_w[i];
+        int x = pad;
+        if (align_mode == 1) x = pad + (max_w - lw) / 2;
+        else if (align_mode == 2) x = pad + (max_w - lw);
+        int y = pad + (int)i * line_h;
+        RECT rc = {x, y, bw - pad, y + line_h};
+        DrawTextW(memdc, lines[i].c_str(), (int)lines[i].size(), &rc, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+    }
+    GdiFlush();
+    out.w = bw;
+    out.h = bh;
+    out.nearest = false;
+    out.extra.clear();
+    out.frames.clear();
+    out.rgba.assign((size_t)bw * (size_t)bh * 4, 0);
+    const uint8_t *src = (const uint8_t *)bits;
+    for (size_t i = 0; i < (size_t)bw * (size_t)bh; i++) {
+        unsigned lum = (src[i * 4 + 0] * 77u + src[i * 4 + 1] * 150u + src[i * 4 + 2] * 29u) >> 8;
+        unsigned a = 255u - std::min(255u, lum);
+        out.rgba[i * 4 + 0] = 255;
+        out.rgba[i * 4 + 1] = 255;
+        out.rgba[i * 4 + 2] = 255;
+        out.rgba[i * 4 + 3] = (uint8_t)a;
+    }
+    SelectObject(memdc, old_bmp);
+    DeleteObject(bmp);
+    DeleteDC(memdc);
+    SelectObject(dc, old_font);
+    DeleteObject(font_h);
+    DeleteDC(dc);
+    if (font_res) RemoveFontMemResourceEx(font_res);
+    return true;
+}
+
 static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
     Vfs vfs;
     int err_code = 0;
@@ -4580,6 +4665,7 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             sc.animated = true;
             sc.dynamic = true;
         }
+        if (L.kind == LayerKind::Particle && L.particle && L.particle->has_override_script()) sc.dynamic = true;
         bool has_scroll = false, has_blur = false, fx_playing = false;
         for (const LayerEffect &ef : L.effects) {
             if (ef.kind == EffectKind::Scroll && (std::fabs(ef.scroll_x) > 1e-9 || std::fabs(ef.scroll_y) > 1e-9))
@@ -4588,6 +4674,9 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             auto animating = [](const Timeline &tl) { return tl.any() && !tl.paused; };
             if (animating(ef.anim_color) || animating(ef.anim_alpha) || animating(ef.anim_brightness) ||
                 animating(ef.anim_speed) || animating(ef.anim_repeat) || animating(ef.anim_blur))
+                fx_playing = true;
+            if (ef.sc_color.has() || ef.sc_alpha.has() || ef.sc_brightness.has() || ef.sc_speed.has() ||
+                ef.sc_repeat.has() || ef.sc_blur.has())
                 fx_playing = true;
         }
         if (L.sprite || has_playing || has_scroll || fx_playing) sc.dynamic = true;
@@ -4717,6 +4806,17 @@ static void fb_layer_look(const Layer &L, double t, LayerLook &lk) {
                     for (int k = 0; k < 3; k++)
                         if (std::isfinite(o[k])) c[k] = o[k];
             }
+            if (ef.sc_color.has()) {
+                ScriptValue r;
+                double sv[3];
+                ScriptValue arg = ScriptValue::array(
+                    {ScriptValue::number(ef.r), ScriptValue::number(ef.g), ScriptValue::number(ef.b)});
+                if (fb_script_eval(ef.sc_color, arg, t, r) && fb_script_to_vec(r, sv, 3)) {
+                    c[0] = sv[0];
+                    c[1] = sv[1];
+                    c[2] = sv[2];
+                }
+            }
             lk.tint_r *= std::clamp(c[0], 0.0, 4.0);
             lk.tint_g *= std::clamp(c[1], 0.0, 4.0);
             lk.tint_b *= std::clamp(c[2], 0.0, 4.0);
@@ -4728,6 +4828,11 @@ static void fb_layer_look(const Layer &L, double t, LayerLook &lk) {
                 double b[1] = {ef.alpha}, o[1] = {ef.alpha};
                 if (fb_tl_eval(ef.anim_alpha, b, o, 1, t) && std::isfinite(o[0])) a = o[0];
             }
+            if (ef.sc_alpha.has()) {
+                ScriptValue r;
+                double sv = 0.0;
+                if (fb_script_eval(ef.sc_alpha, ScriptValue::number(ef.alpha), t, r) && fb_script_to_num(r, sv)) a = sv;
+            }
             lk.alpha_mul *= std::clamp(a, 0.0, 4.0);
             break;
         }
@@ -4736,6 +4841,13 @@ static void fb_layer_look(const Layer &L, double t, LayerLook &lk) {
             if (ef.anim_brightness.any()) {
                 double b[1] = {ef.brightness}, o[1] = {ef.brightness};
                 if (fb_tl_eval(ef.anim_brightness, b, o, 1, t) && std::isfinite(o[0])) v = o[0];
+            }
+            if (ef.sc_brightness.has()) {
+                ScriptValue r;
+                double sv = 0.0;
+                if (fb_script_eval(ef.sc_brightness, ScriptValue::number(ef.brightness), t, r) &&
+                    fb_script_to_num(r, sv))
+                    v = sv;
             }
             v = std::clamp(v, 0.0, 8.0);
             lk.tint_r *= v;
@@ -4757,6 +4869,26 @@ static void fb_layer_look(const Layer &L, double t, LayerLook &lk) {
                 if (fb_tl_eval(ef.anim_repeat, b, o, 2, t)) {
                     if (std::isfinite(o[0])) rx = o[0];
                     if (std::isfinite(o[1])) ry = o[1];
+                }
+            }
+            if (ef.sc_speed.has()) {
+                ScriptValue r;
+                double sv[2];
+                ScriptValue arg =
+                    ScriptValue::array({ScriptValue::number(ef.scroll_x), ScriptValue::number(ef.scroll_y)});
+                if (fb_script_eval(ef.sc_speed, arg, t, r) && fb_script_to_vec(r, sv, 2)) {
+                    sx = sv[0];
+                    sy = sv[1];
+                }
+            }
+            if (ef.sc_repeat.has()) {
+                ScriptValue r;
+                double sv[2];
+                ScriptValue arg =
+                    ScriptValue::array({ScriptValue::number(ef.repeat_x), ScriptValue::number(ef.repeat_y)});
+                if (fb_script_eval(ef.sc_repeat, arg, t, r) && fb_script_to_vec(r, sv, 2)) {
+                    rx = sv[0];
+                    ry = sv[1];
                 }
             }
             sx = std::clamp(sx, -100.0, 100.0);
@@ -4783,6 +4915,16 @@ static void fb_layer_look(const Layer &L, double t, LayerLook &lk) {
                 if (fb_tl_eval(ef.anim_blur, b, o, 2, t)) {
                     if (std::isfinite(o[0])) bx = o[0];
                     if (std::isfinite(o[1])) by = o[1];
+                }
+            }
+            if (ef.sc_blur.has()) {
+                ScriptValue r;
+                double sv[2];
+                ScriptValue arg =
+                    ScriptValue::array({ScriptValue::number(ef.blur_x), ScriptValue::number(ef.blur_y)});
+                if (fb_script_eval(ef.sc_blur, arg, t, r) && fb_script_to_vec(r, sv, 2)) {
+                    bx = sv[0];
+                    by = sv[1];
                 }
             }
             lk.has_blur = true;
@@ -5874,6 +6016,18 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                     fb_win_scene_close(fx);
                     return -71;
                 }
+                /* fx-script: brightness script 0.5 + 0.25*runtime on white -> 128 at t=0,
+                 * 0.625 -> 159 at t=0.5 */
+                if (std::abs(at(a, 30, 26, 2) - 128) > 2 || std::abs(at(a, 30, 26, 1) - 128) > 2 ||
+                    std::abs(at(a, 30, 26, 0) - 128) > 2) {
+                    fb_win_scene_close(fx);
+                    return -98;
+                }
+                if (std::abs(at(b, 30, 26, 2) - 159) > 3 || std::abs(at(b, 30, 26, 1) - 159) > 3 ||
+                    std::abs(at(b, 30, 26, 0) - 159) > 3) {
+                    fb_win_scene_close(fx);
+                    return -98;
+                }
                 fb_win_scene_close(fx);
             }
         }
@@ -6086,6 +6240,44 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 std::fabs(us.parts[0].vy - 5.0 * std::sin(turn)) > 1e-9 ||
                 std::fabs(us.parts[0].px - 0.1 * 5.0 * std::cos(turn)) > 1e-9)
                 return -87;
+        }
+        /* M3.2j particle instanceoverride scripts evaluated at spawn/step time. */
+        {
+            const char *doc =
+                "{\"value\":1.0,\"script\":\"export function update(value) { return 0.5 + 2.0 * engine.runtime; }\"}";
+            Json j;
+            std::string err;
+            Diag dg;
+            if (!fb_parse_json((const uint8_t *)doc, strlen(doc), j, err)) return -99;
+            PropScript sc;
+            if (!fb_compile_script(&j, "t", "override.size", sc, dg)) return -99;
+            ParticleSystem ps;
+            ps.max = 4;
+            ps.ov_size = 1.0;
+            ps.sc_ov_size = sc;
+            ParticleEmitter em;
+            em.shape = 0;
+            em.rate = 0.0;
+            em.burst = 0;
+            em.min[0] = em.min[1] = 0.0;
+            em.max[0] = em.max[1] = 0.0;
+            ps.emitters.push_back(em);
+            ps.spawn.size = {2.0, 2.0, 1.0};
+            ps.spawn.life = {1.0, 1.0, 1.0};
+            ps.spawn.alpha = {1.0, 1.0, 1.0};
+            ps.spawn.color = {{1, 1, 1}, {1, 1, 1}, 1.0};
+            fb_p_reset(ps);
+            ps.burst_done = true;
+            ps.script_now = 0.5;
+            ParticleOv ov = fb_p_eval_ov(ps, ps.script_now);
+            if (std::fabs(ov.size - 1.5) > 1e-9) return -99;
+            if (!fb_p_spawn_one(ps, 0)) return -99;
+            if (std::fabs(ps.parts[0].size - 3.0) > 1e-9) return -100;
+            ps.sc_ov_size.prog.reset();
+            ps.ov_size = 0.25;
+            ps.script_now = 0.7;
+            ov = fb_p_eval_ov(ps, 0.7);
+            if (std::fabs(ov.size - 0.25) > 1e-9) return -100;
         }
         /* M3.2a text fixture: GDI-rasterized text layers (white multi-line + red label). */
         {

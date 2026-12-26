@@ -248,7 +248,8 @@ $sceneJson = @'
       "effects": [ { "file": "effects/blur/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_scale": "0.5 0.5" } } ] } ] },
     { "id": 17, "name": "swirl", "particle": "particles/swirl.json", "visible": true },
     { "id": 18, "name": "script-dot", "solid": true, "origin": { "value": "24 6 0", "script": "export function update(value) { return [value[0] + (engine.runtime - Math.floor(engine.runtime)) * 2.0, value[1], 0]; }" }, "size": "2 2", "color": "1 0.8 0.2", "alpha": 1.0, "visible": true },
-    { "id": 19, "name": "comet", "particle": "particles/comet.json", "visible": true }
+    { "id": 19, "name": "comet", "particle": "particles/comet.json", "visible": true,
+      "instanceoverride": { "size": { "value": 1.0, "script": "export function update(value) { return 0.8 + 0.3 * Math.sin(engine.runtime * 4.0); }" } } }
   ]
 }
 '@

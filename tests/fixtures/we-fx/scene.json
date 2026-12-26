@@ -30,6 +30,8 @@
           "c0": [
             { "frame": 0, "value": 0.5, "front": { "enabled": false } },
             { "frame": 10, "value": 1.0, "back": { "enabled": false } }
-          ] } } } } ] } }
+          ] } } } } ] } },
+    { "id": 6, "name": "fx-script", "solid": true, "origin": "30 10 0", "size": "4 4", "color": "1 1 1", "alpha": 1.0, "visible": true,
+      "effects": [ { "file": "effects/brightness/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_brightness": { "value": 0.5, "script": "export function update(value) { return 0.5 + 0.25 * engine.runtime; }" } } } ] } ] }
   ]
 }

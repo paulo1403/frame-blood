@@ -203,6 +203,13 @@
 - [x] Fixture: comet.json in we-scene at 58,20 moving left with ropetrail 0.5; selftest exclusion + presence/motion checks -95/-96; we-script loop script returns array (fixes -93).
 - [x] Verification: probe scene rc=0 / gpu rc=0 (repeated runs), blood check/lint/test(55)/build, live smoke, docs+version 0.23.0, commit+push+CI.
 
+### Task 25: M3.2j SceneScript effect constants + particle override scripts (0.24.0)
+
+- [x] Reordered script structs/runtime before effect/particle helpers; LayerEffect sc_* fields; parse_fx_script in fb_parse_layer_effects; script evaluation after timelines in fb_layer_look; effect scripts set dynamic.
+- [x] Particle override refactor: ov_* bases + sc_ov_* scripts parsed; ParticleOv/fb_p_eval_ov; spawn applies count/lifetime/size/alpha/speed/color; step multiplies rate; script_now from advance target; dynamic flag for override scripts.
+- [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
+
 ### Task 4: Verify + docs + push
 
 - [x] Local: two-screen screenshot — secondary DISPLAY2 shows `01-horizon`, primary DISPLAY1 shows `02-peak`, icons visible; rotation confirmed with 2s interval.

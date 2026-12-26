@@ -170,6 +170,12 @@ deferred (`docs/linux-status.md`).
   each step), rendered as ribbon of stretched quads along segments within the trail window
   in both CPU raster_particles and GPU (emit_quad, 32 quads capacity per particle); fixture
   we-scene `comet` + checks -95/-96, unit history check -97; GPU-vs-CPU selftest green.
+- **M3.2j SceneScript effect constants + particle overrides (DONE, 0.24.0)**: effect pass
+  constants may bind scripts (tint/opacity/brightness/scroll speed/repeat/blur scale),
+  evaluated in fb_layer_look after timelines; particle instanceoverride values may be
+  scripted (base ov_* stored, sc_ov_* compiled, fb_p_eval_ov per spawn/step applies
+  count/rate/lifetime/size/alpha/speed/colorn); fixtures we-fx fx-script (brightness 128->159)
+  and we-scene comet size script; unit checks -99/-100; GPU compare green.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (shader translator +
   user's WE `assets/` dir; frame-rust reaches ~94.8% of stock shaders - very large);
   SceneScript (embedded QuickJS; property scripts, mouse/time/audio input); puppet `.mdl`

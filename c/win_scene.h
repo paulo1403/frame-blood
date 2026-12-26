@@ -40,6 +40,8 @@
  *     origin/scale/angles/color/alpha/brightness/visible, evaluated after timelines.
  *   - M3.2i ropetrail renderer: per-particle 32-sample position history drawn as a ribbon of
  *     stretched quads over the last `length` seconds in CPU and GPU paths.
+ *   - M3.2j SceneScript for effect constants (tint/opacity/brightness/scroll/blur) and
+ *     particle instanceoverride factors/colors, evaluated per frame/spawn/step.
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes
