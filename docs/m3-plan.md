@@ -336,6 +336,11 @@ deferred (`docs/linux-status.md`).
 - **M3.5b 3D multi-part + vn smooth normals + material JSON (DONE, 0.67.0)**: part arrays with
   per-part TRS/material/texture; vn per-vertex shading, GPU per-texture-run draw items;
   fixture we-model3d2 (-315..-317) and GPU compare (-130..-133).
+- **M3.6 BloodHeroUI control panel (DONE, 0.68.0)**: `frame-blood ui` spawns the separate
+  `frame-blood-ui` executable (workspace member `uiapp/`, BloodHeroUI v0.1.4 on pkg/ui):
+  library scan/search, path open, Apply/Play, toasts, appearance + autostart settings;
+  pure helpers in library.blood (VM-tested). UI deps stay out of the root package so VM
+  tests keep passing (62/62).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

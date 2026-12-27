@@ -73,3 +73,7 @@ jobs:
       - name: Build (Windows)
         if: runner.os == 'Windows'
         run: blood build frame_blood.main -o frame-blood.exe
+
+      - name: Build UI panel (Windows)
+        if: runner.os == 'Windows'
+        run: blood build frame_blood_ui.main -o frame-blood-ui.exe

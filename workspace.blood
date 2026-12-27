@@ -1,0 +1,7 @@
+/// frame-blood workspace: wallpaper engine (root package) + BloodHeroUI control panel (uiapp/).
+/// The panel is a separate package so the engine package stays free of UI dependencies
+/// (its VM tests would otherwise be refused for host effects).
+Workspace {
+    toolchain: "0.0.23"
+    members: [".", "uiapp"]
+}

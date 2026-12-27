@@ -1,0 +1,12 @@
+/// frame-blood-ui entry point: opens the BloodHeroUI control panel.
+namespace frame_blood_ui
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    provide { ui.WindowHost } {
+        provide { frame_blood.win.User32 } {
+            provide { frame_blood.win.Desktop } {
+                frame_blood_ui.panel.open()
+            }
+        }
+    }
+}

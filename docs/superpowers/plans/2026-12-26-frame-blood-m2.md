@@ -210,6 +210,12 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 69: M3.6 BloodHeroUI control panel (`frame-blood ui`, separate uiapp package) (0.68.0)
+
+- [x] Workspace split: root frame_blood package free of UI deps (VM tests pass 62/62); uiapp/frame_blood_ui package on BloodHeroUI v0.1.4 (ui, ui.app, hero.core/theme/hero) depending on frame_blood via .Path.
+- [x] Panel: Library/Settings, discover() scan, search/list_box, path open, Apply/Play (detached sibling engine), toasts, theme + autostart switches; library.blood pure helpers VM-tested; `frame-blood ui` spawns sibling frame-blood-ui.
+- [x] Verification: blood check/lint clean; VM tests 62/62; builds frame-blood.exe + frame-blood-ui.exe; live smoke screenshot of the panel window; docs+version 0.68.0; commit+push+CI.
+
 ### Task 68: M3.5b 3D multi-part models + per-vertex vn smooth normals + material JSON (0.67.0)
 
 - [x] Part arrays with per-part mesh/texture/material/color/light/ambient/TRS; OBJ vn parsing and per-vertex smooth lighting; per-part texture draw runs on GPU.

@@ -1,0 +1,18 @@
+/// frame-blood-ui: BloodHeroUI control panel for frame-blood (separate executable).
+/// GPL-3.0. Built on BloodHeroUI (HeroUI v3 design system on pkg/ui, Apache-2.0).
+Package {
+    name: "frame_blood_ui"
+    version: "0.68.0"
+    entry: "frame_blood_ui.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "hero.core", source: .Git { url: "https://github.com/Porabuild/BloodHeroUI.git", tag: "v0.1.4", path: "packages/core" } }
+        Dep { name: "hero.theme", source: .Git { url: "https://github.com/Porabuild/BloodHeroUI.git", tag: "v0.1.4", path: "packages/theme" } }
+        Dep { name: "hero", source: .Git { url: "https://github.com/Porabuild/BloodHeroUI.git", tag: "v0.1.4", path: "packages/components" } }
+        Dep { name: "frame_blood", source: .Path { path: ".." }, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["SystemParametersInfoW", "fb_win_*"]
+    }
+}

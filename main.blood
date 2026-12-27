@@ -482,10 +482,42 @@ fn autostart(action: str) -> u8 needs { std.sys.Stdio, frame_blood.win.Desktop }
     }
 }
 
+/// Starts the separate BloodHeroUI panel executable (frame-blood-ui) sitting next to this one.
+fn run_panel() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let exe = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => { return 1 } }
+    if exe.is_empty() { return 1 }
+    let dir0 = std.path.parent(exe) ?? "."
+    let dir = if dir0.is_empty() { "." } else { dir0 }
+    let name = if std.os.target() is .Windows { "frame-blood-ui.exe" } else { "frame-blood-ui" }
+    let ui_exe = std.path.join(dir, name)
+    let exists = std.sys.Fs.exists(ui_exe) ?? false
+    if !exists {
+        std.sys.Stdio.eprintln("frame-blood: control panel executable not found next to this binary: $ui_exe")
+        std.sys.Stdio.eprintln("frame-blood: build it with 'blood build frame_blood_ui.main -o frame-blood-ui.exe' (or run frame-blood-ui directly)")
+        return 1
+    }
+    let cmd = std.sys.command(ui_exe)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Capture
+        stderr: .Capture
+        own_group: false
+        reset_sigpipe: false
+        detached: false
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { .. } => { return 1 } }
+    let rc: u8 = match try { child.close_exit()? } catch { std.sys.IoError { .. } => { return 1 } } {
+        .Code(code) => code,
+        _ => 1,
+    }
+    rc
+}
+
 fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, frame_blood.win.User32, frame_blood.win.Desktop, frame_blood.linux_host.Desktop } {
     match frame_blood.cli.parse(args) {
         .Help => write_line(frame_blood.cli.help_text())
         .Version => write_line(frame_blood.cli.version_text())
+        .Ui => run_panel()
         .Doctor => doctor()
         .Apply { path } => apply_wallpaper(path)
         .Live { path, every_secs, shuffle, volume } => run_live(path, every_secs, shuffle, volume)

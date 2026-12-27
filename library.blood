@@ -1,0 +1,124 @@
+/// Wallpaper library helpers for the frame-blood control panel (pure, VM-testable).
+namespace frame_blood.library
+
+@derive(Copy, Eq)
+pub enum MediaKind { Image, Video, Scene }
+
+/// ASCII-lowercase copy of `s`.
+pub fn ascii_lower(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let lc: u32 = if c >= 65 && c <= 90 { c + 32 } else { c }
+        std.text.push_char(mut out, std.text.Char(lc))
+    }
+    out
+}
+
+/// Final path component of a Windows or POSIX path.
+pub fn base_name(path: str) -> str {
+    let start: u64 = 0
+    let n = path.len()
+    let i: u64 = 0
+    while i < n {
+        let c = path.byte(i)
+        if c == 47 || c == 92 { start = i + 1 }
+        i += 1
+    }
+    let out = ""
+    let k: u64 = start
+    while k < n {
+        std.text.push_ascii(mut out, std.text.Ascii(path.byte(k)))
+        k += 1
+    }
+    out
+}
+
+/// Lowercase extension of the final path component without the dot ("" if none).
+pub fn extension_of(path: str) -> str {
+    let base = base_name(path)
+    let parts = base.split(".")
+    if parts.len() < 2 { return "" }
+    ascii_lower(parts[parts.len() - 1])
+}
+
+/// Name without its extension (for display labels).
+pub fn stem_of(path: str) -> str {
+    let base = base_name(path)
+    let last_dot: u64 = 0
+    let has_dot = false
+    let i: u64 = 0
+    while i < base.len() {
+        if base.byte(i) == 46 {
+            last_dot = i
+            has_dot = true
+        }
+        i += 1
+    }
+    if !has_dot || last_dot == 0 { return base }
+    let s = ""
+    let k: u64 = 0
+    while k < last_dot {
+        std.text.push_ascii(mut s, std.text.Ascii(base.byte(k)))
+        k += 1
+    }
+    s
+}
+
+/// Classifies a plain file name by extension (images and videos).
+pub fn classify_file(name: str) -> Option<MediaKind> {
+    let ext = extension_of(name)
+    if ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "bmp" || ext == "gif" || ext == "webp" {
+        return .Some(.Image)
+    }
+    if ext == "mp4" || ext == "mkv" || ext == "webm" || ext == "avi" || ext == "mov" || ext == "m4v" {
+        return .Some(.Video)
+    }
+    .None
+}
+
+/// Short uppercase badge for a media kind.
+pub fn kind_label(kind: MediaKind) -> str {
+    match kind {
+        .Image => "IMAGE"
+        .Video => "VIDEO"
+        .Scene => "SCENE"
+    }
+}
+
+test "ascii_lower lowercases ASCII letters" {
+    assert ascii_lower("C:\\Pics\\MyPhoto.PNG") == "c:\\pics\\myphoto.png"
+}
+
+test "base_name handles both separators" {
+    assert base_name("C:\\Pics\\Beach.JPG") == "Beach.JPG"
+    assert base_name("scenes/forest/scene.json") == "scene.json"
+    assert base_name("plain") == "plain"
+}
+
+test "extension_of finds the last dot of the file name" {
+    assert extension_of("C:\\Pics\\Beach.JPG") == "jpg"
+    assert extension_of("C:\\Pics\\noext") == ""
+    assert extension_of("C:\\Pics\\a.b.c.WebM") == "webm"
+    assert extension_of("dir.v1/plain") == ""
+}
+
+test "stem_of strips the extension" {
+    assert stem_of("C:\\Pics\\Beach.JPG") == "Beach"
+    assert stem_of("loop.mp4") == "loop"
+    assert stem_of("plain") == "plain"
+}
+
+test "classify_file recognizes images and videos" {
+    assert classify_file("a.png") is .Some(.Image)
+    assert classify_file("B.JPEG") is .Some(.Image)
+    assert classify_file("clip.mp4") is .Some(.Video)
+    assert classify_file("clip.WEBM") is .Some(.Video)
+    assert classify_file("notes.txt") is .None
+    assert classify_file("scene.json") is .None
+}
+
+test "kind_label names kinds" {
+    assert kind_label(.Image) == "IMAGE"
+    assert kind_label(.Video) == "VIDEO"
+    assert kind_label(.Scene) == "SCENE"
+}

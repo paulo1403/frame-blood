@@ -1,11 +1,12 @@
 /// Command-line parsing for frame-blood. Pure functions, testable in the VM.
 namespace frame_blood.cli
 
-pub const VERSION: str = "0.67.0"
+pub const VERSION: str = "0.68.0"
 
 pub enum Command {
     Help
     Version
+    Ui
     Doctor
     Apply { path: str }
     Live { path: str, every_secs: u64, shuffle: bool, volume: u64 }
@@ -23,6 +24,10 @@ pub fn parse(args: Vec<str>) -> Command {
     let first = args[0]
     if first == "--help" || first == "-h" || first == "help" { return .Help }
     if first == "--version" || first == "-V" || first == "version" { return .Version }
+    if first == "ui" {
+        if args.len() == 1 { return .Ui }
+        return .Unknown { arg: args[1].clone() }
+    }
     if first == "doctor" { return .Doctor }
     if first == "apply" && args.len() >= 2 { return .Apply { path: args[1].clone() } }
     if first == "video" && args.len() >= 2 && args[1] == "--resume" {
@@ -93,15 +98,20 @@ pub fn parse(args: Vec<str>) -> Command {
 }
 
 pub fn version_text() -> str {
-    "frame-blood 0.67.0\n"
+    "frame-blood 0.68.0\n"
 }
 
 pub fn help_text() -> str {
-    "frame-blood 0.67.0 - experimental live wallpaper engine in Blood\n\nUsage:\n  frame-blood --help                    Show this help\n  frame-blood --version                 Show the version\n  frame-blood doctor                    Show the detected platform and backend\n  frame-blood apply <image>             Set a static wallpaper image\n  frame-blood live <image|video|folder> [--every SECONDS] [--shuffle] [--volume 0-100]\n                                        Show behind desktop icons until Ctrl+C (Windows; Linux X11)\n  frame-blood live --resume             Resume the last saved live playlist or image/video\n  frame-blood video <file|project-dir> [--volume 0-100]\n                                        Play a looping video behind desktop icons, muted by default (Windows, M2)\n  frame-blood video --resume             Resume the last saved video with its volume\n  frame-blood scene <project-dir>       Show a static Wallpaper Engine scene behind desktop icons (Windows, M3.0)\n  frame-blood scene --resume            Resume the last saved scene with cursor parallax\n  frame-blood autostart on|off|status   Enable, disable or query launch at sign-in (Windows)\n\nWindows live/video/scene show a tray icon: left-click pauses/resumes, right-click for Pause/Next/Quit.\n\nM0: static images on Windows (SystemParametersInfoW) and Linux (GNOME, KDE, Sway, X11/feh).\nM1: live host window behind desktop icons on Windows.\nM2: mixed image+video playlists, multi-monitor, Linux X11 host, video wallpapers (Windows via Media Foundation), auto-pause (fullscreen/battery/lock), optional audio, persistent config.\nM3.0: static Wallpaper Engine scenes (PKG/TEX/LZ4/BC, CPU compositor; needs a user-provided scene, no WE shaders).\n"
+    "frame-blood 0.68.0 - experimental live wallpaper engine in Blood\n\nUsage:\n  frame-blood --help                    Show this help\n  frame-blood --version                 Show the version\n  frame-blood ui                        Open the BloodHeroUI control panel (library, apply/play, settings)\n  frame-blood doctor                    Show the detected platform and backend\n  frame-blood apply <image>             Set a static wallpaper image\n  frame-blood live <image|video|folder> [--every SECONDS] [--shuffle] [--volume 0-100]\n                                        Show behind desktop icons until Ctrl+C (Windows; Linux X11)\n  frame-blood live --resume             Resume the last saved live playlist or image/video\n  frame-blood video <file|project-dir> [--volume 0-100]\n                                        Play a looping video behind desktop icons, muted by default (Windows, M2)\n  frame-blood video --resume             Resume the last saved video with its volume\n  frame-blood scene <project-dir>       Show a static Wallpaper Engine scene behind desktop icons (Windows, M3.0)\n  frame-blood scene --resume            Resume the last saved scene with cursor parallax\n  frame-blood autostart on|off|status   Enable, disable or query launch at sign-in (Windows)\n\nWindows live/video/scene show a tray icon: left-click pauses/resumes, right-click for Pause/Next/Quit.\n\nM0: static images on Windows (SystemParametersInfoW) and Linux (GNOME, KDE, Sway, X11/feh).\nM1: live host window behind desktop icons on Windows.\nM2: mixed image+video playlists, multi-monitor, Linux X11 host, video wallpapers (Windows via Media Foundation), auto-pause (fullscreen/battery/lock), optional audio, persistent config.\nM3.0: static Wallpaper Engine scenes (PKG/TEX/LZ4/BC, CPU compositor; needs a user-provided scene, no WE shaders).\n"
 }
 
 test "no arguments shows help" {
     assert parse([]) is .Help
+}
+
+test "ui opens the control panel" {
+    assert parse(["ui"]) is .Ui
+    assert parse(["ui", "extra"]) is .Unknown { arg: "extra" }
 }
 
 test "--version is version" {
@@ -238,7 +248,7 @@ test "help mentions apply, live, video and options" {
     assert help_text().contains("video --resume")
     assert help_text().contains("--every")
     assert help_text().contains("--shuffle")
-    assert help_text().contains("0.67.0")
+    assert help_text().contains("0.68.0")
 }
 
 
