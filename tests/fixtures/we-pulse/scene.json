@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "pulsed", "solid": true, "origin": "32 18 0", "size": "8 8", "color": "0.784314 0.313725 0.156863", "alpha": 1.0, "visible": true,
+      "effects": [ { "file": "effects/pulse/effect.json", "passes": [ { "constantshadervalues": {
+        "amount": 1.0, "speed": 1.0, "phase": 3.14159265, "power": 1.0,
+        "bounds": "0 1", "tintlow": "0.5 1 1", "tinthigh": "1 1 1", "noiseamount": 0.0
+      } } ] } ] }
+  ]
+}

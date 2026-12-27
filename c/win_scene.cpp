@@ -2056,7 +2056,7 @@ struct LayerTween {
  * Built-in stock effect names recognised by path (effects/<kind>/effect.json) or by the
  * project-local effect definition/material text. Parameters are read from every pass's
  * constantshadervalues with the editor's ui_editor_properties_* uniforms. */
-enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21 };
+enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22 };
 
 constexpr double kBlurPxPerScale = 8.0;
 constexpr int kMaxBlurRadiusPx = 64;
@@ -2073,6 +2073,14 @@ struct ColorPost {
     bool threshold_on = false; /* M3.2v: hard luma threshold */
     bool bright_pass = false; /* M3.2y bloom bright-pass: zero pixels with luma < threshold */
     double threshold = 0.5;
+    /* M3.9 pulse: per-frame factor k = pow(smoothstep(bounds, sin(t*speed+phase-pi/2)*.5+.5)*amount, power) */
+    bool pulse_on = false;
+    bool pulse_color = true;
+    bool pulse_alpha = false;
+    int pulse_blend_mode = 9; /* WE BLENDMODE combo; 9 = add (stock default) */
+    double pulse_k = 0.0;
+    double pulse_low[3] = {1.0, 1.0, 1.0};
+    double pulse_high[3] = {1.0, 1.0, 1.0};
 };
 
 struct ShaderFx;
@@ -2112,6 +2120,12 @@ struct LayerEffect {
     double pixel_x = 1.0, pixel_y = 1.0;   /* Pixelate: block size = round(scale * 8) pixels */
     /* M3.3a chromatic aberration */
     double chroma_strength = 0.0;          /* radial R/B shift factor (0..0.5 of pixel distance) */
+    /* M3.9 pulse (stock pulse.frag approximation; noise texture term ignored in v1) */
+    double pulse_amount = 1.0, pulse_speed = 3.0, pulse_phase = 0.0, pulse_power = 1.0;
+    double pulse_bounds[2] = {0.0, 1.0};
+    double pulse_low[3] = {1.0, 1.0, 1.0}, pulse_high[3] = {1.0, 1.0, 1.0};
+    bool pulse_color = true, pulse_alpha = false;
+    int pulse_blend_mode = 9;
     /* M3.4a/c clean-room custom post-effect shader chain (GLSL subset translated to HLSL + CPU eval) */
     std::vector<std::shared_ptr<ShaderFx>> shader_passes;
     /* M3.2b timelines on effect parameters (c0..) sampled at the scene clock */
@@ -7061,6 +7075,7 @@ static int fb_effect_kind_token(const std::string &text) {
     if (l.find("pixelate") != std::string::npos) return (int)EffectKind::Pixelate;
     if (l.find("chromatic") != std::string::npos || l.find("aberration") != std::string::npos)
         return (int)EffectKind::ChromaticAberration;
+    if (l.find("pulse") != std::string::npos) return (int)EffectKind::Pulse;
     return -1;
 }
 
@@ -10454,6 +10469,64 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &tex
             le.chroma_strength = std::clamp(std::isfinite(s) ? s : 0.2, 0.0, 0.5);
             break;
         }
+        case EffectKind::Pulse: {
+            /* M3.9 stock pulse: corpus instances mostly use short material keys; accept both. */
+            auto pnum = [&](const char *uik, const char *shortk, double fallback) {
+                double v = 0.0;
+                if (fb_passes_const_num(inst_passes, uik, v)) return v;
+                if (fb_passes_const_num(def_passes, uik, v)) return v;
+                if (fb_passes_const_num(inst_passes, shortk, v)) return v;
+                if (fb_passes_const_num(def_passes, shortk, v)) return v;
+                return fallback;
+            };
+            auto pvec = [&](const char *uik, const char *shortk, double *out, int n) {
+                if (fb_passes_const_vec(inst_passes, uik, out, n)) return true;
+                if (fb_passes_const_vec(def_passes, uik, out, n)) return true;
+                if (fb_passes_const_vec(inst_passes, shortk, out, n)) return true;
+                if (fb_passes_const_vec(def_passes, shortk, out, n)) return true;
+                return false;
+            };
+            auto combo_num = [&](const char *name, double fallback) {
+                for (int sel = 0; sel < 2; sel++) {
+                    const Json *ps = sel == 0 ? inst_passes : def_passes;
+                    if (!ps || ps->type != Json::Arr) continue;
+                    for (int pi = (int)ps->a.size() - 1; pi >= 0; pi--) {
+                        const Json &p = ps->a[(size_t)pi];
+                        if (p.type != Json::Obj) continue;
+                        const Json *cb = p.get("combos");
+                        if (!cb || cb->type != Json::Obj) continue;
+                        const Json *cv = cb->get(name);
+                        if (!cv) continue;
+                        const Json *dv = fb_dyn_value(cv);
+                        double v = 0.0;
+                        if (dv && fb_json_num(dv, v)) return v;
+                        bool b = false;
+                        if (dv && fb_json_bool(dv, b)) return b ? 1.0 : 0.0;
+                    }
+                }
+                return fallback;
+            };
+            le.pulse_amount = std::clamp(pnum("ui_editor_properties_pulse_amount", "amount", 1.0), 0.0, 4.0);
+            le.pulse_speed = std::clamp(pnum("ui_editor_properties_pulse_speed", "speed", 3.0), 0.0, 40.0);
+            le.pulse_phase = std::clamp(pnum("ui_editor_properties_pulse_phase", "phase", 0.0), -12.5663706, 12.5663706);
+            le.pulse_power = std::clamp(pnum("ui_editor_properties_power", "power", 1.0), 0.0, 8.0);
+            double bnd[2] = {0.0, 1.0};
+            pvec("ui_editor_properties_pulse_bounds", "bounds", bnd, 2);
+            le.pulse_bounds[0] = std::isfinite(bnd[0]) ? bnd[0] : 0.0;
+            le.pulse_bounds[1] = std::isfinite(bnd[1]) ? bnd[1] : 1.0;
+            double lo[3] = {1.0, 1.0, 1.0}, hi[3] = {1.0, 1.0, 1.0};
+            pvec("ui_editor_properties_tint_low", "tintlow", lo, 3);
+            pvec("ui_editor_properties_tint_high", "tinthigh", hi, 3);
+            for (int k = 0; k < 3; k++) {
+                le.pulse_low[k] = std::clamp(std::isfinite(lo[k]) ? lo[k] : 1.0, 0.0, 4.0);
+                le.pulse_high[k] = std::clamp(std::isfinite(hi[k]) ? hi[k] : 1.0, 0.0, 4.0);
+            }
+            le.pulse_alpha = combo_num("PULSEALPHA", 0.0) != 0.0;
+            le.pulse_color = combo_num("PULSECOLOR", 1.0) != 0.0;
+            le.pulse_blend_mode = (int)std::llround(combo_num("BLENDMODE", 9.0));
+            /* noiseamount/noisespeed (stock noise texture term) ignored in v1. */
+            break;
+        }
         case EffectKind::CustomShader: {
             /* M3.4a/c: project-local GLSL-subset post-effect passes chained (passes[].shader;
              * pass N>0 reads pass N-1 output as its primary sampler; passes[].textures maps
@@ -12904,6 +12977,8 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             if (ef.kind == EffectKind::CustomShader && !ef.shader_passes.empty() && ef.shader_passes[0] &&
                 ef.shader_passes[0]->valid)
                 has_blur = true;
+            if (ef.kind == EffectKind::Pulse && ef.pulse_amount > 1e-9 && ef.pulse_speed > 1e-9)
+                fx_playing = true;
             auto animating = [](const Timeline &tl) { return tl.any() && !tl.paused; };
             if (animating(ef.anim_color) || animating(ef.anim_alpha) || animating(ef.anim_brightness) ||
                 animating(ef.anim_speed) || animating(ef.anim_repeat) || animating(ef.anim_blur) ||
@@ -13126,6 +13201,24 @@ static inline void fb_xf_apply_d(double &r, double &g, double &b, const ColorXf 
     rr = std::clamp(rr, 0.0, 1.0);
     gg = std::clamp(gg, 0.0, 1.0);
     bb = std::clamp(bb, 0.0, 1.0);
+    if (post.pulse_on && post.pulse_color) {
+        /* M3.9 stock pulse color: ApplyBlending(mode, rgb*tintlow, rgb*tinthigh, k). */
+        const double kk = std::clamp(post.pulse_k, 0.0, 1.0);
+        auto blend1 = [&](double base, double low, double high) {
+            const double A = base * low, B = base * high;
+            switch (post.pulse_blend_mode) {
+            case 5: return std::min(A, B);
+            case 10: return std::max(A, B);
+            case 2: return A + (A * B - A) * kk;
+            case 7: return A + ((1.0 - (1.0 - A) * (1.0 - B)) - A) * kk;
+            case 9: return A + ((A + B) - A) * kk;
+            default: return A + (B - A) * kk;
+            }
+        };
+        rr = std::clamp(blend1(rr, post.pulse_low[0], post.pulse_high[0]), 0.0, 1.0);
+        gg = std::clamp(blend1(gg, post.pulse_low[1], post.pulse_high[1]), 0.0, 1.0);
+        bb = std::clamp(blend1(bb, post.pulse_low[2], post.pulse_high[2]), 0.0, 1.0);
+    }
     if (post.posterize >= 2.0) {
         /* M3.2v posterize: round to (levels - 1) steps. */
         const double n = post.posterize - 1.0;
@@ -13151,11 +13244,14 @@ static inline void fb_xf_apply_d(double &r, double &g, double &b, const ColorXf 
  * transform, clamp, premultiply). */
 static inline void fb_xf_premul(const ColorXf &xf, const ColorPost &post, double &r, double &g, double &b,
                                 double a) {
-    if ((xf.identity && post.vibrance == 0.0 && post.posterize < 2.0 && !post.threshold_on && !post.bright_pass) ||
+    if ((xf.identity && post.vibrance == 0.0 && post.posterize < 2.0 && !post.threshold_on && !post.bright_pass &&
+         !post.pulse_on) ||
         !(a > 1e-9))
         return;
-    double sr = r / a, sg = g / a, sb = b / a;
+    const double a0 = a;
+    double sr = r / a0, sg = g / a0, sb = b / a0;
     fb_xf_apply_d(sr, sg, sb, xf, post);
+    if (post.pulse_on && post.pulse_alpha) a = std::clamp(a0 * post.pulse_k, 0.0, 1.0);
     r = sr * a;
     g = sg * a;
     b = sb * a;
@@ -13512,6 +13608,24 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
         case EffectKind::Threshold: {
             lk.post.threshold_on = true;
             lk.post.threshold = std::clamp(ef.threshold, 0.0, 1.0);
+            break;
+        }
+        case EffectKind::Pulse: {
+            /* M3.9: k = pow(smoothstep(bounds, sin(t*speed + phase - pi/2)*.5+.5) * amount, power). */
+            const double s01 = std::sin(t * ef.pulse_speed + (ef.pulse_phase - 1.57079632679)) * 0.5 + 0.5;
+            double lo = ef.pulse_bounds[0], hi = ef.pulse_bounds[1];
+            if (!(hi > lo)) hi = lo + 1e-4;
+            const double x = std::clamp((s01 - lo) / (hi - lo), 0.0, 1.0);
+            const double sm = x * x * (3.0 - 2.0 * x);
+            lk.post.pulse_on = true;
+            lk.post.pulse_color = ef.pulse_color;
+            lk.post.pulse_alpha = ef.pulse_alpha;
+            lk.post.pulse_blend_mode = ef.pulse_blend_mode;
+            lk.post.pulse_k = std::pow(std::max(sm * ef.pulse_amount, 0.0), std::max(ef.pulse_power, 0.0));
+            for (int k = 0; k < 3; k++) {
+                lk.post.pulse_low[k] = ef.pulse_low[k];
+                lk.post.pulse_high[k] = ef.pulse_high[k];
+            }
             break;
         }
         case EffectKind::DirectionalBlur: {
@@ -18436,6 +18550,53 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -323;
             }
         }
+        /* M3.9 stock pulse effect: t=0 full add-blend, t=pi zero pulse (tintlow only). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-pulse";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "unsupported") != nullptr || strstr(diag, "ignored") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -326;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                    return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                           std::abs(at(x, y, 0) - B) <= tol;
+                };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -326;
+                }
+                /* t=0: sin(phase-pi/2)=1 -> k=1, mode9 add: (200,80,40)*(0.5,1,1)+(200,80,40) clamped. */
+                if (!near3(32, 18, 255, 160, 80, 6)) {
+                    fb_win_scene_close(fx);
+                    return -327;
+                }
+                fb_win_scene_set_time(fx, 3.14159265);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -327;
+                }
+                /* t=pi: sin=-1 -> k=0 -> rgb*tintlow only. */
+                if (!near3(32, 18, 100, 80, 40, 6)) {
+                    fb_win_scene_close(fx);
+                    return -328;
+                }
+                if (!near3(20, 18, 26, 51, 77, 4)) {
+                    fb_win_scene_close(fx);
+                    return -328;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -326;
+            }
+        }
         return 0;
     }
     return 0;
@@ -18460,7 +18621,7 @@ struct FbGpu {
     ID3D11BlendState *blend_add = nullptr; /* additive particle blending (ONE, ONE) */
     ID3D11BlendState *blend_none = nullptr; /* blur passes write their result directly */
     ID3D11Buffer *cb_blur = nullptr;        /* float2 dir; int radius; float pad */
-    ID3D11Buffer *cb_color = nullptr;       /* M3.2t 3x4 color transform rows (64 bytes) */
+    ID3D11Buffer *cb_color = nullptr;       /* M3.2t 3x4 color transform rows + pulse rows (112 bytes) */
     ID3D11Buffer *cb_shader = nullptr;      /* M3.4a custom shader uniforms (16 float4 slots = 256 bytes) */
     ID3D11Buffer *cb_shader_vs = nullptr;   /* M3.4l custom vertex shader uniforms (16 float4 slots) */
     std::map<const ShaderFx *, ID3D11PixelShader *> custom_ps; /* M3.4a compiled custom shaders */
@@ -18503,7 +18664,7 @@ const char kFbGpuVS[] =
     "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.pos, 0.0, 1.0); o.uv = i.uv; o.col = i.col; return o; }\n";
 
 const char kFbGpuPS[] =
-    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; };\n"
+    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; };\n"
     "Texture2D tex0 : register(t0);\n"
     "SamplerState smp0 : register(s0);\n"
     "struct PSIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 col : COLOR0; };\n"
@@ -18531,6 +18692,23 @@ const char kFbGpuPS[] =
     "    } else if (cpad.w > 0.5) {\n"
     "        float tl = dot(rgb, float3(0.299, 0.587, 0.114));\n"
     "        rgb = tl >= cpad.z ? float3(1.0, 1.0, 1.0) : float3(0.0, 0.0, 0.0);\n"
+    "    }\n"
+    "    if (prow2.x > 0.5 || prow2.y > 0.5) {\n"
+    "        float pk = prow1.z;\n"
+    "        float kk = clamp(pk, 0.0, 1.0);\n"
+    "        if (prow2.x > 0.5) {\n"
+    "            float3 A = rgb * prow0.xyz;\n"
+    "            float3 B = rgb * float3(prow0.w, prow1.x, prow1.y);\n"
+    "            int mode = (int)(prow1.w + 0.5);\n"
+    "            float3 blended = A + (B - A) * kk;\n"
+    "            if (mode == 9) blended = A + ((A + B) - A) * kk;\n"
+    "            else if (mode == 2) blended = A + ((A * B) - A) * kk;\n"
+    "            else if (mode == 7) blended = A + (((1.0 - (1.0 - A) * (1.0 - B))) - A) * kk;\n"
+    "            else if (mode == 5) blended = min(A, B);\n"
+    "            else if (mode == 10) blended = max(A, B);\n"
+    "            rgb = saturate(blended);\n"
+    "        }\n"
+    "        if (prow2.y > 0.5) o.a = saturate(o.a * pk);\n"
     "    }\n"
     "    return float4(rgb * o.a, o.a);\n"
     "}\n";
@@ -19026,7 +19204,7 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
         }
         {
             D3D11_BUFFER_DESC cbd = {};
-            cbd.ByteWidth = 64;
+            cbd.ByteWidth = 112; /* 16 color floats + 12 pulse floats (M3.9) */
             cbd.Usage = D3D11_USAGE_DYNAMIC;
             cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -19847,11 +20025,16 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         auto set_color_cb = [&](const ColorXf &xf, const ColorPost &post) {
             D3D11_MAPPED_SUBRESOURCE cm = {};
             if (SUCCEEDED(ctx->Map(g->cb_color, 0, D3D11_MAP_WRITE_DISCARD, 0, &cm)) && cm.pData) {
-                const float rows[16] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
+                const float rows[28] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
                                         (float)xf.m[1][0], (float)xf.m[1][1], (float)xf.m[1][2], (float)xf.m[1][3],
                                         (float)xf.m[2][0], (float)xf.m[2][1], (float)xf.m[2][2], (float)xf.m[2][3],
                                         (float)post.vibrance, (float)post.posterize, (float)post.threshold,
-                                        post.bright_pass ? 2.0f : (post.threshold_on ? 1.0f : 0.0f)};
+                                        post.bright_pass ? 2.0f : (post.threshold_on ? 1.0f : 0.0f),
+                                        (float)post.pulse_low[0], (float)post.pulse_low[1], (float)post.pulse_low[2],
+                                        (float)post.pulse_high[0], (float)post.pulse_high[1], (float)post.pulse_high[2],
+                                        (float)post.pulse_k, (float)post.pulse_blend_mode,
+                                        post.pulse_on && post.pulse_color ? 1.0f : 0.0f,
+                                        post.pulse_on && post.pulse_alpha ? 1.0f : 0.0f, 0.0f, 0.0f};
                 memcpy(cm.pData, rows, sizeof(rows));
                 ctx->Unmap(g->cb_color, 0);
             }
@@ -21765,6 +21948,65 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(rcs);
                 fb_win_scene_close(rcs);
+            }
+        }
+        /* M3.9: stock pulse effect GPU vs CPU at 256x144 (t=0). */
+        if (result == 0) {
+            const char *pudir = "tests/fixtures/we-pulse";
+            FbScene *pus = nullptr;
+            if (fb_win_scene_open((const uint8_t *)pudir, strlen(pudir), &pus, nullptr, 0) != 0 || !pus) {
+                result = -146;
+            } else {
+                if (fb_win_scene_gpu_prepare(pus, dev, ctx, nullptr, 0) != 0) {
+                    result = -146;
+                } else {
+                    fb_win_scene_set_time(pus, 0.0);
+                    if (fb_win_scene_gpu_draw(pus, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -147;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mV2 = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mV2);
+                        if (FAILED(hr) || !mV2.pData) {
+                            result = -147;
+                        } else {
+                            if (fb_win_scene_compose(pus, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -147;
+                            } else {
+                                size_t badV2 = 0;
+                                int mdV2 = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mV2.pData), mV2.RowPitch,
+                                                    cpu.data(), W, H, &badV2, &mdV2)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-pulse: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badV2, W * H, mdV2);
+                                    result = -148;
+                                } else {
+                                    /* layer centered world (32,18) -> px (128,72): t=0 expect (255,160,80). */
+                                    const uint8_t *gr =
+                                        reinterpret_cast<const uint8_t *>(mV2.pData) + (size_t)72 * mV2.RowPitch;
+                                    const uint8_t *crr = cpu.data() + (size_t)72 * (size_t)W * 4;
+                                    auto close_to = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                                    if (!close_to(gr[128 * 4 + 0], 255, 9) || !close_to(gr[128 * 4 + 1], 160, 9) ||
+                                        !close_to(gr[128 * 4 + 2], 80, 9) || !close_to(crr[128 * 4 + 2], 255, 9) ||
+                                        !close_to(crr[128 * 4 + 1], 160, 9) || !close_to(crr[128 * 4 + 0], 80, 9) ||
+                                        !close_to(gr[16 * 4 + 0], 26, 6) || !close_to(gr[16 * 4 + 2], 77, 6)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest pulse pixel: gpu=(%d,%d,%d) cpu=(%d,%d,%d) bg=(%d,%d,%d)\n",
+                                                gr[128 * 4 + 0], gr[128 * 4 + 1], gr[128 * 4 + 2], crr[128 * 4 + 2],
+                                                crr[128 * 4 + 1], crr[128 * 4 + 0], gr[16 * 4 + 0], gr[16 * 4 + 1],
+                                                gr[16 * 4 + 2]);
+                                        result = -149;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(pus);
+                fb_win_scene_close(pus);
             }
         }
     } while (0);
