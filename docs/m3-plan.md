@@ -375,6 +375,11 @@ deferred (`docs/linux-status.md`).
   UV-mode sway: rotated aspect axes, noise.g phase, 4 sine + 4 cosine harmonics pow(|x|,p)*sign
   summed * strength^2*0.005: CPU raster_layer stage, GPU aux3 SRV t3/s3 + frow0..2 rows
   (240 B); fixture we-foliage (-340..-342, GPU -162..-165); corpus unsupported-effect 212.
+- **M3.14 stock `waterripple` effect (DONE, 0.76.0)**: EffectKind::WaterRipple + parsing
+  (ripplestrength/animationspeed/ripple_scale/scrollspeed/scrolldirection/ratio) + normal/mask
+  texture resolution by name from textures[1..2]; two scrolling normal samples -> normalized
+  xy offset * strength^2 * mask: CPU raster_layer stage, GPU aux4/aux5 SRV t4/t5 + rrow0..2
+  rows (288 B); fixture we-ripple (-343..-346, GPU -166..-169); corpus unsupported-effect 195.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

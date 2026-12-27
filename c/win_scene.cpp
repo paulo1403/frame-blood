@@ -2056,7 +2056,7 @@ struct LayerTween {
  * Built-in stock effect names recognised by path (effects/<kind>/effect.json) or by the
  * project-local effect definition/material text. Parameters are read from every pass's
  * constantshadervalues with the editor's ui_editor_properties_* uniforms. */
-enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26 };
+enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26, WaterRipple = 27 };
 
 constexpr double kBlurPxPerScale = 8.0;
 constexpr int kMaxBlurRadiusPx = 64;
@@ -2103,6 +2103,12 @@ struct ColorPost {
     double foliage_nzx = 1.0, foliage_nzy = 1.0, foliage_c = 1.0, foliage_s = 0.0, foliage_scale = 0.05;
     double foliage_time = 0.0;
     const Texture *foliage_noise = nullptr;
+    /* M3.14 stock waterripple: two scrolling normal-map samples -> UV offset */
+    bool ripple_on = false;
+    double ripple_strength = 0.1, ripple_anim = 0.15, ripple_scale = 1.0, ripple_ratio = 1.0;
+    double ripple_aspect = 1.0, ripple_time = 0.0, ripple_scrollx = 0.0, ripple_scrolly = 0.0;
+    const Texture *ripple_normal = nullptr;
+    const Texture *ripple_mask = nullptr;
 };
 
 struct ShaderFx;
@@ -2163,6 +2169,10 @@ struct LayerEffect {
     double foliage_strength = 0.4, foliage_speed = 5.0, foliage_power = 1.0, foliage_phase = 0.5;
     double foliage_ratio = 0.3, foliage_scale = 0.05, foliage_dir = 0.0;
     std::shared_ptr<Texture> foliage_noise;
+    /* M3.14 stock waterripple (perspective/specular ignored) */
+    double ripple_strength = 0.1, ripple_anim = 0.15, ripple_scale = 1.0, ripple_scroll = 0.0;
+    double ripple_dir = 0.0, ripple_ratio = 1.0;
+    std::shared_ptr<Texture> ripple_normal, ripple_mask;
     /* M3.9 pulse (stock pulse.frag approximation; noise texture term ignored in v1) */
     double pulse_amount = 1.0, pulse_speed = 3.0, pulse_phase = 0.0, pulse_power = 1.0;
     double pulse_bounds[2] = {0.0, 1.0};
@@ -7124,6 +7134,7 @@ static int fb_effect_kind_token(const std::string &text) {
     if (l.find("filmgrain") != std::string::npos) return (int)EffectKind::FilmGrain;
     if (l.find("foliagesway") != std::string::npos || l.find("foliage") != std::string::npos)
         return (int)EffectKind::FoliageSway;
+    if (l.find("waterripple") != std::string::npos) return (int)EffectKind::WaterRipple;
     return -1;
 }
 
@@ -10815,6 +10826,66 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &tex
             }
             break;
         }
+        case EffectKind::WaterRipple: {
+            /* M3.14 stock waterripple (PERSPECTIVE=0 path): strength, animationspeed, scale,
+             * scrollspeed/scrolldirection, ratio + normal and opacity-mask textures. */
+            auto rnum = [&](std::initializer_list<const char *> keys, double fallback) {
+                for (const char *k : keys) {
+                    double v = 0.0;
+                    if (fb_passes_const_num(inst_passes, k, v)) return v;
+                    if (fb_passes_const_num(def_passes, k, v)) return v;
+                }
+                return fallback;
+            };
+            le.ripple_strength =
+                std::clamp(rnum({"ui_editor_properties_ripple_strength", "ripplestrength"}, 0.1), 0.0, 1.0);
+            le.ripple_anim = std::clamp(rnum({"ui_editor_properties_animation_speed", "animationspeed"}, 0.15), 0.0, 0.5);
+            le.ripple_scale = std::clamp(rnum({"ui_editor_properties_ripple_scale", "scale"}, 1.0), 0.0, 10.0);
+            le.ripple_scroll = std::clamp(rnum({"ui_editor_properties_scroll_speed", "scrollspeed"}, 0.0), 0.0, 0.5);
+            le.ripple_dir = rnum({"ui_editor_properties_scroll_direction", "scrolldirection", "direction"}, 0.0);
+            le.ripple_ratio = std::clamp(rnum({"ui_editor_properties_ratio", "ratio"}, 1.0), -10.0, 10.0);
+            /* Texture slots: stock layout [null, mask, normal]; older scenes [null, normal, mask].
+             * Pick the normal map by name ("normal"); the other slot is the opacity mask. */
+            std::string trefs[2];
+            auto pickr = [&](const Json *ps) {
+                if (!ps || ps->type != Json::Arr) return;
+                for (int pi = (int)ps->a.size() - 1; pi >= 0; pi--) {
+                    const Json &p = ps->a[(size_t)pi];
+                    if (p.type != Json::Obj) continue;
+                    const Json *ts = p.get("textures");
+                    if (!ts || ts->type != Json::Arr || ts->a.size() < 2) continue;
+                    std::string r1, r2;
+                    if (trefs[0].empty() && fb_json_str(&ts->a[1], r1) && !r1.empty()) trefs[0] = r1;
+                    if (trefs[1].empty() && ts->a.size() >= 3 && fb_json_str(&ts->a[2], r2) && !r2.empty()) trefs[1] = r2;
+                    if (!trefs[0].empty() || !trefs[1].empty()) return;
+                }
+            };
+            pickr(inst_passes);
+            pickr(def_passes);
+            std::string normalRef, maskRef;
+            for (int k = 0; k < 2; k++) {
+                std::string low = trefs[k];
+                for (char &c : low) c = (char)std::tolower((unsigned char)c);
+                if (low.empty()) continue;
+                if (low.find("normal") != std::string::npos) {
+                    if (normalRef.empty()) normalRef = trefs[k];
+                } else if (maskRef.empty()) {
+                    maskRef = trefs[k];
+                }
+            }
+            if (!normalRef.empty()) {
+                std::string terr;
+                auto ntex = fb_load_texture(texcache, normalRef, file, terr);
+                if (ntex && ntex->valid_image(0)) le.ripple_normal = ntex;
+            }
+            if (!maskRef.empty()) {
+                std::string terr;
+                auto mtex = fb_load_texture(texcache, maskRef, file, terr);
+                if (mtex && mtex->valid_image(0)) le.ripple_mask = mtex;
+            }
+            /* PERSPECTIVE combo and SPECULAR combo ignored in v1. */
+            break;
+        }
         case EffectKind::CustomShader: {
             /* M3.4a/c: project-local GLSL-subset post-effect passes chained (passes[].shader;
              * pass N>0 reads pass N-1 output as its primary sampler; passes[].textures maps
@@ -13274,6 +13345,9 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             if (ef.kind == EffectKind::FilmGrain && ef.grain_noise && ef.grain_strength > 1e-9) fx_playing = true;
             if (ef.kind == EffectKind::FoliageSway && ef.foliage_noise && ef.foliage_strength > 1e-9 && ef.foliage_speed > 0.0)
                 fx_playing = true;
+            if (ef.kind == EffectKind::WaterRipple && ef.ripple_normal && ef.ripple_strength > 1e-9 &&
+                (ef.ripple_anim > 1e-9 || ef.ripple_scroll > 1e-9))
+                fx_playing = true;
             auto animating = [](const Timeline &tl) { return tl.any() && !tl.paused; };
             if (animating(ef.anim_color) || animating(ef.anim_alpha) || animating(ef.anim_brightness) ||
                 animating(ef.anim_speed) || animating(ef.anim_repeat) || animating(ef.anim_blur) ||
@@ -14174,6 +14248,22 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
             lk.post.foliage_time = t;
             break;
         }
+        case EffectKind::WaterRipple: {
+            const double asp = L.h > 1e-9 ? L.w / L.h : 1.0;
+            lk.post.ripple_normal = ef.ripple_normal.get();
+            lk.post.ripple_mask = ef.ripple_mask.get();
+            lk.post.ripple_on = ef.ripple_normal && ef.ripple_strength > 1e-9;
+            lk.post.ripple_strength = ef.ripple_strength;
+            lk.post.ripple_anim = ef.ripple_anim;
+            lk.post.ripple_scale = ef.ripple_scale;
+            lk.post.ripple_ratio = ef.ripple_ratio;
+            lk.post.ripple_aspect = asp;
+            lk.post.ripple_time = t;
+            const double sp = ef.ripple_scroll * ef.ripple_scroll * t;
+            lk.post.ripple_scrollx = -std::sin(ef.ripple_dir) * sp;
+            lk.post.ripple_scrolly = std::cos(ef.ripple_dir) * sp;
+            break;
+        }
         case EffectKind::CustomShader: {
             for (const auto &fx : ef.shader_passes) {
                 if (!fx || !fx->valid) continue;
@@ -14744,6 +14834,45 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                             }
                             su += look.post.foliage_nzx * look.post.foliage_amp * ss;
                             sv += look.post.foliage_nzy * look.post.foliage_amp * sc;
+                        }
+                    }
+                    if (look.post.ripple_on && look.post.ripple_normal) {
+                        /* M3.14 stock waterripple: two scrolling normal samples; the normalized
+                         * xy sum displaces the UV by strength^2 * mask (mask optionally sampled). */
+                        const Texture *nt = look.post.ripple_normal;
+                        const int nw = nt->image_w(0), nh = nt->image_h(0);
+                        const uint8_t *nrgba = nt->image_rgba(0);
+                        if (nrgba && nw > 0 && nh > 0) {
+                            const double ra = look.post.ripple_time * look.post.ripple_anim * look.post.ripple_anim;
+                            const double sx = look.post.ripple_scrollx, sy = look.post.ripple_scrolly;
+                            const double sc = look.post.ripple_scale, asp = look.post.ripple_aspect;
+                            const double t0x = (u + ra + sx) * sc * asp;
+                            const double t0y = (v + ra + sy) * sc * look.post.ripple_ratio;
+                            const double t1x = (u * 1.333 - ra + sx) * sc * asp;
+                            const double t1y = (v * 1.333 - ra + sy) * sc * look.post.ripple_ratio;
+                            double r1, g1, b1, a1, r2, g2, b2, a2;
+                            fb_texel_raw(nrgba, nw, nh, nt->nearest, true, t0x, t0y, r1, g1, b1, a1);
+                            fb_texel_raw(nrgba, nw, nh, nt->nearest, true, t1x, t1y, r2, g2, b2, a2);
+                            const double nx = (r1 * 2.0 - 1.0) + (r2 * 2.0 - 1.0);
+                            const double ny = (g1 * 2.0 - 1.0) + (g2 * 2.0 - 1.0);
+                            const double nz = b1 * 2.0 - 1.0;
+                            const double len = std::sqrt(nx * nx + ny * ny + nz * nz);
+                            double rmask = 1.0;
+                            if (look.post.ripple_mask) {
+                                const Texture *mt = look.post.ripple_mask;
+                                const int mw = mt->image_w(0), mh = mt->image_h(0);
+                                const uint8_t *mrgba = mt->image_rgba(0);
+                                if (mrgba && mw > 0 && mh > 0) {
+                                    double mr, mg, mb, ma;
+                                    fb_texel_raw(mrgba, mw, mh, mt->nearest, true, u, v, mr, mg, mb, ma);
+                                    rmask = mr;
+                                }
+                            }
+                            if (len > 1e-9 && rmask > 0.0) {
+                                const double st = look.post.ripple_strength * look.post.ripple_strength * rmask;
+                                su += (nx / len) * st;
+                                sv += (ny / len) * st;
+                            }
                         }
                     }
                     double pr, pg, pb, pa;
@@ -19348,6 +19477,61 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -340;
             }
         }
+        /* M3.14 stock waterripple: two scrolling normal samples displace the red ramp. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-ripple";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "unsupported") != nullptr || strstr(diag, "ignored") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -343;
+                }
+                if (!fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -343;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto inr = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                /* t=0: (24,18)~41, centre (32,18)~129, (40,18)~186. */
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -343;
+                }
+                if (!inr(at(24, 18, 2), 41, 8) || !inr(at(32, 18, 2), 129, 8) || !inr(at(40, 18, 2), 186, 8) ||
+                    !inr(at(8, 8, 2), 26, 4) || !inr(at(8, 8, 1), 51, 4) || !inr(at(8, 8, 0), 77, 4)) {
+                    fb_win_scene_close(fx);
+                    return -344;
+                }
+                /* t=0.3: (32,18)~184, (40,18)~255. */
+                fb_win_scene_set_time(fx, 0.3);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -345;
+                }
+                if (!inr(at(24, 18, 2), 50, 8) || !inr(at(32, 18, 2), 184, 8) || !inr(at(40, 18, 2), 255, 8)) {
+                    fb_win_scene_close(fx);
+                    return -345;
+                }
+                /* t=0.6: (24,18)~80, centre (32,18)~144, (40,18)~221. */
+                fb_win_scene_set_time(fx, 0.6);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -346;
+                }
+                if (!inr(at(24, 18, 2), 80, 8) || !inr(at(32, 18, 2), 144, 8) || !inr(at(40, 18, 2), 221, 8)) {
+                    fb_win_scene_close(fx);
+                    return -346;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -343;
+            }
+        }
         return 0;
     }
     return 0;
@@ -19415,15 +19599,19 @@ const char kFbGpuVS[] =
     "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.pos, 0.0, 1.0); o.uv = i.uv; o.col = i.col; return o; }\n";
 
 const char kFbGpuPS[] =
-    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; };\n"
+    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; float4 rrow0; float4 rrow1; float4 rrow2; };\n"
     "Texture2D tex0 : register(t0);\n"
     "Texture2D tex1 : register(t1);\n"
     "Texture2D tex2 : register(t2);\n"
     "Texture2D tex3 : register(t3);\n"
+    "Texture2D tex4 : register(t4);\n"
+    "Texture2D tex5 : register(t5);\n"
     "SamplerState smp0 : register(s0);\n"
     "SamplerState smp1 : register(s1);\n"
     "SamplerState smp2 : register(s2);\n"
     "SamplerState smp3 : register(s3);\n"
+    "SamplerState smp4 : register(s4);\n"
+    "SamplerState smp5 : register(s5);\n"
     "float3 fb_sl(float3 a, float3 b) { float3 lo = 2.0 * a * b + a * a * (1.0 - 2.0 * b); float3 hi = sqrt(a) * (2.0 * b - 1.0) + 2.0 * a * (1.0 - b); return lerp(lo, hi, step(0.5, b)); }\n"
     "float3 fb_ab(int mode, float3 a, float3 b, float o) {\n"
     "    float3 r = lerp(a, b, o);\n"
@@ -19475,6 +19663,20 @@ const char kFbGpuPS[] =
     "        fs = pow(abs(fs), fpow) * sign(fs);\n"
     "        fc = pow(abs(fc), fpow) * sign(fc);\n"
     "        wwuv += float2(frow1.z * dot(fs, float4(1.0, 1.0, 1.0, 1.0)), frow1.w * dot(fc, float4(1.0, 1.0, 1.0, 1.0))) * frow1.y;\n"
+    "    }\n"
+    "    if (rrow0.x > 0.5) {\n"
+    "        float rra = rrow0.z * rrow0.w * rrow0.w;\n"
+    "        float2 rsc = float2(rrow1.y, rrow1.z);\n"
+    "        float2 r0 = (i.uv + float2(rra, rra) + rsc) * rrow1.x;\n"
+    "        float2 r1v = (i.uv * 1.333 - float2(rra, rra) + rsc) * rrow1.x;\n"
+    "        float3 rn1 = tex4.Sample(smp4, float2(r0.x * rrow2.x, r0.y * rrow1.w)).xyz * 2.0 - 1.0;\n"
+    "        float3 rn2 = tex4.Sample(smp4, float2(r1v.x * rrow2.x, r1v.y * rrow1.w)).xyz * 2.0 - 1.0;\n"
+    "        float3 rn = float3(rn1.x + rn2.x, rn1.y + rn2.y, rn1.z);\n"
+    "        float rlen = length(rn);\n"
+    "        if (rlen > 1e-4) rn = rn / rlen; else rn = float3(0.0, 0.0, 0.0);\n"
+    "        float rmask = 1.0;\n"
+    "        if (rrow2.y > 0.5) rmask = tex5.Sample(smp5, i.uv).r;\n"
+    "        wwuv += rn.xy * (rrow0.y * rrow0.y * rmask);\n"
     "    }\n"
 "    float4 o = tex0.Sample(smp0, wwuv) * i.col;\n"
     "    float3 rgb = o.a > 1e-6 ? o.rgb / o.a : float3(0.0, 0.0, 0.0);\n"
@@ -20026,7 +20228,7 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
         }
         {
             D3D11_BUFFER_DESC cbd = {};
-            cbd.ByteWidth = 240; /* color/pulse/waterwaves/shake/filmgrain/foliagesway rows (M3.13) */
+            cbd.ByteWidth = 288; /* color/pulse/waterwaves/shake/filmgrain/foliagesway/waterripple rows (M3.14) */
             cbd.Usage = D3D11_USAGE_DYNAMIC;
             cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -20205,7 +20407,8 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
             };
             for (const LayerEffect &ef : L.effects) {
                 if (!upload_aux(ef.shake_mask.get()) || !upload_aux(ef.grain_noise.get()) ||
-                    !upload_aux(ef.foliage_noise.get()))
+                    !upload_aux(ef.foliage_noise.get()) || !upload_aux(ef.ripple_normal.get()) ||
+                    !upload_aux(ef.ripple_mask.get()))
                     return fail(-4);
             }
             if (!t) continue;
@@ -20355,6 +20558,8 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         ID3D11ShaderResourceView *aux_srv = nullptr; /* M3.11 shake flow mask bound at t1/s1 */
         ID3D11ShaderResourceView *aux2_srv = nullptr; /* M3.12 filmgrain noise texture bound at t2/s2 */
         ID3D11ShaderResourceView *aux3_srv = nullptr; /* M3.13 foliagesway noise texture bound at t3/s3 */
+        ID3D11ShaderResourceView *aux4_srv = nullptr; /* M3.14 waterripple normal map bound at t4/s4 */
+        ID3D11ShaderResourceView *aux5_srv = nullptr; /* M3.14 waterripple mask bound at t5/s5 */
     };
     try {
         fb_scene_set_view(*scene, (double)out_w, (double)out_h);
@@ -20824,6 +21029,14 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 auto fit = g->srvs.find(std::make_pair(look.post.foliage_noise, 0));
                 if (fit != g->srvs.end()) items.back().aux3_srv = fit->second;
             }
+            if (look.post.ripple_on && look.post.ripple_normal) {
+                auto rit = g->srvs.find(std::make_pair(look.post.ripple_normal, 0));
+                if (rit != g->srvs.end()) items.back().aux4_srv = rit->second;
+                if (look.post.ripple_mask) {
+                    auto rmt = g->srvs.find(std::make_pair(look.post.ripple_mask, 0));
+                    if (rmt != g->srvs.end()) items.back().aux5_srv = rmt->second;
+                }
+            }
             cursor += 6;
         }
         /* M3.2d: one fullscreen composite quad per blur layer (white, UV 0..1 top-left). */
@@ -20881,7 +21094,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         auto set_color_cb = [&](const ColorXf &xf, const ColorPost &post) {
             D3D11_MAPPED_SUBRESOURCE cm = {};
             if (SUCCEEDED(ctx->Map(g->cb_color, 0, D3D11_MAP_WRITE_DISCARD, 0, &cm)) && cm.pData) {
-                const float rows[60] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
+                const float rows[72] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
                                         (float)xf.m[1][0], (float)xf.m[1][1], (float)xf.m[1][2], (float)xf.m[1][3],
                                         (float)xf.m[2][0], (float)xf.m[2][1], (float)xf.m[2][2], (float)xf.m[2][3],
                                         (float)post.vibrance, (float)post.posterize, (float)post.threshold,
@@ -20904,7 +21117,12 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                                         (float)post.foliage_power,
                                         (float)post.foliage_phase, (float)post.foliage_amp, (float)post.foliage_nzx,
                                         (float)post.foliage_nzy,
-                                        (float)post.foliage_c, (float)post.foliage_s, (float)post.foliage_scale, 0.0f};
+                                        (float)post.foliage_c, (float)post.foliage_s, (float)post.foliage_scale, 0.0f,
+                                        post.ripple_on ? 1.0f : 0.0f, (float)post.ripple_strength, (float)post.ripple_time,
+                                        (float)post.ripple_anim,
+                                        (float)post.ripple_scale, (float)post.ripple_scrollx, (float)post.ripple_scrolly,
+                                        (float)post.ripple_ratio,
+                                        (float)post.ripple_aspect, post.ripple_mask ? 1.0f : 0.0f, 0.0f, 0.0f};
                 memcpy(cm.pData, rows, sizeof(rows));
                 ctx->Unmap(g->cb_color, 0);
             }
@@ -20917,13 +21135,19 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 ID3D11ShaderResourceView *aux = it.aux_srv ? it.aux_srv : g->white_srv;
                 ID3D11ShaderResourceView *aux2 = it.aux2_srv ? it.aux2_srv : g->white_srv;
                 ID3D11ShaderResourceView *aux3 = it.aux3_srv ? it.aux3_srv : g->white_srv;
+                ID3D11ShaderResourceView *aux4 = it.aux4_srv ? it.aux4_srv : g->white_srv;
+                ID3D11ShaderResourceView *aux5 = it.aux5_srv ? it.aux5_srv : g->white_srv;
                 ID3D11SamplerState *asmp = g->sampler_linear_wrap;
                 ctx->PSSetShaderResources(1, 1, &aux);
                 ctx->PSSetShaderResources(2, 1, &aux2);
                 ctx->PSSetShaderResources(3, 1, &aux3);
+                ctx->PSSetShaderResources(4, 1, &aux4);
+                ctx->PSSetShaderResources(5, 1, &aux5);
                 ctx->PSSetSamplers(1, 1, &asmp);
                 ctx->PSSetSamplers(2, 1, &asmp);
                 ctx->PSSetSamplers(3, 1, &asmp);
+                ctx->PSSetSamplers(4, 1, &asmp);
+                ctx->PSSetSamplers(5, 1, &asmp);
             }
             if (it.snapshot) {
                 /* M3.8: capture everything drawn so far, then redraw the snapshot through this quad. */
@@ -23122,6 +23346,64 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(fos);
                 fb_win_scene_close(fos);
+            }
+        }
+        /* M3.14: stock waterripple effect GPU vs CPU at 256x144 (t=0.3). */
+        if (result == 0) {
+            const char *rid2 = "tests/fixtures/we-ripple";
+            FbScene *ris = nullptr;
+            if (fb_win_scene_open((const uint8_t *)rid2, strlen(rid2), &ris, nullptr, 0) != 0 || !ris) {
+                result = -166;
+            } else {
+                if (fb_win_scene_gpu_prepare(ris, dev, ctx, nullptr, 0) != 0) {
+                    result = -166;
+                } else {
+                    fb_win_scene_set_time(ris, 0.3);
+                    if (fb_win_scene_gpu_draw(ris, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -167;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mRi = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mRi);
+                        if (FAILED(hr) || !mRi.pData) {
+                            result = -167;
+                        } else {
+                            if (fb_win_scene_compose(ris, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -167;
+                            } else {
+                                size_t badRi = 0;
+                                int mdRi = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mRi.pData), mRi.RowPitch,
+                                                    cpu.data(), W, H, &badRi, &mdRi)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-ripple: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badRi, W * H, mdRi);
+                                    result = -168;
+                                } else {
+                                    const uint8_t *gr =
+                                        reinterpret_cast<const uint8_t *>(mRi.pData) + (size_t)72 * mRi.RowPitch;
+                                    const uint8_t *crr = cpu.data() + (size_t)72 * (size_t)W * 4;
+                                    auto close_to = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                                    if (!close_to(gr[96 * 4 + 0], 61, 9) || !close_to(crr[96 * 4 + 2], 61, 9) ||
+                                        !close_to(gr[128 * 4 + 0], 178, 9) || !close_to(crr[128 * 4 + 2], 178, 9) ||
+                                        !close_to(gr[160 * 4 + 0], 255, 9) || !close_to(crr[160 * 4 + 2], 255, 9) ||
+                                        !close_to(gr[16 * 4 + 0], 26, 6) || !close_to(gr[16 * 4 + 2], 77, 6)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest ripple pixel: gpu=(%d,%d,%d) cpu=(%d,%d,%d) bg=(%d,%d,%d)\n",
+                                                gr[96 * 4 + 0], gr[128 * 4 + 0], gr[160 * 4 + 0], crr[96 * 4 + 2],
+                                                crr[128 * 4 + 2], crr[160 * 4 + 2], gr[16 * 4 + 0], gr[16 * 4 + 1],
+                                                gr[16 * 4 + 2]);
+                                        result = -169;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(ris);
+                fb_win_scene_close(ris);
             }
         }
     } while (0);
