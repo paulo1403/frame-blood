@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "leaves", "image": "models/ramp.json", "origin": "32 18 0", "size": "24 24", "color": "1 1 1", "alpha": 1.0, "visible": true,
+      "effects": [ { "file": "effects/foliagesway/effect.json", "passes": [ { "constantshadervalues": {
+        "strength": 1.0, "power": 1.0, "phase": 0.5, "speeduv": 5.0, "ratio": 0.1, "scale": 0.5, "scrolldirection": 0.0
+      }, "textures": [null, "util/white", "materials/noise.tex"] } ] } ] }
+  ]
+}

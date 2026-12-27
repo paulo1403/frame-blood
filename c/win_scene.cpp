@@ -2056,7 +2056,7 @@ struct LayerTween {
  * Built-in stock effect names recognised by path (effects/<kind>/effect.json) or by the
  * project-local effect definition/material text. Parameters are read from every pass's
  * constantshadervalues with the editor's ui_editor_properties_* uniforms. */
-enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25 };
+enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26 };
 
 constexpr double kBlurPxPerScale = 8.0;
 constexpr int kMaxBlurRadiusPx = 64;
@@ -2097,6 +2097,12 @@ struct ColorPost {
     bool grain_greyscale = true;
     double grain_time = 0.0, grain_aspect = 1.0;
     const Texture *grain_noise = nullptr;
+    /* M3.13 stock foliagesway (UV mode): noise-phase sway offset along rotated aspect axes */
+    bool foliage_on = false;
+    double foliage_speed = 5.0, foliage_power = 1.0, foliage_phase = 0.5, foliage_amp = 0.0;
+    double foliage_nzx = 1.0, foliage_nzy = 1.0, foliage_c = 1.0, foliage_s = 0.0, foliage_scale = 0.05;
+    double foliage_time = 0.0;
+    const Texture *foliage_noise = nullptr;
 };
 
 struct ShaderFx;
@@ -2153,6 +2159,10 @@ struct LayerEffect {
     int grain_blend_mode = 12;
     bool grain_greyscale = true;
     std::shared_ptr<Texture> grain_noise;
+    /* M3.13 stock foliagesway (UV mode only; vertex MODE=1 and MASK ignored) */
+    double foliage_strength = 0.4, foliage_speed = 5.0, foliage_power = 1.0, foliage_phase = 0.5;
+    double foliage_ratio = 0.3, foliage_scale = 0.05, foliage_dir = 0.0;
+    std::shared_ptr<Texture> foliage_noise;
     /* M3.9 pulse (stock pulse.frag approximation; noise texture term ignored in v1) */
     double pulse_amount = 1.0, pulse_speed = 3.0, pulse_phase = 0.0, pulse_power = 1.0;
     double pulse_bounds[2] = {0.0, 1.0};
@@ -7112,6 +7122,8 @@ static int fb_effect_kind_token(const std::string &text) {
     if (l.find("waterwave") != std::string::npos) return (int)EffectKind::WaterWaves;
     if (l.find("shake") != std::string::npos) return (int)EffectKind::Shake;
     if (l.find("filmgrain") != std::string::npos) return (int)EffectKind::FilmGrain;
+    if (l.find("foliagesway") != std::string::npos || l.find("foliage") != std::string::npos)
+        return (int)EffectKind::FoliageSway;
     return -1;
 }
 
@@ -10732,6 +10744,77 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &tex
             }
             break;
         }
+        case EffectKind::FoliageSway: {
+            /* M3.13 stock foliagesway (MODE 0 UV sway): speeduv/power/phase, plus vertex-pass
+             * strength/ratio/scale/scrolldirection; noise texture from passes[].textures[2]. */
+            auto fnum = [&](std::initializer_list<const char *> keys, double fallback) {
+                for (const char *k : keys) {
+                    double v = 0.0;
+                    if (fb_passes_const_num(inst_passes, k, v)) return v;
+                    if (fb_passes_const_num(def_passes, k, v)) return v;
+                }
+                return fallback;
+            };
+            auto fcombo = [&](const char *name, double fallback) {
+                for (int sel = 0; sel < 2; sel++) {
+                    const Json *ps = sel == 0 ? inst_passes : def_passes;
+                    if (!ps || ps->type != Json::Arr) continue;
+                    for (int pi = (int)ps->a.size() - 1; pi >= 0; pi--) {
+                        const Json &p = ps->a[(size_t)pi];
+                        if (p.type != Json::Obj) continue;
+                        const Json *cb = p.get("combos");
+                        if (!cb || cb->type != Json::Obj) continue;
+                        const Json *cv = cb->get(name);
+                        if (!cv) continue;
+                        const Json *dv = fb_dyn_value(cv);
+                        double v = 0.0;
+                        if (dv && fb_json_num(dv, v)) return v;
+                        bool b = false;
+                        if (dv && fb_json_bool(dv, b)) return b ? 1.0 : 0.0;
+                    }
+                }
+                return fallback;
+            };
+            const int mode = (int)std::llround(fcombo("MODE", 0.0));
+            le.foliage_strength = std::clamp(fnum({"ui_editor_properties_strength", "strength", "Strength"}, 0.4), 0.0, 1.0);
+            if (mode == 0) {
+                le.foliage_speed = std::clamp(fnum({"ui_editor_properties_speed", "speeduv", "speeduv"}, 5.0), 0.0, 20.0);
+                le.foliage_phase = std::clamp(fnum({"ui_editor_properties_phase", "phase", "Phase"}, 0.5), 0.0, 2.0);
+            } else {
+                le.foliage_speed = std::clamp(fnum({"speed", "Speed"}, 1.0), 0.0, 10.0);
+                le.foliage_phase = std::clamp(fnum({"phase", "Phase"}, 0.0), 0.0, 6.2831853);
+            }
+            le.foliage_power = std::clamp(fnum({"ui_editor_properties_power", "power", "Power"}, 1.0), 0.01, 2.0);
+            le.foliage_ratio = std::clamp(fnum({"ui_editor_properties_ratio", "ratio", "Ratio"}, 0.3), 0.01, 10.0);
+            le.foliage_scale = std::clamp(fnum({"ui_editor_properties_scale", "scale", "Scale"}, 0.05), 0.0, 1.0);
+            le.foliage_dir = fnum({"ui_editor_properties_direction", "scrolldirection", "direction", "Direction"}, 0.0);
+            /* MODE=1 vertex sway, MASK combo and cornerweights/directionweights ignored in v1. */
+            if (mode == 0) {
+                std::string noiseRef;
+                auto picknoise2 = [&](const Json *ps) {
+                    if (!ps || ps->type != Json::Arr) return false;
+                    for (int pi = (int)ps->a.size() - 1; pi >= 0; pi--) {
+                        const Json &p = ps->a[(size_t)pi];
+                        if (p.type != Json::Obj) continue;
+                        const Json *ts = p.get("textures");
+                        if (!ts || ts->type != Json::Arr || ts->a.size() < 3) continue;
+                        std::string ref;
+                        if (fb_json_str(&ts->a[2], ref) && !ref.empty()) {
+                            noiseRef = ref;
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                if (!picknoise2(inst_passes) && !picknoise2(def_passes)) noiseRef = "util/noise";
+                if (!noiseRef.empty()) {
+                    std::string terr;
+                    auto ntex = fb_load_texture(texcache, noiseRef, file, terr);
+                    if (ntex && ntex->valid_image(0)) le.foliage_noise = ntex;
+                }
+            }
+            break;
+        }
         case EffectKind::CustomShader: {
             /* M3.4a/c: project-local GLSL-subset post-effect passes chained (passes[].shader;
              * pass N>0 reads pass N-1 output as its primary sampler; passes[].textures maps
@@ -13189,6 +13272,8 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                 (ef.shake_audio != 0 || ef.shake_speed > 1e-9))
                 fx_playing = true;
             if (ef.kind == EffectKind::FilmGrain && ef.grain_noise && ef.grain_strength > 1e-9) fx_playing = true;
+            if (ef.kind == EffectKind::FoliageSway && ef.foliage_noise && ef.foliage_strength > 1e-9 && ef.foliage_speed > 0.0)
+                fx_playing = true;
             auto animating = [](const Timeline &tl) { return tl.any() && !tl.paused; };
             if (animating(ef.anim_color) || animating(ef.anim_alpha) || animating(ef.anim_brightness) ||
                 animating(ef.anim_speed) || animating(ef.anim_repeat) || animating(ef.anim_blur) ||
@@ -14071,6 +14156,24 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
             lk.post.grain_aspect = L.h > 1e-9 ? L.w / L.h : 1.0;
             break;
         }
+        case EffectKind::FoliageSway: {
+            const double c = std::cos(ef.foliage_dir), sd = std::sin(ef.foliage_dir);
+            const double aspect = (L.h > 1e-9 ? L.w / L.h : 1.0) * ef.foliage_ratio;
+            const double ax = 1.0 / std::max(aspect, 1e-6), ay = aspect;
+            lk.post.foliage_noise = ef.foliage_noise.get();
+            lk.post.foliage_on = ef.foliage_noise && ef.foliage_strength > 1e-9;
+            lk.post.foliage_speed = ef.foliage_speed;
+            lk.post.foliage_power = ef.foliage_power;
+            lk.post.foliage_phase = ef.foliage_phase;
+            lk.post.foliage_amp = ef.foliage_strength * ef.foliage_strength * 0.005;
+            lk.post.foliage_nzx = ax * c - ay * sd;
+            lk.post.foliage_nzy = ax * sd + ay * c;
+            lk.post.foliage_c = c;
+            lk.post.foliage_s = sd;
+            lk.post.foliage_scale = ef.foliage_scale;
+            lk.post.foliage_time = t;
+            break;
+        }
         case EffectKind::CustomShader: {
             for (const auto &fx : ef.shader_passes) {
                 if (!fx || !fx->valid) continue;
@@ -14615,6 +14718,32 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                             fb_texel_raw(mrgba, mw, mh, mt->nearest, true, u, v, mr, mg, mb, ma);
                             su += look.post.shake_k * (mr - 0.498) * 2.0;
                             sv += look.post.shake_k * (mg - 0.498) * 2.0;
+                        }
+                    }
+                    if (look.post.foliage_on && look.post.foliage_noise) {
+                        /* M3.13 stock foliagesway (UV mode): 4-harmonic sine sway phased by noise.g. */
+                        const Texture *ft = look.post.foliage_noise;
+                        const int fw = ft->image_w(0), fh = ft->image_h(0);
+                        const uint8_t *frgba = ft->image_rgba(0);
+                        if (frgba && fw > 0 && fh > 0) {
+                            double nr = 0, ng = 0, nb = 0, na = 0;
+                            fb_texel_raw(frgba, fw, fh, ft->nearest, true, u * look.post.foliage_scale,
+                                         v * look.post.foliage_scale, nr, ng, nb, na);
+                            const double px = u * look.post.foliage_c - v * look.post.foliage_s;
+                            const double py = u * look.post.foliage_s + v * look.post.foliage_c;
+                            const double ph = (ng * 6.28318530718 + px * 10.0 + py * 5.0) * look.post.foliage_phase;
+                            const double k = look.post.foliage_speed * look.post.foliage_time;
+                            const double sw[4] = {1.0, -0.16161616, 0.0083333, -0.00019841};
+                            const double cw[4] = {-0.5, 0.041666666, -0.0013888889, 0.000024801587};
+                            double ss = 0.0, sc = 0.0;
+                            for (int h = 0; h < 4; h++) {
+                                double a = std::sin(ph + k * sw[h]);
+                                double b = std::sin(0.4 + ph + k * cw[h]);
+                                ss += std::pow(std::fabs(a), look.post.foliage_power) * (a < 0.0 ? -1.0 : 1.0);
+                                sc += std::pow(std::fabs(b), look.post.foliage_power) * (b < 0.0 ? -1.0 : 1.0);
+                            }
+                            su += look.post.foliage_nzx * look.post.foliage_amp * ss;
+                            sv += look.post.foliage_nzy * look.post.foliage_amp * sc;
                         }
                     }
                     double pr, pg, pb, pa;
@@ -19173,6 +19302,52 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -336;
             }
         }
+        /* M3.13 stock foliagesway (UV mode): 4-harmonic sine sway on a red ramp. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-foliage";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "unsupported") != nullptr || strstr(diag, "ignored") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -340;
+                }
+                if (!fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -340;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto inr = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                /* t=0: sway shifts red ramp: (24,18)~77, centre (32,18)~79, (36,18)~153. */
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -340;
+                }
+                if (!inr(at(24, 18, 2), 77, 8) || !inr(at(32, 18, 2), 79, 8) || !inr(at(36, 18, 2), 153, 8) ||
+                    at(32, 18, 1) > 6 || at(32, 18, 0) > 6 || !inr(at(8, 8, 2), 26, 4) || !inr(at(8, 8, 1), 51, 4) ||
+                    !inr(at(8, 8, 0), 77, 4)) {
+                    fb_win_scene_close(fx);
+                    return -341;
+                }
+                /* t=0.5: (24,18)~59, centre (32,18)~104, (36,18)~167. */
+                fb_win_scene_set_time(fx, 0.5);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -342;
+                }
+                if (!inr(at(24, 18, 2), 59, 8) || !inr(at(32, 18, 2), 104, 8) || !inr(at(36, 18, 2), 167, 8)) {
+                    fb_win_scene_close(fx);
+                    return -342;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -340;
+            }
+        }
         return 0;
     }
     return 0;
@@ -19240,13 +19415,15 @@ const char kFbGpuVS[] =
     "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.pos, 0.0, 1.0); o.uv = i.uv; o.col = i.col; return o; }\n";
 
 const char kFbGpuPS[] =
-    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; };\n"
+    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; };\n"
     "Texture2D tex0 : register(t0);\n"
     "Texture2D tex1 : register(t1);\n"
     "Texture2D tex2 : register(t2);\n"
+    "Texture2D tex3 : register(t3);\n"
     "SamplerState smp0 : register(s0);\n"
     "SamplerState smp1 : register(s1);\n"
     "SamplerState smp2 : register(s2);\n"
+    "SamplerState smp3 : register(s3);\n"
     "float3 fb_sl(float3 a, float3 b) { float3 lo = 2.0 * a * b + a * a * (1.0 - 2.0 * b); float3 hi = sqrt(a) * (2.0 * b - 1.0) + 2.0 * a * (1.0 - b); return lerp(lo, hi, step(0.5, b)); }\n"
     "float3 fb_ab(int mode, float3 a, float3 b, float o) {\n"
     "    float3 r = lerp(a, b, o);\n"
@@ -19286,6 +19463,19 @@ const char kFbGpuPS[] =
 "        float2 sflow = (tex1.Sample(smp1, i.uv).rg - 0.498) * 2.0;\n"
 "        wwuv += srow0.y * sflow;\n"
 "    }\n"
+    "    if (frow0.x > 0.5) {\n"
+    "        float3 fn = tex3.Sample(smp3, i.uv * frow2.z).rgb;\n"
+    "        float2 fr = float2(i.uv.x * frow2.x - i.uv.y * frow2.y, i.uv.x * frow2.y + i.uv.y * frow2.x);\n"
+    "        float fph = (fn.g * 6.28318530718 + fr.x * 10.0 + fr.y * 5.0) * frow1.x;\n"
+    "        float fk = frow0.y * frow0.z;\n"
+    "        float4 fs = sin(fph + fk * float4(1.0, -0.16161616, 0.0083333, -0.00019841));\n"
+    "        float4 fc = sin(0.4 + fph + fk * float4(-0.5, 0.041666666, -0.0013888889, 0.000024801587));\n"
+    "        float fp = frow0.w;\n"
+    "        float4 fpow = float4(fp, fp, fp, fp);\n"
+    "        fs = pow(abs(fs), fpow) * sign(fs);\n"
+    "        fc = pow(abs(fc), fpow) * sign(fc);\n"
+    "        wwuv += float2(frow1.z * dot(fs, float4(1.0, 1.0, 1.0, 1.0)), frow1.w * dot(fc, float4(1.0, 1.0, 1.0, 1.0))) * frow1.y;\n"
+    "    }\n"
 "    float4 o = tex0.Sample(smp0, wwuv) * i.col;\n"
     "    float3 rgb = o.a > 1e-6 ? o.rgb / o.a : float3(0.0, 0.0, 0.0);\n"
     "    rgb = float3(dot(row0, float4(rgb, 1.0)), dot(row1, float4(rgb, 1.0)), dot(row2, float4(rgb, 1.0)));\n"
@@ -19836,7 +20026,7 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
         }
         {
             D3D11_BUFFER_DESC cbd = {};
-            cbd.ByteWidth = 192; /* 16 color + 12 pulse + 8 waterwaves + 4 shake + 8 filmgrain (M3.12) */
+            cbd.ByteWidth = 240; /* color/pulse/waterwaves/shake/filmgrain/foliagesway rows (M3.13) */
             cbd.Usage = D3D11_USAGE_DYNAMIC;
             cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -20014,7 +20204,9 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
                 return true;
             };
             for (const LayerEffect &ef : L.effects) {
-                if (!upload_aux(ef.shake_mask.get()) || !upload_aux(ef.grain_noise.get())) return fail(-4);
+                if (!upload_aux(ef.shake_mask.get()) || !upload_aux(ef.grain_noise.get()) ||
+                    !upload_aux(ef.foliage_noise.get()))
+                    return fail(-4);
             }
             if (!t) continue;
             for (int img = 0; img < t->image_count(); img++) {
@@ -20162,6 +20354,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         bool snapshot = false; /* M3.8 _rt_FullFrameBuffer barrier item (srv bound from rt_snap) */
         ID3D11ShaderResourceView *aux_srv = nullptr; /* M3.11 shake flow mask bound at t1/s1 */
         ID3D11ShaderResourceView *aux2_srv = nullptr; /* M3.12 filmgrain noise texture bound at t2/s2 */
+        ID3D11ShaderResourceView *aux3_srv = nullptr; /* M3.13 foliagesway noise texture bound at t3/s3 */
     };
     try {
         fb_scene_set_view(*scene, (double)out_w, (double)out_h);
@@ -20627,6 +20820,10 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 auto git = g->srvs.find(std::make_pair(look.post.grain_noise, 0));
                 if (git != g->srvs.end()) items.back().aux2_srv = git->second;
             }
+            if (look.post.foliage_on && look.post.foliage_noise) {
+                auto fit = g->srvs.find(std::make_pair(look.post.foliage_noise, 0));
+                if (fit != g->srvs.end()) items.back().aux3_srv = fit->second;
+            }
             cursor += 6;
         }
         /* M3.2d: one fullscreen composite quad per blur layer (white, UV 0..1 top-left). */
@@ -20684,7 +20881,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         auto set_color_cb = [&](const ColorXf &xf, const ColorPost &post) {
             D3D11_MAPPED_SUBRESOURCE cm = {};
             if (SUCCEEDED(ctx->Map(g->cb_color, 0, D3D11_MAP_WRITE_DISCARD, 0, &cm)) && cm.pData) {
-                const float rows[48] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
+                const float rows[60] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
                                         (float)xf.m[1][0], (float)xf.m[1][1], (float)xf.m[1][2], (float)xf.m[1][3],
                                         (float)xf.m[2][0], (float)xf.m[2][1], (float)xf.m[2][2], (float)xf.m[2][3],
                                         (float)post.vibrance, (float)post.posterize, (float)post.threshold,
@@ -20702,7 +20899,12 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                                         post.grain_on ? 1.0f : 0.0f, (float)post.grain_strength, (float)post.grain_exponent,
                                         (float)post.grain_scale,
                                         (float)post.grain_blend_mode, post.grain_greyscale ? 1.0f : 0.0f,
-                                        (float)(post.grain_time - std::floor(post.grain_time)), (float)post.grain_aspect};
+                                        (float)(post.grain_time - std::floor(post.grain_time)), (float)post.grain_aspect,
+                                        post.foliage_on ? 1.0f : 0.0f, (float)post.foliage_speed, (float)post.foliage_time,
+                                        (float)post.foliage_power,
+                                        (float)post.foliage_phase, (float)post.foliage_amp, (float)post.foliage_nzx,
+                                        (float)post.foliage_nzy,
+                                        (float)post.foliage_c, (float)post.foliage_s, (float)post.foliage_scale, 0.0f};
                 memcpy(cm.pData, rows, sizeof(rows));
                 ctx->Unmap(g->cb_color, 0);
             }
@@ -20714,11 +20916,14 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 /* M3.11/12: effect mask (t1) and noise (t2) textures, repeat linear, white when unused. */
                 ID3D11ShaderResourceView *aux = it.aux_srv ? it.aux_srv : g->white_srv;
                 ID3D11ShaderResourceView *aux2 = it.aux2_srv ? it.aux2_srv : g->white_srv;
+                ID3D11ShaderResourceView *aux3 = it.aux3_srv ? it.aux3_srv : g->white_srv;
                 ID3D11SamplerState *asmp = g->sampler_linear_wrap;
                 ctx->PSSetShaderResources(1, 1, &aux);
                 ctx->PSSetShaderResources(2, 1, &aux2);
+                ctx->PSSetShaderResources(3, 1, &aux3);
                 ctx->PSSetSamplers(1, 1, &asmp);
                 ctx->PSSetSamplers(2, 1, &asmp);
+                ctx->PSSetSamplers(3, 1, &asmp);
             }
             if (it.snapshot) {
                 /* M3.8: capture everything drawn so far, then redraw the snapshot through this quad. */
@@ -22859,6 +23064,64 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(fgs);
                 fb_win_scene_close(fgs);
+            }
+        }
+        /* M3.13: stock foliagesway effect GPU vs CPU at 256x144 (t=0.25). */
+        if (result == 0) {
+            const char *fodir = "tests/fixtures/we-foliage";
+            FbScene *fos = nullptr;
+            if (fb_win_scene_open((const uint8_t *)fodir, strlen(fodir), &fos, nullptr, 0) != 0 || !fos) {
+                result = -162;
+            } else {
+                if (fb_win_scene_gpu_prepare(fos, dev, ctx, nullptr, 0) != 0) {
+                    result = -162;
+                } else {
+                    fb_win_scene_set_time(fos, 0.25);
+                    if (fb_win_scene_gpu_draw(fos, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -163;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mFo = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mFo);
+                        if (FAILED(hr) || !mFo.pData) {
+                            result = -163;
+                        } else {
+                            if (fb_win_scene_compose(fos, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -163;
+                            } else {
+                                size_t badFo = 0;
+                                int mdFo = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mFo.pData), mFo.RowPitch,
+                                                    cpu.data(), W, H, &badFo, &mdFo)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-foliage: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badFo, W * H, mdFo);
+                                    result = -164;
+                                } else {
+                                    const uint8_t *gr =
+                                        reinterpret_cast<const uint8_t *>(mFo.pData) + (size_t)72 * mFo.RowPitch;
+                                    const uint8_t *crr = cpu.data() + (size_t)72 * (size_t)W * 4;
+                                    auto close_to = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                                    if (!close_to(gr[96 * 4 + 0], 65, 9) || !close_to(crr[96 * 4 + 2], 65, 9) ||
+                                        !close_to(gr[128 * 4 + 0], 83, 9) || !close_to(crr[128 * 4 + 2], 83, 9) ||
+                                        !close_to(gr[160 * 4 + 0], 249, 9) || !close_to(crr[160 * 4 + 2], 249, 9) ||
+                                        !close_to(gr[16 * 4 + 0], 26, 6) || !close_to(gr[16 * 4 + 2], 77, 6)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest foliage pixel: gpu=(%d,%d,%d) cpu=(%d,%d,%d) bg=(%d,%d,%d)\n",
+                                                gr[96 * 4 + 0], gr[128 * 4 + 0], gr[160 * 4 + 0], crr[96 * 4 + 2],
+                                                crr[128 * 4 + 2], crr[160 * 4 + 2], gr[16 * 4 + 0], gr[16 * 4 + 1],
+                                                gr[16 * 4 + 2]);
+                                        result = -165;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(fos);
+                fb_win_scene_close(fos);
             }
         }
     } while (0);

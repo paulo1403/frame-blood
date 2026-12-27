@@ -370,6 +370,11 @@ deferred (`docs/linux-status.md`).
   saturate(n1*n2)^exponent then ApplyBlending subset on straight RGB: CPU in fb_xf_apply_d with
   layer uv, GPU aux2 SRV t2/s2 + grow0/grow1 cb rows (192 B) + fb_ab/fb_sl helpers; fixture
   we-filmgrain (-336..-339, GPU -158..-161); corpus unsupported-effect scenes 219.
+- **M3.13 stock `foliagesway` effect (DONE, 0.75.0)**: EffectKind::FoliageSway + parsing
+  (strength/speeduv/power/phase/ratio/scale/scrolldirection, noise texture passes[].textures[2]);
+  UV-mode sway: rotated aspect axes, noise.g phase, 4 sine + 4 cosine harmonics pow(|x|,p)*sign
+  summed * strength^2*0.005: CPU raster_layer stage, GPU aux3 SRV t3/s3 + frow0..2 rows
+  (240 B); fixture we-foliage (-340..-342, GPU -162..-165); corpus unsupported-effect 212.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);
