@@ -2059,7 +2059,7 @@ struct LayerTween {
  * Built-in stock effect names recognised by path (effects/<kind>/effect.json) or by the
  * project-local effect definition/material text. Parameters are read from every pass's
  * constantshadervalues with the editor's ui_editor_properties_* uniforms. */
-enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26, WaterRipple = 27, WaterFlow = 28, Spin = 29, GodRays = 30, Shine = 31, Clouds = 32, Vhs = 33, Iris = 34, Perspective = 35, ColorKey = 36, Fisheye = 37, Reflection = 38, Nitro = 39, Fire = 40 };
+enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26, WaterRipple = 27, WaterFlow = 28, Spin = 29, GodRays = 30, Shine = 31, Clouds = 32, Vhs = 33, Iris = 34, Perspective = 35, ColorKey = 36, Fisheye = 37, Reflection = 38, Nitro = 39, Fire = 40, DepthParallax = 41 };
 
 constexpr double kBlurPxPerScale = 8.0;
 constexpr int kMaxBlurRadiusPx = 64;
@@ -2193,6 +2193,13 @@ struct ColorPost {
     int fire_blend = 0;
     const Texture *fire_flow = nullptr;
     const Texture *fire_noise = nullptr;
+    /* M3.31 stock depthparallax: cursor-driven parallax mapping of the layer UV (qualities 0/1/2). */
+    bool dp_on = false, dp_mask_on = false;
+    double dp_scale[2] = {1.0, 1.0}, dp_sens = 1.0, dp_center = 0.3, dp_zoom = 1.0;
+    int dp_quality = 1;
+    double dp_px = 0.5, dp_py = 0.5; /* g_ParallaxPosition ~ (cursor_nx*0.5+0.5, cursor_ny*0.5+0.5) */
+    const Texture *dp_depth = nullptr;
+    const Texture *dp_mask = nullptr;
 };
 
 struct ShaderFx;
@@ -2331,6 +2338,15 @@ struct LayerEffect {
     int fire_blend = 0;
     bool fire_refract = true;
     std::shared_ptr<Texture> fire_flow, fire_noise;
+    /* M3.31 stock depthparallax (depthparallax.vert/frag): g_Scale = "scale" vec2 (default 1 1,
+     * 0.01..2), g_Sensitivity = "sens" (default 1, -5..5), g_Center = "center" (default 0.3, 0..1),
+     * g_Zoom = "zoom" (default 1, 0.25..2); combos QUALITY (default 1: 0 basic, 1 = 24 layers,
+     * 2 = 64 layers) and MASK (default 0; opacity mask from textures[2]). Depth map from
+     * passes[].textures[1] (default util/black -> depth 0 when missing). */
+    double dp_scale[2] = {1.0, 1.0}, dp_sens = 1.0, dp_center = 0.3, dp_zoom = 1.0;
+    int dp_quality = 1;
+    bool dp_mask_on = false;
+    std::shared_ptr<Texture> dp_depth, dp_mask;
     /* M3.18 stock godrays (half-res downsample/cast/gaussian/combine rays pipeline) */
     bool rays_noise = true;
     double rays_threshold = 0.5, rays_noise_amount = 0.4, rays_noise_smooth = 0.2;
@@ -3127,6 +3143,9 @@ struct FbScene {
     double smooth_x = 0.0, smooth_y = 0.0;
     bool have_smooth = false;
     double last_ms = 0.0;
+    /* M3.31: cursor actually used by the current compose/draw (after clamping + cameraparallaxdelay
+     * smoothing); read by fb_layer_look for stock cursor-driven effects (depthparallax). */
+    double cursor_nx = 0.0, cursor_ny = 0.0;
     double anim_time = 0.0; /* M3.1b playback clock in seconds (timelines and sprite frames) */
     bool animated = false;  /* any timeline animation or sprite layer present (eval per frame) */
     bool dynamic = false;   /* plays with time: a sprite or a non-paused timeline (host presents) */
@@ -8391,6 +8410,7 @@ static int fb_effect_kind_token(const std::string &text) {
     if (l.find("reflection") != std::string::npos) return (int)EffectKind::Reflection;
     if (l.find("nitro") != std::string::npos) return (int)EffectKind::Nitro;
     if (l.find("fire") != std::string::npos) return (int)EffectKind::Fire;
+    if (l.find("depthparallax") != std::string::npos) return (int)EffectKind::DepthParallax;
     return -1;
 }
 
@@ -13255,6 +13275,97 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &tex
             }
             break;
         }
+        case EffectKind::DepthParallax: {
+            /* M3.31 stock depthparallax (depthparallax.vert/frag): g_Scale = "scale" vec2 (default
+             * 1 1, clamped 0.01..2), g_Sensitivity = "sens" (default 1, -5..5), g_Center = "center"
+             * (default 0.3, 0..1), g_Zoom = "zoom" (default 1, 0.25..2). Combos QUALITY (default 1:
+             * 0 basic, 1 = 24 layers, 2 = 64 layers) and MASK (default 0; opacity mask from
+             * passes[].textures[2]). Depth map from passes[].textures[1] (default util/black;
+             * missing -> depth 0). Accepts ui_editor_properties_*, lowercase and capitalized
+             * spellings (the material aliases are scale/sens/center/zoom). */
+            auto dpnum = [&](std::initializer_list<const char *> keys, double fallback) {
+                for (const char *k : keys) {
+                    double v = 0.0;
+                    if (fb_passes_const_num(inst_passes, k, v)) return v;
+                    if (fb_passes_const_num(def_passes, k, v)) return v;
+                }
+                return fallback;
+            };
+            auto dpvec = [&](std::initializer_list<const char *> keys, double *out, int n) {
+                for (const char *k : keys) {
+                    if (fb_passes_const_vec(inst_passes, k, out, n)) return true;
+                    if (fb_passes_const_vec(def_passes, k, out, n)) return true;
+                }
+                return false;
+            };
+            auto dpcombo = [&](const char *name, double fallback) {
+                for (int sel = 0; sel < 2; sel++) {
+                    const Json *ps = sel == 0 ? inst_passes : def_passes;
+                    if (!ps || ps->type != Json::Arr) continue;
+                    for (int pi = (int)ps->a.size() - 1; pi >= 0; pi--) {
+                        const Json &p = ps->a[(size_t)pi];
+                        if (p.type != Json::Obj) continue;
+                        const Json *cb = p.get("combos");
+                        if (!cb || cb->type != Json::Obj) continue;
+                        const Json *cv = cb->get(name);
+                        if (!cv) continue;
+                        const Json *dv = fb_dyn_value(cv);
+                        double v = 0.0;
+                        if (dv && fb_json_num(dv, v)) return v;
+                        bool b = false;
+                        if (dv && fb_json_bool(dv, b)) return b ? 1.0 : 0.0;
+                    }
+                }
+                return fallback;
+            };
+            {
+                double sc[2] = {1.0, 1.0};
+                dpvec({"ui_editor_properties_scale", "ui_editor_properties_depth", "scale", "Scale"}, sc, 2);
+                for (int k = 0; k < 2; k++)
+                    le.dp_scale[k] = std::isfinite(sc[k]) ? std::clamp(sc[k], 0.01, 2.0) : 1.0;
+            }
+            le.dp_sens = std::clamp(
+                dpnum({"ui_editor_properties_sens", "ui_editor_properties_sensitivity", "ui_editor_properties_perspective",
+                       "sens", "Sensitivity", "sensitivity", "Sens"},
+                      1.0),
+                -5.0, 5.0);
+            le.dp_center =
+                std::clamp(dpnum({"ui_editor_properties_center", "center", "Center"}, 0.3), 0.0, 1.0);
+            le.dp_zoom = std::clamp(dpnum({"ui_editor_properties_zoom", "zoom", "Zoom"}, 1.0), 0.25, 2.0);
+            le.dp_quality = std::clamp((int)std::llround(dpcombo("QUALITY", 1.0)), 0, 2);
+            le.dp_mask_on = dpcombo("MASK", 0.0) != 0.0;
+            auto dpass_tex = [&](int idx) -> std::string {
+                for (int sel = 0; sel < 2; sel++) {
+                    const Json *ps = sel == 0 ? inst_passes : def_passes;
+                    if (!ps || ps->type != Json::Arr) continue;
+                    for (int pi = (int)ps->a.size() - 1; pi >= 0; pi--) {
+                        const Json &p = ps->a[(size_t)pi];
+                        if (p.type != Json::Obj) continue;
+                        const Json *ts = p.get("textures");
+                        if (!ts || ts->type != Json::Arr || idx >= (int)ts->a.size()) continue;
+                        std::string ref;
+                        if (fb_json_str(&ts->a[(size_t)idx], ref) && !ref.empty() && ref != "null") return ref;
+                    }
+                }
+                return std::string();
+            };
+            {
+                std::string depthRef = dpass_tex(1);
+                if (depthRef.empty()) depthRef = "util/black";
+                std::string terr;
+                auto dtex = fb_load_texture(texcache, depthRef, file, terr);
+                if (dtex && dtex->valid_image(0)) le.dp_depth = dtex;
+            }
+            if (le.dp_mask_on) {
+                const std::string maskRef = dpass_tex(2);
+                if (!maskRef.empty()) {
+                    std::string terr;
+                    auto mtex = fb_load_texture(texcache, maskRef, file, terr);
+                    if (mtex && mtex->valid_image(0)) le.dp_mask = mtex;
+                }
+            }
+            break;
+        }
         case EffectKind::CustomShader: {
             /* M3.4a/c: project-local GLSL-subset post-effect passes chained (passes[].shader;
              * pass N>0 reads pass N-1 output as its primary sampler; passes[].textures maps
@@ -15821,6 +15932,8 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             /* M3.30 fire: flow/noise scrolling and stream cycles are driven by time when speed > 0. */
             if (ef.kind == EffectKind::Fire && (ef.fire_noise || ef.fire_flow) && ef.fire_speed > 1e-12)
                 fx_playing = true;
+            /* M3.31 depthparallax is cursor-driven, not time-driven: left out of fx_playing just like
+             * parallaxDepth layers (the host recomposites on cursor movement, not on a clock). */
             auto animating = [](const Timeline &tl) { return tl.any() && !tl.paused; };
             if (animating(ef.anim_color) || animating(ef.anim_alpha) || animating(ef.anim_brightness) ||
                 animating(ef.anim_speed) || animating(ef.anim_repeat) || animating(ef.anim_blur) ||
@@ -16408,6 +16521,104 @@ static void fb_fire_apply(const ColorPost &post, double u, double v, double *rgb
     double out[3];
     fb_apply_blending3(post.fire_blend, rgb, cc, sb, out);
     for (int k = 0; k < 3; k++) rgb[k] = std::clamp(out[k], 0.0, 1.0);
+}
+
+/* M3.31 stock depthparallax (depthparallax.vert/frag). Cursor approximation: the stock vertex
+ * shader feeds g_ParallaxPosition (the scene camera's mouse-driven parallax position in 0..1)
+ * through g_EffectTextureProjectionMatrixInverse; for our 2D quad that projection is the identity
+ * (projectedDirX=(1,0), projectedDirY=(0,1)), so prlxInput = g_ParallaxPosition*2-1 and
+ * v_ParallaxOffset = prlxInput*0.5+0.5 = g_ParallaxPosition. We map the engine cursor
+ * (cursor_nx, cursor_ny in [-0.5,0.5], +x right, +y screen-down) to
+ * g_ParallaxPosition ~ (cursor_nx*0.5+0.5, cursor_ny*0.5+0.5) (CPU: fb_layer_look fills dp_px/dp_py;
+ * GPU: the same values go through the cbuffer, so CPU and GPU agree bit-for-bit on the position).
+ * Depth/mask are read raw .r with wrap-linear filtering (fb_texel_raw wrap=true). QUALITY 0 uses
+ * the stock basic offset; QUALITY 1/2 use the 24/64-layer parallax mapping. The stock weight
+ * `afterDepth / (afterDepth - beforeDepth)` is NaN/Inf when the denominator is ~0; both CPU and
+ * HLSL use weight = 0 (finalTexCoords = currentTexCoords) when |afterDepth - beforeDepth| < 1e-6. */
+static double fb_dp_depth(const ColorPost &post, double u, double v) {
+    if (!post.dp_depth) return 0.0;
+    const Texture *dt = post.dp_depth;
+    const int dw = dt->image_w(0), dh = dt->image_h(0);
+    const uint8_t *drgba = dt->image_rgba(0);
+    if (!drgba || dw <= 0 || dh <= 0) return 0.0;
+    double r = 0, g = 0, b = 0, a = 0;
+    fb_texel_raw(drgba, dw, dh, dt->nearest, true, u, v, r, g, b, a);
+    return r;
+}
+
+static void fb_dp_eval(const ColorPost &post, double u, double v, double *outUV) {
+    const double pox = post.dp_px, poy = post.dp_py; /* v_ParallaxOffset = g_ParallaxPosition */
+    const double sx = post.dp_scale[0], sy = post.dp_scale[1];
+    double mask = 1.0;
+    if (post.dp_mask_on && post.dp_mask) {
+        const Texture *mt = post.dp_mask;
+        const int mw = mt->image_w(0), mh = mt->image_h(0);
+        const uint8_t *mrgba = mt->image_rgba(0);
+        if (mrgba && mw > 0 && mh > 0) {
+            double mr = 0, mg = 0, mb = 0, ma = 0;
+            fb_texel_raw(mrgba, mw, mh, mt->nearest, true, u, v, mr, mg, mb, ma);
+            mask = mr;
+        }
+    }
+    double ou = u, ov = v;
+    if (post.dp_quality <= 0) {
+        /* QUALITY 0 (basic): pointer = vec2(uv.x, 1-uv.y); pointer = (pointer - v_ParallaxOffset) *
+         * vec2(2,-2) * g_Scale * -0.04; offset = (depth*2-1) * pointer * mask. */
+        const double depth = fb_dp_depth(post, u, v);
+        double px = u, py = 1.0 - v;
+        px = (px - pox) * 2.0 * sx * -0.04;
+        py = (py - poy) * -2.0 * sy * -0.04;
+        ou = u + (depth * 2.0 - 1.0) * px * mask;
+        ov = v + (depth * 2.0 - 1.0) * py * mask;
+    } else {
+        const double sens = post.dp_sens;
+        const double ctrlSign = sens >= 0.0 ? 1.0 : 0.0;
+        const double negPerspective = -sens;
+        const double ctrlPerspOrtho = std::clamp(sens, 0.0, 1.0) + (negPerspective >= 0.0001 ? 1.0 : 0.0);
+        auto mixd = [](double a, double b, double t) { return a + (b - a) * t; };
+        const double prlxX = mixd(pox, 1.0 - pox, ctrlSign);
+        const double prlxY = mixd(poy, 1.0 - poy, ctrlSign);
+        const double baseZoom = mixd(1.0, 1.0 + sens * 0.2, ctrlSign);
+        const double zoomDivisor = std::max(0.1, baseZoom * (1.0 + (post.dp_zoom - 1.0) * 0.5));
+        double cu = (u - 0.5) / zoomDivisor + 0.5;
+        double cv = (v - 0.5) / zoomDivisor + 0.5;
+        const double kz = mixd(-1.0, negPerspective, ctrlPerspOrtho);
+        cu -= (prlxX * 2.0 - 1.0) * post.dp_center * (-0.05) * sx * kz;
+        cv -= (prlxY * 2.0 - 1.0) * post.dp_center * (0.05) * sy * kz;
+        const double ptx = 1.0 - u, pty = v;
+        double dirX = (ptx - prlxX) * -negPerspective;
+        double dirY = (pty - prlxY) * negPerspective;
+        const double mixX = (1.0 - prlxX) - 0.5, mixY = prlxY - 0.5;
+        dirX = mixd(mixX, dirX, ctrlPerspOrtho);
+        dirY = mixd(mixY, dirY, ctrlPerspOrtho);
+        const double vdx = dirX * mask, vdy = dirY * mask;
+        /* ParallaxMapping: 24 layers (QUALITY 1) or 64 (QUALITY 2), exact stock loop condition. */
+        const int numLayers = post.dp_quality >= 2 ? 64 : 24;
+        const double layerDepth = 1.0 / (double)numLayers;
+        double currentLayerDepth = 1.0;
+        const double deltaX = vdx * sx * 0.1 / (double)numLayers;
+        const double deltaY = vdy * sy * 0.1 / (double)numLayers;
+        double curU = cu, curV = cv;
+        double curDepth = fb_dp_depth(post, curU, curV);
+        for (int i = 0; i < numLayers && currentLayerDepth > curDepth; i++) {
+            curU -= deltaX;
+            curV -= deltaY;
+            curDepth = fb_dp_depth(post, curU, curV);
+            currentLayerDepth -= layerDepth;
+        }
+        const double prevU = curU + deltaX, prevV = curV + deltaY;
+        const double afterDepth = curDepth - currentLayerDepth;
+        const double beforeDepth = fb_dp_depth(post, prevU, prevV) - currentLayerDepth - layerDepth;
+        const double den = afterDepth - beforeDepth;
+        double weight = 0.0;
+        if (std::fabs(den) >= 1e-6) weight = afterDepth / den;
+        ou = prevU * weight + curU * (1.0 - weight);
+        ov = prevV * weight + curV * (1.0 - weight);
+    }
+    if (outUV) {
+        outUV[0] = ou;
+        outUV[1] = ov;
+    }
 }
 
 static inline void fb_xf_apply_d(double &r, double &g, double &b, const ColorXf &xf, const ColorPost &post,
@@ -17326,6 +17537,22 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
             cp.fire_noise = ef.fire_noise.get();
             break;
         }
+        case EffectKind::DepthParallax: {
+            ColorPost &cp = lk.post;
+            cp.dp_on = true;
+            cp.dp_mask_on = ef.dp_mask_on && ef.dp_mask != nullptr;
+            cp.dp_scale[0] = ef.dp_scale[0];
+            cp.dp_scale[1] = ef.dp_scale[1];
+            cp.dp_sens = ef.dp_sens;
+            cp.dp_center = ef.dp_center;
+            cp.dp_zoom = ef.dp_zoom;
+            cp.dp_quality = ef.dp_quality;
+            cp.dp_px = sc.cursor_nx * 0.5 + 0.5;
+            cp.dp_py = sc.cursor_ny * 0.5 + 0.5;
+            cp.dp_depth = ef.dp_depth.get();
+            cp.dp_mask = ef.dp_mask.get();
+            break;
+        }
         case EffectKind::GodRays:
         case EffectKind::Shine: {
             RaysLook rl;
@@ -18048,6 +18275,8 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
     } else {
         sc.have_smooth = false;
     }
+    sc.cursor_nx = cx;
+    sc.cursor_ny = cy;
     const size_t npix = (size_t)ow * (size_t)oh;
     std::vector<float> &canvas = sc.canvas;
     canvas.resize(npix * 4);
@@ -18341,6 +18570,23 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                         fb_fire_eval(look.post, u, v, fbuv, nullptr);
                         su = sp_u0 + sp_ax * fbuv[0] + sp_bx * fbuv[1];
                         sv = sp_v0 + sp_ay * fbuv[0] + sp_by * fbuv[1];
+                        if (look.has_scroll) {
+                            su = su * look.u_scale + look.u_add;
+                            sv = sv * look.v_scale + look.v_add;
+                            su -= std::floor(su);
+                            sv -= std::floor(sv);
+                        }
+                    }
+                    if (look.post.dp_on) {
+                        /* M3.31 stock depthparallax: cursor-driven parallax mapping of the quad UV
+                         * (u,v) (QUALITY 0 basic offset or QUALITY 1/2 24/64-layer parallax mapping,
+                         * optional opacity mask). The resulting quad UV is mapped through the
+                         * sprite-frame/scroll affine like fire/fisheye (GPU runs the same block on its
+                         * interpolated i.uv, exact for identity frame/scroll). */
+                        double dpuv[2] = {u, v};
+                        fb_dp_eval(look.post, u, v, dpuv);
+                        su = sp_u0 + sp_ax * dpuv[0] + sp_bx * dpuv[1];
+                        sv = sp_v0 + sp_ay * dpuv[0] + sp_by * dpuv[1];
                         if (look.has_scroll) {
                             su = su * look.u_scale + look.u_add;
                             sv = sv * look.v_scale + look.v_add;
@@ -24307,6 +24553,64 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -406;
             }
         }
+        /* M3.31 stock depthparallax: cursor-driven parallax mapping (QUALITY 1 = 24 layers, MASK=1)
+         * of the layer UV. Fixture we-depthparallax: 64x36 clear 0.1 0.2 0.3, 16x16 cosine-bump
+         * layer at (32,18) size 24x24, 16x16 depth r=24+13x+2y, 16x16 mask r=255-8y, scale "2 2",
+         * sens 3, center 0.8, zoom 1, QUALITY=1 MASK=1. Cursor mapping: g_ParallaxPosition =
+         * (cursor_nx*0.5+0.5, cursor_ny*0.5+0.5), so cursor (0.5,0.0) -> (0.75,0.5) and (0,0) ->
+         * (0.5,0.5). Expected values derived with calc_dp.js (independent node reference of
+         * depthparallax.vert/frag + CPU clamp-bilinear layer sampling + premultiplied src-over). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-depthparallax";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "unsupported") != nullptr || strstr(diag, "ignored") != nullptr ||
+                    fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -410;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto inr = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                /* cursor (0.5, 0.0): (38,12) B129 G177 R80, (24,24) B142 G131 R154, (36,26)
+                 * B121 G113 R130, (28,27) B160 G68 R252, (32,18) B241 G252 R231, clear bg (8,8)
+                 * B77 G51 R26. */
+                if (fb_win_scene_compose(fx, 0.5, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -411;
+                }
+                if (!inr(at(38, 12, 0), 129, 9) || !inr(at(38, 12, 1), 177, 9) || !inr(at(38, 12, 2), 80, 9) ||
+                    !inr(at(24, 24, 0), 142, 9) || !inr(at(24, 24, 1), 131, 9) || !inr(at(24, 24, 2), 154, 9) ||
+                    !inr(at(36, 26, 0), 121, 9) || !inr(at(36, 26, 1), 113, 9) || !inr(at(36, 26, 2), 130, 9) ||
+                    !inr(at(28, 27, 0), 160, 9) || !inr(at(28, 27, 1), 68, 9) || !inr(at(28, 27, 2), 252, 9) ||
+                    !inr(at(32, 18, 0), 241, 9) || !inr(at(32, 18, 1), 252, 9) || !inr(at(32, 18, 2), 231, 9) ||
+                    !inr(at(8, 8, 0), 77, 4) || !inr(at(8, 8, 1), 51, 4) || !inr(at(8, 8, 2), 26, 4)) {
+                    fb_win_scene_close(fx);
+                    return -412;
+                }
+                /* cursor (0, 0): (38,12) B158 G171 R145, (24,24) B110 G126 R95, (36,26) B154 G105
+                 * R203, (28,27) B139 G61 R216, (32,18) B252 G252 R252; clear bg (8,8) unchanged. */
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -411;
+                }
+                if (!inr(at(38, 12, 0), 158, 9) || !inr(at(38, 12, 1), 171, 9) || !inr(at(38, 12, 2), 145, 9) ||
+                    !inr(at(24, 24, 0), 110, 9) || !inr(at(24, 24, 1), 126, 9) || !inr(at(24, 24, 2), 95, 9) ||
+                    !inr(at(36, 26, 0), 154, 9) || !inr(at(36, 26, 1), 105, 9) || !inr(at(36, 26, 2), 203, 9) ||
+                    !inr(at(28, 27, 0), 139, 9) || !inr(at(28, 27, 1), 61, 9) || !inr(at(28, 27, 2), 216, 9) ||
+                    !inr(at(32, 18, 0), 252, 9) || !inr(at(32, 18, 1), 252, 9) || !inr(at(32, 18, 2), 252, 9) ||
+                    !inr(at(8, 8, 0), 77, 4) || !inr(at(8, 8, 1), 51, 4) || !inr(at(8, 8, 2), 26, 4)) {
+                    fb_win_scene_close(fx);
+                    return -413;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -410;
+            }
+        }
         /* M3.29 SceneScript ES parity + robustness: else-if skip fix, nested member/index/compound
          * assignment, ++/-- on members/indices, no-update scripts accepted (init / applyUserProperties),
          * Array.isArray / Object.keys/values/assign / reduce/find/some/every/includes/unshift/sort/
@@ -24449,7 +24753,7 @@ const char kFbGpuVS[] =
     "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.pos, 0.0, 1.0); o.uv = i.uv; o.col = i.col; return o; }\n";
 
 const char kFbGpuPS[] =
-    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; float4 rrow0; float4 rrow1; float4 rrow2; float4 wflow0; float4 wflow1; float4 wflow2; float4 spin0; float4 spin1; float4 spin2; float4 crow0; float4 crow1; float4 crow2; float4 crow3; float4 crow4; float4 crow5; float4 crow6; float4 crow7; float4 crow8; float4 crow9; float4 vhs0; float4 vhs1; float4 vhs2; float4 vhs3; float4 irow0; float4 irow1; float4 pxrow0; float4 pxrow1; float4 pxrow2; float4 ckrow0; float4 ckrow1; float4 ckrow2; float4 fsrow0; float4 fsrow1; float4 rfrow0; float4 rfrow1; float4 rfrow2; float4 rfrow3; float4 rfrow4; float4 nrow0; float4 nrow1; float4 nrow2; float4 nrow3; float4 nrow4; float4 nrow5; float4 frrow0; float4 frrow1; float4 frrow2; float4 frrow3; float4 frrow4; };\n"
+    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; float4 rrow0; float4 rrow1; float4 rrow2; float4 wflow0; float4 wflow1; float4 wflow2; float4 spin0; float4 spin1; float4 spin2; float4 crow0; float4 crow1; float4 crow2; float4 crow3; float4 crow4; float4 crow5; float4 crow6; float4 crow7; float4 crow8; float4 crow9; float4 vhs0; float4 vhs1; float4 vhs2; float4 vhs3; float4 irow0; float4 irow1; float4 pxrow0; float4 pxrow1; float4 pxrow2; float4 ckrow0; float4 ckrow1; float4 ckrow2; float4 fsrow0; float4 fsrow1; float4 rfrow0; float4 rfrow1; float4 rfrow2; float4 rfrow3; float4 rfrow4; float4 nrow0; float4 nrow1; float4 nrow2; float4 nrow3; float4 nrow4; float4 nrow5; float4 frrow0; float4 frrow1; float4 frrow2; float4 frrow3; float4 frrow4; float4 dpr0; float4 dpr1; float4 dpr2; };\n"
     "Texture2D tex0 : register(t0);\n"
     "Texture2D tex1 : register(t1);\n"
     "Texture2D tex2 : register(t2);\n"
@@ -24469,6 +24773,8 @@ const char kFbGpuPS[] =
     "Texture2D tex16 : register(t16);\n"
     "Texture2D tex17 : register(t17);\n"
     "Texture2D tex18 : register(t18);\n"
+    "Texture2D tex19 : register(t19);\n"
+    "Texture2D tex20 : register(t20);\n"
     "SamplerState smp0 : register(s0);\n"
     "SamplerState smp1 : register(s1);\n"
     "SamplerState smp2 : register(s2);\n"
@@ -24660,6 +24966,63 @@ const char kFbGpuPS[] =
     "        float fbn = lerp(fcn * flen, 1.0, pow(flen, 4.0));\n"
     "        fbn = fb_ss(frrow0.w, frrow0.w + frrow1.x, fbn);\n"
     "        frsb = frrow0.z * fbn;\n"
+    "    }\n"
+    "    // M3.31 stock depthparallax (depthparallax.vert/frag): cursor-driven parallax mapping replaces wwuv.\n"
+    "    // dpr0=(on, scale.x, scale.y, sens), dpr1=(center, zoom, parallaxPos.x, parallaxPos.y),\n"
+    "    // dpr2=(mask_on, quality, has_depth, 0). g_ParallaxPosition ~ (cursor_nx*0.5+0.5, cursor_ny*0.5+0.5)\n"
+    "    // is computed on CPU (fb_layer_look); identity projection makes v_ParallaxOffset = g_ParallaxPosition.\n"
+    "    // Depth (tex19) and mask (tex20) are read raw .r via the shared wrap-linear smp15. The stock\n"
+    "    // weight afterDepth/(afterDepth-beforeDepth) uses weight 0 when |den| < 1e-6 on both CPU and GPU.\n"
+    "    if (dpr0.x > 0.5) {\n"
+    "        float2 dppos = dpr1.zw;\n"
+    "        float dpsx = dpr0.y, dpsy = dpr0.z;\n"
+    "        float dpmask = 1.0;\n"
+    "        if (dpr2.x > 0.5) dpmask = tex20.Sample(smp15, i.uv).r;\n"
+    "        float2 dpuv = i.uv;\n"
+    "        if (dpr2.y < 0.5) {\n"
+    "            float dpd = 0.0;\n"
+    "            if (dpr2.z > 0.5) dpd = tex19.Sample(smp15, i.uv).r;\n"
+    "            float2 dpp = float2(i.uv.x, 1.0 - i.uv.y);\n"
+    "            dpp = (dpp - dppos) * float2(2.0, -2.0) * float2(dpsx, dpsy) * -0.04;\n"
+    "            dpuv = i.uv + (dpd * 2.0 - 1.0) * dpp * dpmask;\n"
+    "        } else {\n"
+    "            float dpsens = dpr0.w;\n"
+    "            float dpcs = step(0.0, dpsens);\n"
+    "            float dpneg = -dpsens;\n"
+    "            float dpcpo = saturate(dpsens) + step(0.0001, dpneg);\n"
+    "            float2 dpprlx = lerp(dppos, float2(1.0, 1.0) - dppos, dpcs);\n"
+    "            float dpbz = lerp(1.0, 1.0 + dpsens * 0.2, dpcs);\n"
+    "            float dpzd = max(0.1, dpbz * (1.0 + (dpr1.y - 1.0) * 0.5));\n"
+    "            float2 dpc = (i.uv - 0.5) / dpzd + 0.5;\n"
+    "            dpc = dpc - (dpprlx * 2.0 - 1.0) * dpr1.x * float2(-0.05, 0.05) * float2(dpsx, dpsy) * lerp(-1.0, dpneg, dpcpo);\n"
+    "            float2 dppointer = float2(1.0 - i.uv.x, i.uv.y);\n"
+    "            float2 dpdir = dppointer - dpprlx;\n"
+    "            dpdir = lerp(float2(1.0 - dpprlx.x, dpprlx.y) - 0.5, dpdir * float2(-dpneg, dpneg), dpcpo);\n"
+    "            float2 dpv = dpdir * dpmask;\n"
+    "            float dpn = dpr2.y > 1.5 ? 64.0 : 24.0;\n"
+    "            float dplyr = 1.0 / dpn;\n"
+    "            float dpcld = 1.0;\n"
+    "            float2 dpP = dpv * float2(dpsx, dpsy) * 0.1;\n"
+    "            float2 dpdelta = dpP / dpn;\n"
+    "            float2 dpct = dpc;\n"
+    "            float dpcd = 0.0;\n"
+    "            if (dpr2.z > 0.5) dpcd = tex19.Sample(smp15, dpct).r;\n"
+    "            for (int dpi = 0; dpi < 64; dpi++) {\n"
+    "                if ((float)dpi >= dpn || dpcld <= dpcd) break;\n"
+    "                dpct -= dpdelta;\n"
+    "                if (dpr2.z > 0.5) dpcd = tex19.Sample(smp15, dpct).r;\n"
+    "                else dpcd = 0.0;\n"
+    "                dpcld -= dplyr;\n"
+    "            }\n"
+    "            float2 dpprev = dpct + dpdelta;\n"
+    "            float dpafter = dpcd - dpcld;\n"
+    "            float dpbefore = (dpr2.z > 0.5 ? tex19.Sample(smp15, dpprev).r : 0.0) - dpcld - dplyr;\n"
+    "            float dpden = dpafter - dpbefore;\n"
+    "            float dpw = 0.0;\n"
+    "            if (abs(dpden) >= 1e-6) dpw = dpafter / dpden;\n"
+    "            dpuv = dpprev * dpw + dpct * (1.0 - dpw);\n"
+    "        }\n"
+    "        wwuv = dpuv;\n"
     "    }\n"
     "    float2 idisp = float2(0.0, 0.0);\n"
     "    if (irow0.x > 0.5) {\n"
@@ -25707,7 +26070,7 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
         }
         {
             D3D11_BUFFER_DESC cbd = {};
-            cbd.ByteWidth = 1024; /* + iris (M3.22) + perspective (M3.23) + colorkey (M3.24) + fisheye (M3.25) + reflection (M3.26) + nitro (M3.28) + fire (M3.30) */
+            cbd.ByteWidth = 1072; /* + iris (M3.22) + perspective (M3.23) + colorkey (M3.24) + fisheye (M3.25) + reflection (M3.26) + nitro (M3.28) + fire (M3.30) + depthparallax (M3.31) */
             cbd.Usage = D3D11_USAGE_DYNAMIC;
             cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -25910,7 +26273,8 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
                     !upload_aux(ef.vhs_noise.get()) || !upload_aux(ef.vhs_mask.get()) ||
                     !upload_aux(ef.iris_mask.get()) || !upload_aux(ef.refl_mask.get()) ||
                     !upload_aux(ef.nitro_noise.get()) || !upload_aux(ef.nitro_mask.get()) ||
-                    !upload_aux(ef.fire_flow.get()) || !upload_aux(ef.fire_noise.get()))
+                    !upload_aux(ef.fire_flow.get()) || !upload_aux(ef.fire_noise.get()) ||
+                    !upload_aux(ef.dp_depth.get()) || !upload_aux(ef.dp_mask.get()))
                     return fail(-4);
             }
             if (!t) continue;
@@ -26026,6 +26390,8 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
     if (!std::isfinite(ny)) ny = 0.0;
     nx = std::clamp(nx, -0.5, 0.5);
     ny = std::clamp(ny, -0.5, 0.5);
+    scene->cursor_nx = nx;
+    scene->cursor_ny = ny;
     const double cover = std::max((double)out_w / scene->ortho_w, (double)out_h / scene->ortho_h);
     const double vis_w = (double)out_w / cover, vis_h = (double)out_h / cover;
     const double scene_left = scene->ortho_w * 0.5 - vis_w * 0.5;
@@ -26075,6 +26441,8 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         ID3D11ShaderResourceView *aux16_srv = nullptr; /* M3.28 nitro opacity mask bound at t16/s15 (shared wrap sampler) */
         ID3D11ShaderResourceView *aux17_srv = nullptr; /* M3.30 fire flow map bound at t17/s15 (shared wrap sampler) */
         ID3D11ShaderResourceView *aux18_srv = nullptr; /* M3.30 fire noise texture bound at t18/s15 (shared wrap sampler) */
+        ID3D11ShaderResourceView *aux19_srv = nullptr; /* M3.31 depthparallax depth map bound at t19/s15 (shared wrap sampler) */
+        ID3D11ShaderResourceView *aux20_srv = nullptr; /* M3.31 depthparallax opacity mask bound at t20/s15 (shared wrap sampler) */
         std::vector<RaysLook> rays; /* M3.18 godrays chain (uses the shared fullscreen comp quad) */
     };
     try {
@@ -26610,6 +26978,14 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 auto fnt = g->srvs.find(std::make_pair(look.post.fire_noise, 0));
                 if (fnt != g->srvs.end()) items.back().aux18_srv = fnt->second;
             }
+            if (look.post.dp_on && look.post.dp_depth) {
+                auto dit = g->srvs.find(std::make_pair(look.post.dp_depth, 0));
+                if (dit != g->srvs.end()) items.back().aux19_srv = dit->second;
+            }
+            if (look.post.dp_on && look.post.dp_mask_on && look.post.dp_mask) {
+                auto dmt = g->srvs.find(std::make_pair(look.post.dp_mask, 0));
+                if (dmt != g->srvs.end()) items.back().aux20_srv = dmt->second;
+            }
             if (!look.rays.empty()) {
                 items.back().blur = true; /* render offscreen, then run the rays chain */
                 items.back().rays = look.rays;
@@ -26672,7 +27048,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         auto set_color_cb = [&](const ColorXf &xf, const ColorPost &post) {
             D3D11_MAPPED_SUBRESOURCE cm = {};
             if (SUCCEEDED(ctx->Map(g->cb_color, 0, D3D11_MAP_WRITE_DISCARD, 0, &cm)) && cm.pData) {
-                const float rows[256] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
+                const float rows[268] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
                                         (float)xf.m[1][0], (float)xf.m[1][1], (float)xf.m[1][2], (float)xf.m[1][3],
                                         (float)xf.m[2][0], (float)xf.m[2][1], (float)xf.m[2][2], (float)xf.m[2][3],
                                         (float)post.vibrance, (float)post.posterize, (float)post.threshold,
@@ -26786,7 +27162,12 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                                         (float)post.fire_color1[2], (float)post.fire_time,
                                         (float)post.fire_color2[0], (float)post.fire_color2[1],
                                         (float)post.fire_color2[2], (float)post.fire_blend,
-                                        post.fire_flow ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f};
+                                        post.fire_flow ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f,
+                                        post.dp_on ? 1.0f : 0.0f, (float)post.dp_scale[0],
+                                        (float)post.dp_scale[1], (float)post.dp_sens,
+                                        (float)post.dp_center, (float)post.dp_zoom, (float)post.dp_px,
+                                        (float)post.dp_py, post.dp_mask_on ? 1.0f : 0.0f,
+                                        (float)post.dp_quality, post.dp_depth ? 1.0f : 0.0f, 0.0f};
                 memcpy(cm.pData, rows, sizeof(rows));
                 ctx->Unmap(g->cb_color, 0);
             }
@@ -26954,6 +27335,8 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 ID3D11ShaderResourceView *aux16 = it.aux16_srv ? it.aux16_srv : g->white_srv;
                 ID3D11ShaderResourceView *aux17 = it.aux17_srv ? it.aux17_srv : g->white_srv;
                 ID3D11ShaderResourceView *aux18 = it.aux18_srv ? it.aux18_srv : g->white_srv;
+                ID3D11ShaderResourceView *aux19 = it.aux19_srv ? it.aux19_srv : g->white_srv;
+                ID3D11ShaderResourceView *aux20 = it.aux20_srv ? it.aux20_srv : g->white_srv;
                 ID3D11SamplerState *asmp = g->sampler_linear_wrap;
                 ctx->PSSetShaderResources(1, 1, &aux);
                 ctx->PSSetShaderResources(2, 1, &aux2);
@@ -26973,6 +27356,8 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 ctx->PSSetShaderResources(16, 1, &aux16);
                 ctx->PSSetShaderResources(17, 1, &aux17);
                 ctx->PSSetShaderResources(18, 1, &aux18);
+                ctx->PSSetShaderResources(19, 1, &aux19);
+                ctx->PSSetShaderResources(20, 1, &aux20);
                 ctx->PSSetSamplers(1, 1, &asmp);
                 ctx->PSSetSamplers(2, 1, &asmp);
                 ctx->PSSetSamplers(3, 1, &asmp);
@@ -30478,6 +30863,77 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(frs);
                 fb_win_scene_close(frs);
+            }
+        }
+        /* M3.31: stock depthparallax effect GPU vs CPU at 256x144 with cursor (0.5, 0.0), plus
+         * pixel spot checks (expected values from calc_dp.js at 256x144). */
+        if (result == 0) {
+            const char *ddir = "tests/fixtures/we-depthparallax";
+            FbScene *drs = nullptr;
+            if (fb_win_scene_open((const uint8_t *)ddir, strlen(ddir), &drs, nullptr, 0) != 0 || !drs) {
+                result = -234;
+            } else {
+                if (fb_win_scene_gpu_prepare(drs, dev, ctx, nullptr, 0) != 0) {
+                    result = -234;
+                } else {
+                    fb_win_scene_set_time(drs, 0.0);
+                    if (fb_win_scene_gpu_draw(drs, ctx, rtv, W, H, 0.5, 0.0) != 0) {
+                        result = -235;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mDp = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mDp);
+                        if (FAILED(hr) || !mDp.pData) {
+                            result = -235;
+                        } else {
+                            if (fb_win_scene_compose(drs, 0.5, 0.0, cpu.data(), W, H) != 0) {
+                                result = -235;
+                            } else {
+                                size_t badDp = 0;
+                                int mdDp = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mDp.pData), mDp.RowPitch,
+                                                    cpu.data(), W, H, &badDp, &mdDp)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-depthparallax: %zu/%d pixels exceed "
+                                            "tolerance (max diff %d)\n",
+                                            badDp, W * H, mdDp);
+                                    result = -236;
+                                } else {
+                                    const uint8_t *g = reinterpret_cast<const uint8_t *>(mDp.pData);
+                                    const uint8_t *c = cpu.data();
+                                    auto gp = [&](int x, int y, int ch) {
+                                        return (int)g[(size_t)y * mDp.RowPitch + (size_t)x * 4 + ch];
+                                    };
+                                    auto cp = [&](int x, int y, int ch) { return (int)c[((size_t)y * W + x) * 4 + ch]; };
+                                    auto okp = [&](int x, int y, int R, int G, int B) {
+                                        return std::abs(gp(x, y, 0) - R) <= 9 && std::abs(gp(x, y, 1) - G) <= 9 &&
+                                               std::abs(gp(x, y, 2) - B) <= 9 && std::abs(cp(x, y, 2) - R) <= 9 &&
+                                               std::abs(cp(x, y, 1) - G) <= 9 && std::abs(cp(x, y, 0) - B) <= 9;
+                                    };
+                                    /* GPU readback is RGBA, CPU compose is BGRA: (152,112) R89 G80 B85,
+                                     * (112,108) R247 G75 B161, (152,48) R89 G167 B128, (128,72) R236
+                                     * G252 B244, clear bg (32,32) R26 G51 B77. */
+                                    if (!okp(152, 112, 89, 80, 85) || !okp(112, 108, 247, 75, 161) ||
+                                        !okp(152, 48, 89, 167, 128) || !okp(128, 72, 236, 252, 244) ||
+                                        !okp(32, 32, 26, 51, 77)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest depthparallax pixel: (%d,%d,%d) (%d,%d,%d) (%d,%d,%d) "
+                                                "(%d,%d,%d) bg=(%d,%d,%d)\n",
+                                                gp(152, 112, 0), gp(152, 112, 1), gp(152, 112, 2),
+                                                gp(112, 108, 0), gp(112, 108, 1), gp(112, 108, 2),
+                                                gp(152, 48, 0), gp(152, 48, 1), gp(152, 48, 2),
+                                                gp(128, 72, 0), gp(128, 72, 1), gp(128, 72, 2),
+                                                gp(32, 32, 0), gp(32, 32, 1), gp(32, 32, 2));
+                                        result = -237;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(drs);
+                fb_win_scene_close(drs);
             }
         }
     } while (0);

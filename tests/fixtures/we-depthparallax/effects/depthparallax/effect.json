@@ -1,0 +1,1 @@
+{ "name": "depthparallax", "passes": [ { "material": "materials/effects/depthparallax.json" } ] }
