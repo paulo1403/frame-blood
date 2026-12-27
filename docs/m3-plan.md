@@ -435,6 +435,23 @@ deferred (`docs/linux-status.md`).
   block after spin; fb_apply_blending3/fb_ab add 29/30 (luminosity/tint); fx_playing when strength
   or tracking > 0; old previewvhs ignored. Fixtures tools/make_vhs_fixture.ps1/we-vhs (-370..-373,
   GPU -194..-197); corpus 309/309, unsupported-effect scenes 118 -> 105.
+- **M3.22 stock `iris` effect (DONE, 0.84.0)**: EffectKind::Iris (34) + parsing (scale vec2
+  scalar-broadcast clamp 0.01..10, speed default 1, rough/smoothness default 0.2 clamp 0.01..1,
+  noiseamount default 0.5 clamp 0.01..2, phase default 0 free, color/eye vec3 default 1 1 1;
+  BACKGROUND default 0, MASK default 0 also enabled when mask texture bound at textures[1]).
+  iris.vert: time=t*speed+phase, lowDt=floor(time), motion2=sin(1.9*(lowDt+(0,1))),
+  motion4=sin(2.5*(lowDt+(0,0,1,1))+(1,2,1,2)), moveStart=motion2.xx+motion4.xy,
+  moveEnd=motion2.yy+motion4.zw, da=mix(moveStart,moveEnd,smoothstep(1-rough,1,cos(frac(time)*pi)*-.5+.5)),
+  da.x+=sin(time)*noiseamount, da.y+=cos(time)*noiseamount, da*=scale*.001. iris.frag:
+  mask=MASK?mask_tex(uv).r:1, iris=layer(uv+da*mask); if MASK&&BACKGROUND irisMask=mask_tex(uv+da*mask).r,
+  iris.rgb=mix(eyeColor,iris.rgb,irisMask) (premultiplied mix(eye*alpha,rgb,irisMask)); output=iris.
+  CPU fb_layer_look computes da into ColorPost iris_*; raster_layer before sample_ltex shifts
+  su/sv by da*mask (fb_texel_raw wrap mask at uv) and after base sample mixes eye on BACKGROUND;
+  fx_playing when |speed|>0. GPU aux13_srv mask (t13/s13 wrap-linear white fallback), upload_aux,
+  irow0=(on,dx,dy,mask_on), irow1=(background,eye.rgb), cbuffer 640 B, PS block before/after fbase
+  sample. Mask UV resolution scaling ignored (quad uv sampled). Fixtures
+  tools/make_iris_fixture.ps1/we-iris (-374..-377, GPU -198..-201); corpus 309/309,
+  unsupported-effect scenes 105 -> 97.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

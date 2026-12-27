@@ -2056,7 +2056,7 @@ struct LayerTween {
  * Built-in stock effect names recognised by path (effects/<kind>/effect.json) or by the
  * project-local effect definition/material text. Parameters are read from every pass's
  * constantshadervalues with the editor's ui_editor_properties_* uniforms. */
-enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26, WaterRipple = 27, WaterFlow = 28, Spin = 29, GodRays = 30, Shine = 31, Clouds = 32, Vhs = 33 };
+enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26, WaterRipple = 27, WaterFlow = 28, Spin = 29, GodRays = 30, Shine = 31, Clouds = 32, Vhs = 33, Iris = 34 };
 
 constexpr double kBlurPxPerScale = 8.0;
 constexpr int kMaxBlurRadiusPx = 64;
@@ -2145,6 +2145,11 @@ struct ColorPost {
     int vhs_blend = 12;
     const Texture *vhs_noise = nullptr;
     const Texture *vhs_mask = nullptr;
+    /* M3.22 stock iris: per-layer constant UV offset (da), optional mask and BACKGROUND eye-colour mix */
+    bool iris_on = false, iris_mask_on = false, iris_background = false;
+    double iris_dx = 0.0, iris_dy = 0.0;
+    double iris_eye[3] = {1.0, 1.0, 1.0};
+    const Texture *iris_mask = nullptr;
 };
 
 struct ShaderFx;
@@ -2233,6 +2238,12 @@ struct LayerEffect {
     int vhs_blend = 12;
     bool vhs_greyscale = false, vhs_invert_artifacts = true;
     std::shared_ptr<Texture> vhs_noise, vhs_mask;
+    /* M3.22 stock iris (mask textures[1], combos MASK/BACKGROUND) */
+    double iris_scale[2] = {1.0, 1.0};
+    double iris_speed = 1.0, iris_rough = 0.2, iris_noiseamount = 0.5, iris_phase = 0.0;
+    double iris_eye[3] = {1.0, 1.0, 1.0};
+    bool iris_mask_combo = false, iris_background = false;
+    std::shared_ptr<Texture> iris_mask;
     /* M3.18 stock godrays (half-res downsample/cast/gaussian/combine rays pipeline) */
     bool rays_noise = true;
     double rays_threshold = 0.5, rays_noise_amount = 0.4, rays_noise_smooth = 0.2;
@@ -7225,6 +7236,7 @@ static int fb_effect_kind_token(const std::string &text) {
     if (l.find("spin") != std::string::npos) return (int)EffectKind::Spin;
     if (l.find("clouds") != std::string::npos) return (int)EffectKind::Clouds;
     if (l.find("vhs") != std::string::npos) return (int)EffectKind::Vhs;
+    if (l.find("iris") != std::string::npos) return (int)EffectKind::Iris;
     return -1;
 }
 
@@ -11537,6 +11549,87 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &tex
             }
             break;
         }
+        case EffectKind::Iris: {
+            /* M3.22 stock iris: scale (vec2, scalar broadcast; default 1 1), speed (1), rough (0.2;
+             * ui smoothness), noiseamount (0.5), phase (0), color (vec3 eye colour, default 1 1 1);
+             * combos BACKGROUND (0), MASK (0; also enabled when a mask texture is bound at
+             * passes[].textures[1], matching corpus passes with implicit masks). */
+            auto inum = [&](std::initializer_list<const char *> keys, double fallback) {
+                for (const char *k : keys) {
+                    double v = 0.0;
+                    if (fb_passes_const_num(inst_passes, k, v)) return v;
+                    if (fb_passes_const_num(def_passes, k, v)) return v;
+                }
+                return fallback;
+            };
+            auto icombo = [&](const char *name, double fallback) {
+                for (int sel = 0; sel < 2; sel++) {
+                    const Json *ps = sel == 0 ? inst_passes : def_passes;
+                    if (!ps || ps->type != Json::Arr) continue;
+                    for (int pi = (int)ps->a.size() - 1; pi >= 0; pi--) {
+                        const Json &p = ps->a[(size_t)pi];
+                        if (p.type != Json::Obj) continue;
+                        const Json *cb = p.get("combos");
+                        if (!cb || cb->type != Json::Obj) continue;
+                        const Json *cv = cb->get(name);
+                        if (!cv) continue;
+                        const Json *dv = fb_dyn_value(cv);
+                        double v = 0.0;
+                        if (dv && fb_json_num(dv, v)) return v;
+                        bool b = false;
+                        if (dv && fb_json_bool(dv, b)) return b ? 1.0 : 0.0;
+                    }
+                }
+                return fallback;
+            };
+            double sc[2] = {1.0, 1.0};
+            for (const char *k : {"ui_editor_properties_scale", "scale", "Scale"}) {
+                if (fb_passes_const_vec(inst_passes, k, sc, 2) || fb_passes_const_vec(def_passes, k, sc, 2)) break;
+            }
+            le.iris_scale[0] = std::clamp(std::isfinite(sc[0]) ? sc[0] : 1.0, 0.01, 10.0);
+            le.iris_scale[1] = std::clamp(std::isfinite(sc[1]) ? sc[1] : 1.0, 0.01, 10.0);
+            le.iris_speed = std::clamp(inum({"ui_editor_properties_speed", "speed", "Speed"}, 1.0), -10.0, 10.0);
+            le.iris_rough = std::clamp(
+                inum({"ui_editor_properties_smoothness", "ui_editor_properties_rough", "smoothness", "Smoothness",
+                      "rough", "Rough"}, 0.2), 0.01, 1.0);
+            le.iris_noiseamount = std::clamp(
+                inum({"ui_editor_properties_noise_amount", "ui_editor_properties_noiseamount", "noiseamount",
+                      "NoiseAmount", "noise_amount"}, 0.5), 0.01, 2.0);
+            {
+                const double ph = inum({"ui_editor_properties_phase", "phase", "Phase"}, 0.0);
+                le.iris_phase = std::isfinite(ph) ? ph : 0.0;
+            }
+            double eye[3] = {1.0, 1.0, 1.0};
+            for (const char *k : {"ui_editor_properties_background_color", "ui_editor_properties_color", "color", "Color",
+                                  "eyecolor", "EyeColor"}) {
+                if (fb_passes_const_vec(inst_passes, k, eye, 3) || fb_passes_const_vec(def_passes, k, eye, 3)) break;
+            }
+            for (int k = 0; k < 3; k++) le.iris_eye[k] = std::isfinite(eye[k]) ? eye[k] : 1.0;
+            le.iris_background = icombo("BACKGROUND", 0.0) != 0.0;
+            le.iris_mask_combo = icombo("MASK", 0.0) != 0.0;
+            std::string imaskRef;
+            auto pickiris = [&](const Json *ps) {
+                if (!ps || ps->type != Json::Arr) return false;
+                for (int pi = (int)ps->a.size() - 1; pi >= 0; pi--) {
+                    const Json &p = ps->a[(size_t)pi];
+                    if (p.type != Json::Obj) continue;
+                    const Json *ts = p.get("textures");
+                    if (!ts || ts->type != Json::Arr || ts->a.size() < 2) continue;
+                    std::string ref;
+                    if (fb_json_str(&ts->a[1], ref) && !ref.empty() && ref != "null") {
+                        imaskRef = ref;
+                        return true;
+                    }
+                }
+                return false;
+            };
+            if (pickiris(inst_passes) || pickiris(def_passes)) {
+                std::string terr;
+                auto mtex = fb_load_texture(texcache, imaskRef, file, terr);
+                if (mtex && mtex->valid_image(0)) le.iris_mask = mtex;
+            }
+            break;
+        }
         case EffectKind::CustomShader: {
             /* M3.4a/c: project-local GLSL-subset post-effect passes chained (passes[].shader;
              * pass N>0 reads pass N-1 output as its primary sampler; passes[].textures maps
@@ -14040,6 +14133,8 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             if (ef.kind == EffectKind::Shine && std::fabs(ef.rays_dir_speed) > 1e-12) fx_playing = true;
             /* M3.21 vhs: noise scroll/distortion/artifacts vary with time while strength or tracking drive the mix. */
             if (ef.kind == EffectKind::Vhs && (ef.vhs_strength > 1e-9 || ef.vhs_tracking > 1e-9)) fx_playing = true;
+            /* M3.22 iris: da depends on time whenever speed is non-zero. */
+            if (ef.kind == EffectKind::Iris && std::fabs(ef.iris_speed) > 1e-12) fx_playing = true;
             auto animating = [](const Timeline &tl) { return tl.any() && !tl.paused; };
             if (animating(ef.anim_color) || animating(ef.anim_alpha) || animating(ef.anim_brightness) ||
                 animating(ef.anim_speed) || animating(ef.anim_repeat) || animating(ef.anim_blur) ||
@@ -15233,6 +15328,43 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
             cp.vhs_aspect = L.h > 1e-9 ? L.w / L.h : 1.0;
             break;
         }
+        case EffectKind::Iris: {
+            ColorPost &cp = lk.post;
+            cp.iris_on = true;
+            cp.iris_mask = ef.iris_mask.get();
+            cp.iris_mask_on = ef.iris_mask_combo || ef.iris_mask != nullptr;
+            cp.iris_background = ef.iris_background;
+            for (int k = 0; k < 3; k++) cp.iris_eye[k] = ef.iris_eye[k];
+            /* iris.vert: per-layer constant UV offset da */
+            const double tm = ef.iris_speed * t + ef.iris_phase;
+            const double lowDt = std::floor(tm);
+            const double m2x = std::sin(1.9 * lowDt);
+            const double m2y = std::sin(1.9 * (lowDt + 1.0));
+            const double m4x = std::sin(2.5 * lowDt + 1.0);
+            const double m4y = std::sin(2.5 * lowDt + 2.0);
+            const double m4z = std::sin(2.5 * (lowDt + 1.0) + 1.0);
+            const double m4w = std::sin(2.5 * (lowDt + 1.0) + 2.0);
+            const double sx = m2x + m4x, sy = m2x + m4y;
+            const double ex = m2y + m4z, ey = m2y + m4w;
+            const double fr = tm - lowDt; /* frac(time) */
+            const double co = std::cos(fr * 3.14159265359) * -0.5 + 0.5;
+            const double e0s = 1.0 - ef.iris_rough;
+            const double span = 1.0 - e0s;
+            double sm = 0.0;
+            if (span > 1e-12) {
+                const double tt = std::clamp((co - e0s) / span, 0.0, 1.0);
+                sm = tt * tt * (3.0 - 2.0 * tt);
+            } else {
+                sm = co >= e0s ? 1.0 : 0.0;
+            }
+            double dax = sx + (ex - sx) * sm;
+            double day = sy + (ey - sy) * sm;
+            dax += std::sin(tm) * ef.iris_noiseamount;
+            day += std::cos(tm) * ef.iris_noiseamount;
+            cp.iris_dx = dax * ef.iris_scale[0] * 0.001;
+            cp.iris_dy = day * ef.iris_scale[1] * 0.001;
+            break;
+        }
         case EffectKind::GodRays:
         case EffectKind::Shine: {
             RaysLook rl;
@@ -16163,6 +16295,23 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                             }
                         }
                     }
+                    double iris_m = 1.0;
+                    if (look.post.iris_on) {
+                        /* M3.22 stock iris: mask = mask_tex(uv).r (1 without a mask); layer is sampled
+                         * at uv + da * mask (displacement applied to the sampled layer UV). */
+                        if (look.post.iris_mask_on && look.post.iris_mask) {
+                            const Texture *mt = look.post.iris_mask;
+                            const int mw = mt->image_w(0), mh = mt->image_h(0);
+                            const uint8_t *mrgba = mt->image_rgba(0);
+                            if (mrgba && mw > 0 && mh > 0) {
+                                double mr = 0, mg = 0, mb = 0, ma = 0;
+                                fb_texel_raw(mrgba, mw, mh, mt->nearest, true, u, v, mr, mg, mb, ma);
+                                iris_m = mr;
+                            }
+                        }
+                        su += look.post.iris_dx * iris_m;
+                        sv += look.post.iris_dy * iris_m;
+                    }
                     auto sample_ltex = [&](double uu, double vv, double &pr, double &pg, double &pb, double &pa,
                                            bool wrap_tex) {
                         if (nearest) {
@@ -16215,6 +16364,26 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                     };
                     double pr, pg, pb, pa;
                     sample_ltex(su, sv, pr, pg, pb, pa, look.has_scroll);
+                    if (look.post.iris_on && look.post.iris_mask_on && look.post.iris_background) {
+                        /* M3.22 stock iris BACKGROUND: irisMask = mask_tex(uv + da*mask).r;
+                         * straight mix(eye, iris, irisMask) on the premultiplied sample is
+                         * mix(eye*alpha, rgb, irisMask). */
+                        double irisMask2 = 1.0;
+                        if (look.post.iris_mask) {
+                            const Texture *mt = look.post.iris_mask;
+                            const int mw = mt->image_w(0), mh = mt->image_h(0);
+                            const uint8_t *mrgba = mt->image_rgba(0);
+                            if (mrgba && mw > 0 && mh > 0) {
+                                double mr = 0, mg = 0, mb = 0, ma = 0;
+                                fb_texel_raw(mrgba, mw, mh, mt->nearest, true, u + look.post.iris_dx * iris_m,
+                                             v + look.post.iris_dy * iris_m, mr, mg, mb, ma);
+                                irisMask2 = mr;
+                            }
+                        }
+                        pr = look.post.iris_eye[0] * pa * (1.0 - irisMask2) + pr * irisMask2;
+                        pg = look.post.iris_eye[1] * pa * (1.0 - irisMask2) + pg * irisMask2;
+                        pb = look.post.iris_eye[2] * pa * (1.0 - irisMask2) + pb * irisMask2;
+                    }
                     if (look.post.flow_on && look.post.flow_mask) {
                         /* M3.15 stock waterflow: 4 flow-offset layer samples blended by cycles and
                          * the phase map, then mixed with the unmodified sample by flow amount. */
@@ -21572,6 +21741,77 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -370;
             }
         }
+
+        /* M3.22 stock iris: constant UV offset da (stepped by floor(time) + smoothstep + sin/cos
+         * noise), mask-multiplied layer sample and BACKGROUND eye-colour mix by irisMask at
+         * uv + da*mask. Fixture: 64x36 clear 0.1 0.2 0.3, 24x24 non-linear pattern layer at (32,18),
+         * mask r=x*17, scale 10 10, speed 1, rough 0.2, noiseamount 2, phase 0, eye 1 0.25 0.05,
+         * MASK=1 BACKGROUND=1. Expected values derived with calc_iris.js (independent node
+         * reference of iris.vert/iris.frag): plain layer (42,12) R142 G159 B109, (41,25)
+         * R170 G85 B98. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-iris";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "unsupported") != nullptr || strstr(diag, "ignored") != nullptr ||
+                    !fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -374;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto inr = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                /* t=0: da=(0.00841,0.02909). (41,25) B14 G35 R198; (42,12) B139 G154 R125 (plain
+                 * R142 G159 B109); low-mask (24,12) B27 G71 R224 near eye colour; (30,12) B54 G59
+                 * R203; clear bg (8,8) B77 G51 R26. */
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -375;
+                }
+                if (!inr(at(41, 25, 0), 14, 9) || !inr(at(41, 25, 1), 35, 9) || !inr(at(41, 25, 2), 198, 9) ||
+                    !inr(at(42, 12, 0), 139, 9) || !inr(at(42, 12, 1), 154, 9) || !inr(at(42, 12, 2), 125, 9) ||
+                    !inr(at(24, 12, 0), 27, 9) || !inr(at(24, 12, 1), 71, 9) || !inr(at(24, 12, 2), 224, 9) ||
+                    !inr(at(30, 12, 0), 54, 9) || !inr(at(30, 12, 1), 59, 9) || !inr(at(30, 12, 2), 203, 9) ||
+                    !inr(at(8, 8, 0), 77, 4) || !inr(at(8, 8, 1), 51, 4) || !inr(at(8, 8, 2), 26, 4)) {
+                    fb_win_scene_close(fx);
+                    return -375;
+                }
+                /* t=0.5: da=(0.01800,0.02664): (42,25) B192 G93 R161; (42,19) B127 G215 R174;
+                 * (42,12) B152 G171 R151. */
+                fb_win_scene_set_time(fx, 0.5);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -376;
+                }
+                if (!inr(at(42, 25, 0), 192, 9) || !inr(at(42, 25, 1), 93, 9) || !inr(at(42, 25, 2), 161, 9) ||
+                    !inr(at(42, 19, 0), 127, 9) || !inr(at(42, 19, 1), 215, 9) || !inr(at(42, 19, 2), 174, 9) ||
+                    !inr(at(42, 12, 0), 152, 9) || !inr(at(42, 12, 1), 171, 9) || !inr(at(42, 12, 2), 151, 9)) {
+                    fb_win_scene_close(fx);
+                    return -376;
+                }
+                /* t=1.0: lowDt jumps, da=(0.02278,0.01049): (42,12) B136 G207 R206; (42,15) B105 G45
+                 * R77; (41,25) B87 G72 R182; bg unchanged. */
+                fb_win_scene_set_time(fx, 1.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -377;
+                }
+                if (!inr(at(42, 12, 0), 136, 9) || !inr(at(42, 12, 1), 207, 9) || !inr(at(42, 12, 2), 206, 9) ||
+                    !inr(at(42, 15, 0), 105, 9) || !inr(at(42, 15, 1), 45, 9) || !inr(at(42, 15, 2), 77, 9) ||
+                    !inr(at(41, 25, 0), 87, 9) || !inr(at(41, 25, 1), 72, 9) || !inr(at(41, 25, 2), 182, 9) ||
+                    !inr(at(8, 8, 0), 77, 4) || !inr(at(8, 8, 1), 51, 4) || !inr(at(8, 8, 2), 26, 4)) {
+                    fb_win_scene_close(fx);
+                    return -377;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -374;
+            }
+        }
         return 0;
     }
     return 0;
@@ -21650,7 +21890,7 @@ const char kFbGpuVS[] =
     "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.pos, 0.0, 1.0); o.uv = i.uv; o.col = i.col; return o; }\n";
 
 const char kFbGpuPS[] =
-    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; float4 rrow0; float4 rrow1; float4 rrow2; float4 wflow0; float4 wflow1; float4 wflow2; float4 spin0; float4 spin1; float4 spin2; float4 crow0; float4 crow1; float4 crow2; float4 crow3; float4 crow4; float4 crow5; float4 crow6; float4 crow7; float4 crow8; float4 crow9; float4 vhs0; float4 vhs1; float4 vhs2; float4 vhs3; };\n"
+    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; float4 rrow0; float4 rrow1; float4 rrow2; float4 wflow0; float4 wflow1; float4 wflow2; float4 spin0; float4 spin1; float4 spin2; float4 crow0; float4 crow1; float4 crow2; float4 crow3; float4 crow4; float4 crow5; float4 crow6; float4 crow7; float4 crow8; float4 crow9; float4 vhs0; float4 vhs1; float4 vhs2; float4 vhs3; float4 irow0; float4 irow1; };\n"
     "Texture2D tex0 : register(t0);\n"
     "Texture2D tex1 : register(t1);\n"
     "Texture2D tex2 : register(t2);\n"
@@ -21664,6 +21904,7 @@ const char kFbGpuPS[] =
     "Texture2D tex10 : register(t10);\n"
     "Texture2D tex11 : register(t11);\n"
     "Texture2D tex12 : register(t12);\n"
+    "Texture2D tex13 : register(t13);\n"
     "SamplerState smp0 : register(s0);\n"
     "SamplerState smp1 : register(s1);\n"
     "SamplerState smp2 : register(s2);\n"
@@ -21677,6 +21918,7 @@ const char kFbGpuPS[] =
     "SamplerState smp10 : register(s10);\n"
     "SamplerState smp11 : register(s11);\n"
     "SamplerState smp12 : register(s12);\n"
+    "SamplerState smp13 : register(s13);\n"
     "float3 fb_sl(float3 a, float3 b) { float3 lo = 2.0 * a * b + a * a * (1.0 - 2.0 * b); float3 hi = sqrt(a) * (2.0 * b - 1.0) + 2.0 * a * (1.0 - b); return lerp(lo, hi, step(0.5, b)); }\n"
     "float3 fb_cburn(float3 a, float3 b) { float3 bb = max(b, 1e-6); float3 r = max(1.0 - (1.0 - a) / bb, 0.0); return r * step(1e-6, b); }\n"
     "float3 fb_cdodge(float3 a, float3 b) { float3 d = max(1.0 - b, 1e-6); float3 r = min(a / d, 1.0); return lerp(r, float3(1.0, 1.0, 1.0), step(1.0 - 1e-6, b)); }\n"
@@ -21782,7 +22024,17 @@ const char kFbGpuPS[] =
     "        if (rrow2.y > 0.5) rmask = tex5.Sample(smp5, i.uv).r;\n"
     "        wwuv += rn.xy * (rrow0.y * rrow0.y * rmask);\n"
     "    }\n"
-"    float4 fbase = tex0.Sample(smp0, wwuv);\n"
+"    float2 idisp = float2(0.0, 0.0);\n"
+    "    if (irow0.x > 0.5) {\n"
+    "        float im0 = irow0.w > 0.5 ? tex13.Sample(smp13, i.uv).r : 1.0;\n"
+    "        idisp = float2(irow0.y, irow0.z) * im0;\n"
+    "        wwuv += idisp;\n"
+    "    }\n"
+    "    float4 fbase = tex0.Sample(smp0, wwuv);\n"
+    "    if (irow0.x > 0.5 && irow0.w > 0.5 && irow1.x > 0.5) {\n"
+    "        float im1 = tex13.Sample(smp13, i.uv + idisp).r;\n"
+    "        fbase.rgb = lerp(irow1.yzw * fbase.a, fbase.rgb, im1);\n"
+    "    }\n"
 "    if (wflow0.x > 0.5) {\n"
 "        float2 fmm = (tex6.Sample(smp6, i.uv).rg - 0.498) * 2.0;\n"
 "        float famt = length(fmm);\n"
@@ -22759,7 +23011,7 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
         }
         {
             D3D11_BUFFER_DESC cbd = {};
-            cbd.ByteWidth = 608; /* + vhs rows (M3.21) */
+            cbd.ByteWidth = 640; /* + iris rows (M3.22) */
             cbd.Usage = D3D11_USAGE_DYNAMIC;
             cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -22959,7 +23211,8 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
                     !upload_aux(ef.flow_phase.get()) || !upload_aux(ef.spin_mask.get()) ||
                     !upload_aux(ef.rays_mask.get()) || !upload_aux(ef.rays_noise_tex.get()) ||
                     !upload_aux(ef.cloud_noise.get()) || !upload_aux(ef.cloud_mask.get()) ||
-                    !upload_aux(ef.vhs_noise.get()) || !upload_aux(ef.vhs_mask.get()))
+                    !upload_aux(ef.vhs_noise.get()) || !upload_aux(ef.vhs_mask.get()) ||
+                    !upload_aux(ef.iris_mask.get()))
                     return fail(-4);
             }
             if (!t) continue;
@@ -23118,6 +23371,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         ID3D11ShaderResourceView *aux10_srv = nullptr; /* M3.20 clouds opacity mask bound at t10/s10 */
         ID3D11ShaderResourceView *aux11_srv = nullptr; /* M3.21 vhs noise texture bound at t11/s11 */
         ID3D11ShaderResourceView *aux12_srv = nullptr; /* M3.21 vhs opacity mask bound at t12/s12 */
+        ID3D11ShaderResourceView *aux13_srv = nullptr; /* M3.22 iris opacity mask bound at t13/s13 */
         std::vector<RaysLook> rays; /* M3.18 godrays chain (uses the shared fullscreen comp quad) */
     };
     try {
@@ -23629,6 +23883,10 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                     if (vmt != g->srvs.end()) items.back().aux12_srv = vmt->second;
                 }
             }
+            if (look.post.iris_on && look.post.iris_mask_on && look.post.iris_mask) {
+                auto imt = g->srvs.find(std::make_pair(look.post.iris_mask, 0));
+                if (imt != g->srvs.end()) items.back().aux13_srv = imt->second;
+            }
             if (!look.rays.empty()) {
                 items.back().blur = true; /* render offscreen, then run the rays chain */
                 items.back().rays = look.rays;
@@ -23691,7 +23949,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         auto set_color_cb = [&](const ColorXf &xf, const ColorPost &post) {
             D3D11_MAPPED_SUBRESOURCE cm = {};
             if (SUCCEEDED(ctx->Map(g->cb_color, 0, D3D11_MAP_WRITE_DISCARD, 0, &cm)) && cm.pData) {
-                const float rows[152] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
+                const float rows[160] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
                                         (float)xf.m[1][0], (float)xf.m[1][1], (float)xf.m[1][2], (float)xf.m[1][3],
                                         (float)xf.m[2][0], (float)xf.m[2][1], (float)xf.m[2][2], (float)xf.m[2][3],
                                         (float)post.vibrance, (float)post.posterize, (float)post.threshold,
@@ -23757,7 +24015,11 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                                         (float)post.vhs_blend,
                                         post.vhs_greyscale ? 1.0f : 0.0f,
                                         post.vhs_invert_artifacts ? 1.0f : 0.0f,
-                                        post.vhs_mask ? 1.0f : 0.0f, 0.0f};
+                                        post.vhs_mask ? 1.0f : 0.0f, 0.0f,
+                                        post.iris_on ? 1.0f : 0.0f, (float)post.iris_dx, (float)post.iris_dy,
+                                        post.iris_mask_on ? 1.0f : 0.0f,
+                                        post.iris_background ? 1.0f : 0.0f, (float)post.iris_eye[0],
+                                        (float)post.iris_eye[1], (float)post.iris_eye[2]};
                 memcpy(cm.pData, rows, sizeof(rows));
                 ctx->Unmap(g->cb_color, 0);
             }
@@ -23919,6 +24181,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 ID3D11ShaderResourceView *aux10 = it.aux10_srv ? it.aux10_srv : g->white_srv;
                 ID3D11ShaderResourceView *aux11 = it.aux11_srv ? it.aux11_srv : g->white_srv;
                 ID3D11ShaderResourceView *aux12 = it.aux12_srv ? it.aux12_srv : g->white_srv;
+                ID3D11ShaderResourceView *aux13 = it.aux13_srv ? it.aux13_srv : g->white_srv;
                 ID3D11SamplerState *asmp = g->sampler_linear_wrap;
                 ctx->PSSetShaderResources(1, 1, &aux);
                 ctx->PSSetShaderResources(2, 1, &aux2);
@@ -23932,6 +24195,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 ctx->PSSetShaderResources(10, 1, &aux10);
                 ctx->PSSetShaderResources(11, 1, &aux11);
                 ctx->PSSetShaderResources(12, 1, &aux12);
+                ctx->PSSetShaderResources(13, 1, &aux13);
                 ctx->PSSetSamplers(1, 1, &asmp);
                 ctx->PSSetSamplers(2, 1, &asmp);
                 ctx->PSSetSamplers(3, 1, &asmp);
@@ -23944,6 +24208,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 ctx->PSSetSamplers(10, 1, &asmp);
                 ctx->PSSetSamplers(11, 1, &asmp);
                 ctx->PSSetSamplers(12, 1, &asmp);
+                ctx->PSSetSamplers(13, 1, &asmp);
             }
             if (it.snapshot) {
                 /* M3.8: capture everything drawn so far, then redraw the snapshot through this quad. */
@@ -26706,6 +26971,80 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(vhs);
                 fb_win_scene_close(vhs);
+            }
+        }
+
+        /* M3.22: stock iris effect GPU vs CPU at 256x144 (t=0), plus pixel spot checks. */
+        if (result == 0) {
+            const char *idir = "tests/fixtures/we-iris";
+            FbScene *irs = nullptr;
+            if (fb_win_scene_open((const uint8_t *)idir, strlen(idir), &irs, nullptr, 0) != 0 || !irs) {
+                result = -198;
+            } else {
+                if (fb_win_scene_gpu_prepare(irs, dev, ctx, nullptr, 0) != 0) {
+                    result = -198;
+                } else {
+                    fb_win_scene_set_time(irs, 0.0);
+                    if (fb_win_scene_gpu_draw(irs, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -199;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mIr = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mIr);
+                        if (FAILED(hr) || !mIr.pData) {
+                            result = -199;
+                        } else {
+                            if (fb_win_scene_compose(irs, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -199;
+                            } else {
+                                size_t badIr = 0;
+                                int mdIr = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mIr.pData), mIr.RowPitch,
+                                                    cpu.data(), W, H, &badIr, &mdIr)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-iris: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badIr, W * H, mdIr);
+                                    result = -200;
+                                } else {
+                                    const uint8_t *ia =
+                                        reinterpret_cast<const uint8_t *>(mIr.pData) + (size_t)48 * mIr.RowPitch;
+                                    const uint8_t *ib =
+                                        reinterpret_cast<const uint8_t *>(mIr.pData) + (size_t)72 * mIr.RowPitch;
+                                    const uint8_t *ic =
+                                        reinterpret_cast<const uint8_t *>(mIr.pData) + (size_t)40 * mIr.RowPitch;
+                                    const uint8_t *ibg =
+                                        reinterpret_cast<const uint8_t *>(mIr.pData) + (size_t)16 * mIr.RowPitch;
+                                    const uint8_t *ca = cpu.data() + (size_t)48 * (size_t)W * 4;
+                                    const uint8_t *cb = cpu.data() + (size_t)72 * (size_t)W * 4;
+                                    auto close_to = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                                    /* GPU readback is RGBA, CPU compose is BGRA: (168,48) R106 G161 B89
+                                     * (plain R136 G108 B124), (128,72) R201 G104 B74, (96,40) R240 G62
+                                     * B31 (eye-colour edge), bg (16,16) R26 G51 B77. */
+                                    if (!close_to(ia[168 * 4 + 0], 106, 9) || !close_to(ia[168 * 4 + 1], 161, 9) ||
+                                        !close_to(ia[168 * 4 + 2], 89, 9) || !close_to(ca[168 * 4 + 2], 106, 9) ||
+                                        !close_to(ib[128 * 4 + 0], 201, 9) || !close_to(ib[128 * 4 + 1], 104, 9) ||
+                                        !close_to(ib[128 * 4 + 2], 74, 9) || !close_to(cb[128 * 4 + 0], 74, 9) ||
+                                        !close_to(ic[96 * 4 + 0], 240, 9) || !close_to(ic[96 * 4 + 2], 31, 9) ||
+                                        !close_to(ibg[16 * 4 + 0], 26, 5) || !close_to(ibg[16 * 4 + 1], 51, 5) ||
+                                        !close_to(ibg[16 * 4 + 2], 77, 5)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest iris pixel: gpu=(%d,%d,%d)/(%d,%d,%d)/(%d,%d) "
+                                                "cpu=%d/%d bg=(%d,%d,%d)\n",
+                                                ia[168 * 4 + 0], ia[168 * 4 + 1], ia[168 * 4 + 2],
+                                                ib[128 * 4 + 0], ib[128 * 4 + 1], ib[128 * 4 + 2],
+                                                ic[96 * 4 + 0], ic[96 * 4 + 2], ca[168 * 4 + 2], cb[128 * 4 + 0],
+                                                ibg[16 * 4 + 0], ibg[16 * 4 + 1], ibg[16 * 4 + 2]);
+                                        result = -201;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(irs);
+                fb_win_scene_close(irs);
             }
         }
     } while (0);

@@ -1,0 +1,1 @@
+{ "name": "iris", "passes": [ { "material": "materials/effects/iris.json" } ] }
