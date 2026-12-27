@@ -477,6 +477,19 @@ deferred (`docs/linux-status.md`).
   cbuffer 736 B, PS block after clouds before final premultiply; static (no fx_playing). Fixtures
   tools/make_colorkey_fixture.ps1/we-colorkey (-382..-385, GPU -206..-209); corpus 309/309,
   unsupported-effect scenes 94 -> 93 (colorkey gone).
+- **M3.25 stock `fisheye` effect (DONE, 0.87.0)**: EffectKind::Fisheye (37) + token "fisheye";
+  parse size/ui_editor_properties_size default 1 (0.01..1), distortion/scale/ui_editor_properties_distortion
+  default 1 (0..2.5), center/ui_editor_properties_center vec2 default 0.5 0.5; combo BACKGROUND default 1
+  (0 masks outside lens circle to alpha 0). fisheye.frag: aperture 178deg, maxFactor=sin(aperture/2),
+  xy=(uv-center)*2/size, d=length(xy); if d<2-maxFactor d=length(xy*maxFactor), z=sqrt(1-d*d),
+  r=atan2(d,z)/pi, phi=atan2(xy.y,xy.x), lens=center+r*(cos,sin)*size else lens=uv (+alpha=0 if
+  BACKGROUND==0); sample uv=mix(uv,lens,distortion), sample*=alpha. ColorPost
+  fish_on/fish_bg/fish_size/fish_distortion/fish_center[2] from fb_layer_look; raster_layer after
+  perspective before iris evaluates quad (u,v), maps mixed UV through sprite/scroll affine, masks
+  premultiplied sample_ltex. GPU fsrow0=(on,size,distortion,background), fsrow1=(center.x,center.y,0,0),
+  cbuffer 768 B, PS block before iris replaces wwuv, fbase*=pmask*fmask after sample; static (no
+  fx_playing), no aux textures. Fixtures tools/make_fisheye_fixture.ps1/we-fisheye (-386..-389, GPU
+  -210..-213); corpus 309/309, unsupported-effect scenes 93 -> 89 (fisheye gone).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

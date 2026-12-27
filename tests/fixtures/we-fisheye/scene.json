@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "lens", "image": "models/ramp.json", "origin": "16 18 0", "size": "24 24", "color": "1 1 1", "alpha": 1.0, "visible": true,
+      "effects": [ { "file": "effects/fisheye/effect.json", "passes": [ {
+        "combos": { "BACKGROUND": 0 },
+        "constantshadervalues": { "size": 0.8, "distortion": 1.5, "center": "0.5 0.5" } } ] } ] },
+    { "id": 2, "name": "lensbg", "image": "models/ramp.json", "origin": "48 18 0", "size": "24 24", "color": "1 1 1", "alpha": 1.0, "visible": true,
+      "effects": [ { "file": "effects/fisheye/effect.json", "passes": [ {
+        "combos": { "BACKGROUND": 1 },
+        "constantshadervalues": {
+          "ui_editor_properties_size": 0.9, "ui_editor_properties_distortion": 0.8, "ui_editor_properties_center": "0.45 0.55"
+        } } ] } ] }
+  ]
+}

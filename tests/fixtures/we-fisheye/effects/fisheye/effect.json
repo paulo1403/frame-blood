@@ -1,0 +1,1 @@
+{ "name": "fisheye", "passes": [ { "material": "materials/effects/fisheye.json" } ] }

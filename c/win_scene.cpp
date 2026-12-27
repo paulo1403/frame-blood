@@ -2056,7 +2056,7 @@ struct LayerTween {
  * Built-in stock effect names recognised by path (effects/<kind>/effect.json) or by the
  * project-local effect definition/material text. Parameters are read from every pass's
  * constantshadervalues with the editor's ui_editor_properties_* uniforms. */
-enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26, WaterRipple = 27, WaterFlow = 28, Spin = 29, GodRays = 30, Shine = 31, Clouds = 32, Vhs = 33, Iris = 34, Perspective = 35, ColorKey = 36 };
+enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26, WaterRipple = 27, WaterFlow = 28, Spin = 29, GodRays = 30, Shine = 31, Clouds = 32, Vhs = 33, Iris = 34, Perspective = 35, ColorKey = 36, Fisheye = 37 };
 
 constexpr double kBlurPxPerScale = 8.0;
 constexpr int kMaxBlurRadiusPx = 64;
@@ -2159,6 +2159,10 @@ struct ColorPost {
     double key_color[3] = {1.0, 1.0, 1.0};
     double key_alpha = 0.0, key_fuzz = 0.0, key_tol = 0.1;
     bool ckey_invert = false, ckey_flatten = false;
+    /* M3.25 stock fisheye: aperture lens UV warp (size/distortion/center) + BACKGROUND outside mask. */
+    bool fish_on = false, fish_bg = true;
+    double fish_size = 1.0, fish_distortion = 1.0;
+    double fish_center[2] = {0.5, 0.5};
 };
 
 struct ShaderFx;
@@ -2260,6 +2264,11 @@ struct LayerEffect {
     double key_color[3] = {1.0, 1.0, 1.0};
     double key_alpha = 0.0, key_fuzz = 0.0, key_tol = 0.1;
     bool key_invert = false, key_flatten = false;
+    /* M3.25 stock fisheye: g_Size (size 0.01..1), g_Scale (distortion 0..2.5), g_Center (0.5 0.5),
+     * combo BACKGROUND (default 1; 0 masks pixels outside the lens circle to alpha 0). */
+    double fish_size = 1.0, fish_distortion = 1.0;
+    double fish_center[2] = {0.5, 0.5};
+    bool fish_bg = true;
     /* M3.18 stock godrays (half-res downsample/cast/gaussian/combine rays pipeline) */
     bool rays_noise = true;
     double rays_threshold = 0.5, rays_noise_amount = 0.4, rays_noise_smooth = 0.2;
@@ -7255,6 +7264,7 @@ static int fb_effect_kind_token(const std::string &text) {
     if (l.find("vhs") != std::string::npos) return (int)EffectKind::Vhs;
     if (l.find("iris") != std::string::npos) return (int)EffectKind::Iris;
     if (l.find("perspective") != std::string::npos) return (int)EffectKind::Perspective;
+    if (l.find("fisheye") != std::string::npos) return (int)EffectKind::Fisheye;
     return -1;
 }
 
@@ -11754,6 +11764,56 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &tex
             le.key_flatten = ckcombo("FLATTEN", 0.0) != 0.0;
             break;
         }
+        case EffectKind::Fisheye: {
+            /* M3.25 stock fisheye (fisheye.frag): aperture 178deg lens. g_Size = material "size"
+             * (default 1, 0.01..1), g_Scale = material "distortion" (alias "scale", default 1,
+             * 0..2.5), g_Center = vec2 "center" (default 0.5 0.5), combo BACKGROUND (default 1;
+             * 0 masks pixels outside the lens circle to alpha 0). Accepts ui_editor_properties_*,
+             * lowercase and capitalized spellings. */
+            auto fsnum = [&](std::initializer_list<const char *> keys, double fallback) {
+                for (const char *k : keys) {
+                    double v = 0.0;
+                    if (fb_passes_const_num(inst_passes, k, v)) return v;
+                    if (fb_passes_const_num(def_passes, k, v)) return v;
+                }
+                return fallback;
+            };
+            auto fsvec = [&](std::initializer_list<const char *> keys, double *out, int n) {
+                for (const char *k : keys) {
+                    if (fb_passes_const_vec(inst_passes, k, out, n)) return true;
+                    if (fb_passes_const_vec(def_passes, k, out, n)) return true;
+                }
+                return false;
+            };
+            auto fscombo = [&](const char *name, double fallback) {
+                for (int sel = 0; sel < 2; sel++) {
+                    const Json *ps = sel == 0 ? inst_passes : def_passes;
+                    if (!ps || ps->type != Json::Arr) continue;
+                    for (int pi = (int)ps->a.size() - 1; pi >= 0; pi--) {
+                        const Json &p = ps->a[(size_t)pi];
+                        if (p.type != Json::Obj) continue;
+                        const Json *cb = p.get("combos");
+                        if (!cb || cb->type != Json::Obj) continue;
+                        const Json *cv = cb->get(name);
+                        if (!cv) continue;
+                        const Json *dv = fb_dyn_value(cv);
+                        double v = 0.0;
+                        if (dv && fb_json_num(dv, v)) return v;
+                        bool b = false;
+                        if (dv && fb_json_bool(dv, b)) return b ? 1.0 : 0.0;
+                    }
+                }
+                return fallback;
+            };
+            le.fish_size = std::clamp(fsnum({"ui_editor_properties_size", "size", "Size"}, 1.0), 0.01, 1.0);
+            le.fish_distortion = std::clamp(
+                fsnum({"ui_editor_properties_distortion", "distortion", "scale", "Distortion", "Scale"}, 1.0), 0.0, 2.5);
+            double fc[2] = {0.5, 0.5};
+            fsvec({"ui_editor_properties_center", "center", "Center"}, fc, 2);
+            for (int k = 0; k < 2; k++) le.fish_center[k] = std::isfinite(fc[k]) ? fc[k] : 0.5;
+            le.fish_bg = fscombo("BACKGROUND", 1.0) != 0.0;
+            break;
+        }
         case EffectKind::CustomShader: {
             /* M3.4a/c: project-local GLSL-subset post-effect passes chained (passes[].shader;
              * pass N>0 reads pass N-1 output as its primary sampler; passes[].textures maps
@@ -15529,6 +15589,16 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
             cp.ckey_flatten = ef.key_flatten;
             break;
         }
+        case EffectKind::Fisheye: {
+            ColorPost &cp = lk.post;
+            cp.fish_on = true;
+            cp.fish_size = ef.fish_size;
+            cp.fish_distortion = ef.fish_distortion;
+            cp.fish_center[0] = ef.fish_center[0];
+            cp.fish_center[1] = ef.fish_center[1];
+            cp.fish_bg = ef.fish_bg;
+            break;
+        }
         case EffectKind::GodRays:
         case EffectKind::Shine: {
             RaysLook rl;
@@ -16495,6 +16565,45 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                             sv -= std::floor(sv);
                         }
                     }
+                    double fish_m = 1.0;
+                    if (look.post.fish_on) {
+                        /* M3.25 stock fisheye (fisheye.frag): aperture 178deg barrel lens on the quad
+                         * UV (u,v) (stock a_TexCoord): xy = (uv - center) * 2 / size, inside when
+                         * d < 2 - sin(aperture/2); r = atan2(d * maxFactor, sqrt(1 - d^2)) / pi
+                         * maps the radius, the lens UV is mixed with the original uv by distortion
+                         * (g_Scale); outside with BACKGROUND=0 alpha = 0. The mixed quad UV is
+                         * mapped through the sprite frame / scroll affine like perspective (GPU
+                         * runs the block on i.uv, the vertex-stage sprite/scroll-mapped UV, so the
+                         * combined sprite-frame/scroll+fisheye case is a non-stock fusion only exact
+                         * for identity frame/scroll, same caveat as perspective). */
+                        const double fsz = look.post.fish_size;
+                        const double fcx = look.post.fish_center[0], fcy = look.post.fish_center[1];
+                        const double xy0 = (u - fcx) * 2.0 / fsz, xy1 = (v - fcy) * 2.0 / fsz;
+                        double fd = std::sqrt(xy0 * xy0 + xy1 * xy1);
+                        const double maxFactor = std::sin(0.5 * 178.0 * (3.14159265359 / 180.0));
+                        double lux = u, luy = v;
+                        if (fd < (2.0 - maxFactor)) {
+                            const double dx = xy0 * maxFactor, dy = xy1 * maxFactor;
+                            fd = std::sqrt(dx * dx + dy * dy);
+                            const double fz = std::sqrt(std::max(0.0, 1.0 - fd * fd));
+                            const double fr = std::atan2(fd, fz) / 3.14159265359;
+                            const double fphi = std::atan2(xy1, xy0);
+                            lux = fr * std::cos(fphi) * fsz + fcx;
+                            luy = fr * std::sin(fphi) * fsz + fcy;
+                        } else if (!look.post.fish_bg) {
+                            fish_m = 0.0;
+                        }
+                        const double mu = u + (lux - u) * look.post.fish_distortion;
+                        const double mv = v + (luy - v) * look.post.fish_distortion;
+                        su = sp_u0 + sp_ax * mu + sp_bx * mv;
+                        sv = sp_v0 + sp_ay * mu + sp_by * mv;
+                        if (look.has_scroll) {
+                            su = su * look.u_scale + look.u_add;
+                            sv = sv * look.v_scale + look.v_add;
+                            su -= std::floor(su);
+                            sv -= std::floor(sv);
+                        }
+                    }
                     double iris_m = 1.0;
                     if (look.post.iris_on) {
                         /* M3.22 stock iris: mask = mask_tex(uv).r (1 without a mask); layer is sampled
@@ -16570,6 +16679,12 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                     pg *= persp_mask;
                     pb *= persp_mask;
                     pa *= persp_mask;
+                    /* M3.25 fisheye: outside-circle mask (BACKGROUND=0) scales the premultiplied
+                     * sample, matching the GPU fbase *= fmask and stock albedo.a *= alpha. */
+                    pr *= fish_m;
+                    pg *= fish_m;
+                    pb *= fish_m;
+                    pa *= fish_m;
                     if (look.post.iris_on && look.post.iris_mask_on && look.post.iris_background) {
                         /* M3.22 stock iris BACKGROUND: irisMask = mask_tex(uv + da*mask).r;
                          * straight mix(eye, iris, irisMask) on the premultiplied sample is
@@ -22122,6 +22237,57 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -382;
             }
         }
+
+        /* M3.25 stock fisheye: aperture-178deg lens warp of the quad UV (size/distortion/center) +
+         * BACKGROUND=0 outside-circle alpha mask. Fixture we-fisheye: 64x36 clear 0.1 0.2 0.3,
+         * two 24x24 non-linear ramp layers at (16,18) BACKGROUND=0 size 0.8 distortion 1.5 center
+         * 0.5 0.5 and (48,18) BACKGROUND=1 size 0.9 distortion 0.8 center 0.45 0.55. Expected
+         * values derived with calc_fisheye.js (independent node reference of fisheye.frag + CPU
+         * clamp bilinear sampling + premultiplied src-over). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-fisheye";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "unsupported") != nullptr || strstr(diag, "ignored") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -386;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto inr = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -387;
+                }
+                /* layer1 BACKGROUND=0 inside lens: warped (22,17) B225 G80 R180, (12,24) B53 G83
+                 * R47, (11,21) B88 G25 R63; layer2 BACKGROUND=1 inside lens: (49,12) B230 G67 R20,
+                 * (47,12) B127 G222 R27, outside-circle unwarped sample (38,28) B154 G153 R215. */
+                if (!inr(at(22, 17, 0), 225, 9) || !inr(at(22, 17, 1), 80, 9) || !inr(at(22, 17, 2), 180, 9) ||
+                    !inr(at(12, 24, 0), 53, 9) || !inr(at(12, 24, 1), 83, 9) || !inr(at(12, 24, 2), 47, 9) ||
+                    !inr(at(11, 21, 0), 88, 9) || !inr(at(11, 21, 1), 25, 9) || !inr(at(11, 21, 2), 63, 9) ||
+                    !inr(at(49, 12, 0), 230, 9) || !inr(at(49, 12, 1), 67, 9) || !inr(at(49, 12, 2), 20, 9) ||
+                    !inr(at(47, 12, 0), 127, 9) || !inr(at(47, 12, 1), 222, 9) || !inr(at(47, 12, 2), 27, 9) ||
+                    !inr(at(38, 28, 0), 154, 9) || !inr(at(38, 28, 1), 153, 9) || !inr(at(38, 28, 2), 215, 9)) {
+                    fb_win_scene_close(fx);
+                    return -388;
+                }
+                /* layer1 BACKGROUND=0 outside-circle pixels masked to alpha 0: corners (6,8) and
+                 * (26,28) and clear bg (2,2) show clear colour B77 G51 R26. */
+                if (!inr(at(6, 8, 0), 77, 4) || !inr(at(6, 8, 1), 51, 4) || !inr(at(6, 8, 2), 26, 4) ||
+                    !inr(at(26, 28, 0), 77, 4) || !inr(at(26, 28, 1), 51, 4) || !inr(at(26, 28, 2), 26, 4) ||
+                    !inr(at(2, 2, 0), 77, 4) || !inr(at(2, 2, 1), 51, 4) || !inr(at(2, 2, 2), 26, 4)) {
+                    fb_win_scene_close(fx);
+                    return -389;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -386;
+            }
+        }
         return 0;
     }
     return 0;
@@ -22200,7 +22366,7 @@ const char kFbGpuVS[] =
     "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.pos, 0.0, 1.0); o.uv = i.uv; o.col = i.col; return o; }\n";
 
 const char kFbGpuPS[] =
-    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; float4 rrow0; float4 rrow1; float4 rrow2; float4 wflow0; float4 wflow1; float4 wflow2; float4 spin0; float4 spin1; float4 spin2; float4 crow0; float4 crow1; float4 crow2; float4 crow3; float4 crow4; float4 crow5; float4 crow6; float4 crow7; float4 crow8; float4 crow9; float4 vhs0; float4 vhs1; float4 vhs2; float4 vhs3; float4 irow0; float4 irow1; float4 pxrow0; float4 pxrow1; float4 pxrow2; float4 ckrow0; float4 ckrow1; float4 ckrow2; };\n"
+    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; float4 rrow0; float4 rrow1; float4 rrow2; float4 wflow0; float4 wflow1; float4 wflow2; float4 spin0; float4 spin1; float4 spin2; float4 crow0; float4 crow1; float4 crow2; float4 crow3; float4 crow4; float4 crow5; float4 crow6; float4 crow7; float4 crow8; float4 crow9; float4 vhs0; float4 vhs1; float4 vhs2; float4 vhs3; float4 irow0; float4 irow1; float4 pxrow0; float4 pxrow1; float4 pxrow2; float4 ckrow0; float4 ckrow1; float4 ckrow2; float4 fsrow0; float4 fsrow1; };\n"
     "Texture2D tex0 : register(t0);\n"
     "Texture2D tex1 : register(t1);\n"
     "Texture2D tex2 : register(t2);\n"
@@ -22348,6 +22514,24 @@ const char kFbGpuPS[] =
     "        }\n"
     "        wwuv = puv;\n"
     "    }\n"
+    "    float fmask = 1.0;\n"
+    "    if (fsrow0.x > 0.5) {\n"
+    "        float fsz = fsrow0.y;\n"
+    "        float2 fxy = (i.uv - fsrow1.xy) * 2.0 / fsz;\n"
+    "        float fd = length(fxy);\n"
+    "        float2 fuv = i.uv;\n"
+    "        float fap = sin(0.5 * 178.0 * (3.14159265359 / 180.0));\n"
+    "        if (fd < (2.0 - fap)) {\n"
+    "            fd = length(fxy * fap);\n"
+    "            float fz = sqrt(max(0.0, 1.0 - fd * fd));\n"
+    "            float fr = atan2(fd, fz) / 3.14159265359;\n"
+    "            float fphi = atan2(fxy.y, fxy.x);\n"
+    "            fuv = float2(fr * cos(fphi), fr * sin(fphi)) * fsz + fsrow1.xy;\n"
+    "        } else if (fsrow0.w < 0.5) {\n"
+    "            fmask = 0.0;\n"
+    "        }\n"
+    "        wwuv = lerp(i.uv, fuv, fsrow0.z);\n"
+    "    }\n"
     "    float2 idisp = float2(0.0, 0.0);\n"
     "    if (irow0.x > 0.5) {\n"
     "        float im0 = irow0.w > 0.5 ? tex13.Sample(smp13, i.uv).r : 1.0;\n"
@@ -22355,7 +22539,7 @@ const char kFbGpuPS[] =
     "        wwuv += idisp;\n"
     "    }\n"
     "    float4 fbase = tex0.Sample(smp0, wwuv);\n"
-    "    fbase *= pmask;\n"
+    "    fbase *= pmask * fmask;\n"
     "    if (irow0.x > 0.5 && irow0.w > 0.5 && irow1.x > 0.5) {\n"
     "        float im1 = tex13.Sample(smp13, i.uv + idisp).r;\n"
     "        fbase.rgb = lerp(irow1.yzw * fbase.a, fbase.rgb, im1);\n"
@@ -23347,7 +23531,7 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
         }
         {
             D3D11_BUFFER_DESC cbd = {};
-            cbd.ByteWidth = 736; /* + iris rows (M3.22) + perspective rows (M3.23) + colorkey rows (M3.24) */
+            cbd.ByteWidth = 768; /* + iris rows (M3.22) + perspective rows (M3.23) + colorkey rows (M3.24) + fisheye rows (M3.25) */
             cbd.Usage = D3D11_USAGE_DYNAMIC;
             cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -24285,7 +24469,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         auto set_color_cb = [&](const ColorXf &xf, const ColorPost &post) {
             D3D11_MAPPED_SUBRESOURCE cm = {};
             if (SUCCEEDED(ctx->Map(g->cb_color, 0, D3D11_MAP_WRITE_DISCARD, 0, &cm)) && cm.pData) {
-                const float rows[184] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
+                const float rows[192] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
                                         (float)xf.m[1][0], (float)xf.m[1][1], (float)xf.m[1][2], (float)xf.m[1][3],
                                         (float)xf.m[2][0], (float)xf.m[2][1], (float)xf.m[2][2], (float)xf.m[2][3],
                                         (float)post.vibrance, (float)post.posterize, (float)post.threshold,
@@ -24366,7 +24550,10 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                                         (float)post.key_tol,
                                         (float)post.key_color[0], (float)post.key_color[1], (float)post.key_color[2],
                                         post.ckey_invert ? 1.0f : 0.0f,
-                                        post.ckey_flatten ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f};
+                                        post.ckey_flatten ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f,
+                                        post.fish_on ? 1.0f : 0.0f, (float)post.fish_size,
+                                        (float)post.fish_distortion, post.fish_bg ? 1.0f : 0.0f,
+                                        (float)post.fish_center[0], (float)post.fish_center[1], 0.0f, 0.0f};
                 memcpy(cm.pData, rows, sizeof(rows));
                 ctx->Unmap(g->cb_color, 0);
             }
@@ -27559,6 +27746,100 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(cks);
                 fb_win_scene_close(cks);
+            }
+        }
+
+        /* M3.25: stock fisheye effect GPU vs CPU at 256x144 (t=0), plus pixel spot checks. */
+        if (result == 0) {
+            const char *fidir = "tests/fixtures/we-fisheye";
+            FbScene *fis = nullptr;
+            if (fb_win_scene_open((const uint8_t *)fidir, strlen(fidir), &fis, nullptr, 0) != 0 || !fis) {
+                result = -210;
+            } else {
+                if (fb_win_scene_gpu_prepare(fis, dev, ctx, nullptr, 0) != 0) {
+                    result = -210;
+                } else {
+                    fb_win_scene_set_time(fis, 0.0);
+                    if (fb_win_scene_gpu_draw(fis, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -211;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mFi = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mFi);
+                        if (FAILED(hr) || !mFi.pData) {
+                            result = -211;
+                        } else {
+                            if (fb_win_scene_compose(fis, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -211;
+                            } else {
+                                size_t badFi = 0;
+                                int mdFi = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mFi.pData), mFi.RowPitch,
+                                                    cpu.data(), W, H, &badFi, &mdFi)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-fisheye: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badFi, W * H, mdFi);
+                                    result = -212;
+                                } else {
+                                    const uint8_t *gr74 = reinterpret_cast<const uint8_t *>(mFi.pData) + (size_t)74 * mFi.RowPitch;
+                                    const uint8_t *gr66 = reinterpret_cast<const uint8_t *>(mFi.pData) + (size_t)66 * mFi.RowPitch;
+                                    const uint8_t *gr102 = reinterpret_cast<const uint8_t *>(mFi.pData) + (size_t)102 * mFi.RowPitch;
+                                    const uint8_t *grbg = reinterpret_cast<const uint8_t *>(mFi.pData) + (size_t)8 * mFi.RowPitch;
+                                    const uint8_t *cr74 = cpu.data() + (size_t)74 * (size_t)W * 4;
+                                    auto close_to = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                                    /* GPU readback is RGBA, CPU compose is BGRA: layer1 warped inside
+                                     * (26,74) R168 G149 B212, (50,74) R184 G42 B89, (74,74) R143 G176
+                                     * B158, (98,74) R109 G196 B97; layer1 masked corner (106,66) bg R26
+                                     * G51 B77; layer2 warped inside (198,74) R155 G174 B182, (218,74)
+                                     * R87 G129 B182; layer2 outside-circle unwarped (146,102) R115 G123
+                                     * B188, (230,74) R203 G130 B121; clear bg (8,8) R26 G51 B77. */
+                                    if (!close_to(gr74[26 * 4 + 0], 168, 9) || !close_to(gr74[26 * 4 + 1], 149, 9) ||
+                                        !close_to(gr74[26 * 4 + 2], 212, 9) ||
+                                        !close_to(gr74[50 * 4 + 0], 184, 9) || !close_to(gr74[50 * 4 + 1], 42, 9) ||
+                                        !close_to(gr74[50 * 4 + 2], 89, 9) ||
+                                        !close_to(gr74[74 * 4 + 0], 143, 9) || !close_to(gr74[74 * 4 + 1], 176, 9) ||
+                                        !close_to(gr74[74 * 4 + 2], 158, 9) ||
+                                        !close_to(gr74[98 * 4 + 0], 109, 9) || !close_to(gr74[98 * 4 + 1], 196, 9) ||
+                                        !close_to(gr74[98 * 4 + 2], 97, 9) ||
+                                        !close_to(gr66[106 * 4 + 0], 26, 5) || !close_to(gr66[106 * 4 + 1], 51, 5) ||
+                                        !close_to(gr66[106 * 4 + 2], 77, 5) ||
+                                        !close_to(gr74[198 * 4 + 0], 155, 9) || !close_to(gr74[198 * 4 + 1], 174, 9) ||
+                                        !close_to(gr74[198 * 4 + 2], 182, 9) ||
+                                        !close_to(gr74[218 * 4 + 0], 87, 9) || !close_to(gr74[218 * 4 + 1], 129, 9) ||
+                                        !close_to(gr74[218 * 4 + 2], 182, 9) ||
+                                        !close_to(gr102[146 * 4 + 0], 115, 9) || !close_to(gr102[146 * 4 + 1], 123, 9) ||
+                                        !close_to(gr102[146 * 4 + 2], 188, 9) ||
+                                        !close_to(gr74[230 * 4 + 0], 203, 9) || !close_to(gr74[230 * 4 + 1], 130, 9) ||
+                                        !close_to(gr74[230 * 4 + 2], 121, 9) ||
+                                        !close_to(cr74[26 * 4 + 2], 168, 9) || !close_to(cr74[198 * 4 + 2], 155, 9) ||
+                                        !close_to(grbg[8 * 4 + 0], 26, 5) || !close_to(grbg[8 * 4 + 1], 51, 5) ||
+                                        !close_to(grbg[8 * 4 + 2], 77, 5)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest fisheye pixel: gpu=(%d,%d,%d)/(%d,%d,%d)/(%d,%d,%d)/"
+                                                "(%d,%d,%d) mask=(%d,%d,%d) L2=(%d,%d,%d)/(%d,%d,%d)/(%d,%d,%d)/"
+                                                "(%d,%d,%d) cpu=%d/%d bg=(%d,%d,%d)\n",
+                                                gr74[26 * 4 + 0], gr74[26 * 4 + 1], gr74[26 * 4 + 2],
+                                                gr74[50 * 4 + 0], gr74[50 * 4 + 1], gr74[50 * 4 + 2],
+                                                gr74[74 * 4 + 0], gr74[74 * 4 + 1], gr74[74 * 4 + 2],
+                                                gr74[98 * 4 + 0], gr74[98 * 4 + 1], gr74[98 * 4 + 2],
+                                                gr66[106 * 4 + 0], gr66[106 * 4 + 1], gr66[106 * 4 + 2],
+                                                gr74[198 * 4 + 0], gr74[198 * 4 + 1], gr74[198 * 4 + 2],
+                                                gr74[218 * 4 + 0], gr74[218 * 4 + 1], gr74[218 * 4 + 2],
+                                                gr102[146 * 4 + 0], gr102[146 * 4 + 1], gr102[146 * 4 + 2],
+                                                gr74[230 * 4 + 0], gr74[230 * 4 + 1], gr74[230 * 4 + 2],
+                                                cr74[26 * 4 + 2], cr74[198 * 4 + 2],
+                                                grbg[8 * 4 + 0], grbg[8 * 4 + 1], grbg[8 * 4 + 2]);
+                                        result = -213;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(fis);
+                fb_win_scene_close(fis);
             }
         }
     } while (0);
