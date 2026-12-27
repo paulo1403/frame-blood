@@ -568,6 +568,29 @@ deferred (`docs/linux-status.md`).
   (-402..-405, GPU -226..-229); we-script badscript now uses an `@` tokenizer error. Corpus
   309/309 open+compose, 0 fail; script-ignored diags 11 -> 9, "no update()" 2 -> 0;
   unsupported-effect scenes 80 (unchanged).
+- **M3.30 stock fire effect (DONE, 0.92.0)**: EffectKind::Fire (40) + token "fire"; parse
+  speed/ui_editor_properties_speed (g_FlowSpeed 1, 0.01..1), phasescale/ui_editor_properties_phase_scale
+  (1, 0.01..10, unused in stock shader), alpha/ui_editor_properties_alpha (g_CloudsAlpha 2.0, 0.01..10),
+  threshold (0, 0..1), feather (0.5, 0.01..1), smoothness (LOD ignored, single-mip), scale
+  (2.0, 0.01..10), distortion (1.0, 0.01..10), colorstart vec3 (1 0.25 0) / colorend vec3 (1 0.8 0)
+  clamped 0..4; combos BLENDMODE (0), REFRACT (1); flow textures[1] default util/noflow (missing ->
+  zero flow), noise textures[2] default util/clouds_256. fire.vert/frag: flow=(flow(uv).rg-0.498)*2;
+  st=t*speed; cycles=(frac(st),frac(st+0.5)); blend=2|cyc.x-0.5|; off=scale*flow*0.15*(cyc-0.5);
+  bg=noise(uv*scale+st*0.1).r; c0=noise(uv*scale+off1).r; c1=noise(uv*scale+off2).r;
+  sn=mix(c0,c1,blend); flen=dot(flow,flow); REFRACT baseUV=uv+mix(flow,-flow,sn)*bg*0.5*sn*flen*
+  distortion; albedo=layer(baseUV); sn=frac(sn+st*0.2); cn=smoothstep(0,0.5,sn)*smoothstep(1,0.5,sn)
+  literal clamp with reversed edges; cloudColor=mix(colorend,colorstart,cn); bn=smoothstep(
+  threshold,threshold+feather,mix(cn*flen,1,flen^4)); sb=alpha*bn; straight ApplyBlending(BLENDMODE,
+  rgb,cloudColor,sb) clamped 0..1. ColorPost fire_on/fire_refract/fire_speed/fire_alpha/
+  fire_threshold/fire_feather/fire_scale/fire_distortion/fire_color1[3]/fire_color2[3]/fire_time/
+  fire_blend/fire_flow/fire_noise; fb_layer_look copies; fb_fire_eval (fb_texel_raw wrap) +
+  fb_fire_apply in fb_xf_apply_d after nitro; raster_layer after fisheye before iris maps baseUV
+  through sprite/scroll affine to su/sv. GPU aux17_srv (t17 flow) + aux18_srv (t18 noise) with shared
+  smp15, upload_aux, cbuffer + frrow0=(on,speed,alpha,threshold), frrow1=(feather,scale,distortion,
+  refract), frrow2=(color1.rgb,time), frrow3=(color2.rgb,blendmode), frrow4=(has_flow,0,0,0) 1024 B;
+  PS UV warp before fbase sample, colour blend after nitro before colorkey; fx_playing when flow/noise
+  bound and speed > 0. Fixture tools/make_fire_fixture.ps1/we-fire (-406..-409, GPU -230..-233);
+  corpus 309/309, 0 fail, fire diagnostics 6 -> 0, unsupported-effect scenes 80 -> 75.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "plate", "image": "models/ramp.json", "origin": "32 18 0", "size": "24 24", "color": "1 1 1", "alpha": 1.0, "visible": true,
+      "effects": [ { "file": "effects/fire/effect.json", "passes": [ {
+        "combos": { "BLENDMODE": 0, "REFRACT": 1 },
+        "constantshadervalues": {
+          "speed": 0.5,
+          "alpha": 0.8,
+          "threshold": 0.0,
+          "feather": 0.5,
+          "scale": 2.0,
+          "distortion": 2.0,
+          "colorstart": "1 0.25 0",
+          "colorend": "1 0.8 0"
+        }, "textures": [null, "materials/flow.tex", "materials/noise.tex"] } ] } ] }
+  ]
+}

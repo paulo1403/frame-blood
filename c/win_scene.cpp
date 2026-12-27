@@ -2059,7 +2059,7 @@ struct LayerTween {
  * Built-in stock effect names recognised by path (effects/<kind>/effect.json) or by the
  * project-local effect definition/material text. Parameters are read from every pass's
  * constantshadervalues with the editor's ui_editor_properties_* uniforms. */
-enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26, WaterRipple = 27, WaterFlow = 28, Spin = 29, GodRays = 30, Shine = 31, Clouds = 32, Vhs = 33, Iris = 34, Perspective = 35, ColorKey = 36, Fisheye = 37, Reflection = 38, Nitro = 39 };
+enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26, WaterRipple = 27, WaterFlow = 28, Spin = 29, GodRays = 30, Shine = 31, Clouds = 32, Vhs = 33, Iris = 34, Perspective = 35, ColorKey = 36, Fisheye = 37, Reflection = 38, Nitro = 39, Fire = 40 };
 
 constexpr double kBlurPxPerScale = 8.0;
 constexpr int kMaxBlurRadiusPx = 64;
@@ -2183,6 +2183,16 @@ struct ColorPost {
     int nitro_blend = 22;
     const Texture *nitro_noise = nullptr;
     const Texture *nitro_mask = nullptr;
+    /* M3.30 stock fire: flow-map stream noise -> smoothstep gradient blend on straight RGB + REFRACT
+     * UV warp (baseUV) at the layer sample. */
+    bool fire_on = false, fire_refract = true;
+    double fire_speed = 1.0, fire_alpha = 2.0, fire_threshold = 0.0, fire_feather = 0.5;
+    double fire_scale = 2.0, fire_distortion = 1.0;
+    double fire_color1[3] = {1.0, 0.25, 0.0}, fire_color2[3] = {1.0, 0.8, 0.0};
+    double fire_time = 0.0;
+    int fire_blend = 0;
+    const Texture *fire_flow = nullptr;
+    const Texture *fire_noise = nullptr;
 };
 
 struct ShaderFx;
@@ -2310,6 +2320,17 @@ struct LayerEffect {
     int nitro_blend = 22;
     bool nitro_writealpha = false, nitro_mask_combo = false;
     std::shared_ptr<Texture> nitro_noise, nitro_mask;
+    /* M3.30 stock fire (fire.vert/frag): speed (0.01..1), phasescale (parsed, unused in stock shader),
+     * alpha (0.01..10), threshold (0..1), feather (0.01..1), smoothness LOD (ignored, single-mip),
+     * scale (0.01..10), distortion (0.01..10), colorstart/colorend vec3; combos BLENDMODE (0),
+     * REFRACT (1). Flow map textures[1] default util/noflow (missing -> zero flow), noise
+     * textures[2] default util/clouds_256. */
+    double fire_speed = 1.0, fire_phasescale = 1.0, fire_alpha = 2.0, fire_threshold = 0.0, fire_feather = 0.5;
+    double fire_smoothness = 0.0, fire_scale = 2.0, fire_distortion = 1.0;
+    double fire_color1[3] = {1.0, 0.25, 0.0}, fire_color2[3] = {1.0, 0.8, 0.0};
+    int fire_blend = 0;
+    bool fire_refract = true;
+    std::shared_ptr<Texture> fire_flow, fire_noise;
     /* M3.18 stock godrays (half-res downsample/cast/gaussian/combine rays pipeline) */
     bool rays_noise = true;
     double rays_threshold = 0.5, rays_noise_amount = 0.4, rays_noise_smooth = 0.2;
@@ -8369,6 +8390,7 @@ static int fb_effect_kind_token(const std::string &text) {
     if (l.find("fisheye") != std::string::npos) return (int)EffectKind::Fisheye;
     if (l.find("reflection") != std::string::npos) return (int)EffectKind::Reflection;
     if (l.find("nitro") != std::string::npos) return (int)EffectKind::Nitro;
+    if (l.find("fire") != std::string::npos) return (int)EffectKind::Fire;
     return -1;
 }
 
@@ -13124,6 +13146,115 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &tex
             }
             break;
         }
+        case EffectKind::Fire: {
+            /* M3.30 stock fire (fire.vert/frag): g_FlowSpeed = "speed" (default 1, 0.01..1),
+             * g_FlowPhaseScale = "phasescale" (default 1, 0.01..10; unused in the stock shader body),
+             * g_CloudsAlpha = "alpha" (default 2.0, 0.01..10), g_CloudThreshold = "threshold"
+             * (default 0, 0..1), g_CloudFeather = "feather" (default 0.5, 0.01..1), g_CloudLOD =
+             * "smoothness" (default 0, 0..5; single-mip uploads so ignored), g_CloudScale = "scale"
+             * (default 2.0, 0.01..10), g_Distortion = "distortion" (default 1.0, 0.01..10),
+             * g_Color1 = "colorstart" (default 1 0.25 0), g_Color2 = "colorend" (default 1 0.8 0).
+             * Combos BLENDMODE (default 0) and REFRACT (default 1). Flow map from
+             * passes[].textures[1] (default util/noflow; missing -> zero flow mask), noise from
+             * passes[].textures[2] (default util/clouds_256). Accepts ui_editor_properties_*,
+             * lowercase and capitalized spellings. */
+            auto fnum = [&](std::initializer_list<const char *> keys, double fallback) {
+                for (const char *k : keys) {
+                    double v = 0.0;
+                    if (fb_passes_const_num(inst_passes, k, v)) return v;
+                    if (fb_passes_const_num(def_passes, k, v)) return v;
+                }
+                return fallback;
+            };
+            auto fvec = [&](std::initializer_list<const char *> keys, double *out, int n) {
+                for (const char *k : keys) {
+                    if (fb_passes_const_vec(inst_passes, k, out, n)) return true;
+                    if (fb_passes_const_vec(def_passes, k, out, n)) return true;
+                }
+                return false;
+            };
+            auto fcombo = [&](const char *name, double fallback) {
+                for (int sel = 0; sel < 2; sel++) {
+                    const Json *ps = sel == 0 ? inst_passes : def_passes;
+                    if (!ps || ps->type != Json::Arr) continue;
+                    for (int pi = (int)ps->a.size() - 1; pi >= 0; pi--) {
+                        const Json &p = ps->a[(size_t)pi];
+                        if (p.type != Json::Obj) continue;
+                        const Json *cb = p.get("combos");
+                        if (!cb || cb->type != Json::Obj) continue;
+                        const Json *cv = cb->get(name);
+                        if (!cv) continue;
+                        const Json *dv = fb_dyn_value(cv);
+                        double v = 0.0;
+                        if (dv && fb_json_num(dv, v)) return v;
+                        bool b = false;
+                        if (dv && fb_json_bool(dv, b)) return b ? 1.0 : 0.0;
+                    }
+                }
+                return fallback;
+            };
+            le.fire_speed = std::clamp(fnum({"ui_editor_properties_speed", "speed", "Speed"}, 1.0), 0.01, 1.0);
+            le.fire_phasescale =
+                std::clamp(fnum({"ui_editor_properties_phase_scale", "ui_editor_properties_phasescale", "phasescale",
+                                 "PhaseScale", "phase_scale"},
+                                1.0),
+                           0.01, 10.0);
+            le.fire_alpha = std::clamp(fnum({"ui_editor_properties_alpha", "alpha", "Alpha"}, 2.0), 0.01, 10.0);
+            le.fire_threshold =
+                std::clamp(fnum({"ui_editor_properties_threshold", "threshold", "Threshold"}, 0.0), 0.0, 1.0);
+            le.fire_feather =
+                std::clamp(fnum({"ui_editor_properties_feather", "feather", "Feather"}, 0.5), 0.01, 1.0);
+            le.fire_smoothness =
+                std::clamp(fnum({"ui_editor_properties_smoothness", "smoothness", "Smoothness"}, 0.0), 0.0, 5.0);
+            le.fire_scale = std::clamp(fnum({"ui_editor_properties_scale", "scale", "Scale"}, 2.0), 0.01, 10.0);
+            le.fire_distortion =
+                std::clamp(fnum({"ui_editor_properties_distortion", "distortion", "Distortion"}, 1.0), 0.01, 10.0);
+            {
+                double c1[3] = {1.0, 0.25, 0.0}, c2[3] = {1.0, 0.8, 0.0};
+                fvec({"ui_editor_properties_color_start", "ui_editor_properties_colorstart", "colorstart",
+                      "ColorStart", "color_start", "Colorstart"},
+                     c1, 3);
+                fvec({"ui_editor_properties_color_end", "ui_editor_properties_colorend", "colorend", "ColorEnd",
+                      "color_end", "Colorend"},
+                     c2, 3);
+                for (int k = 0; k < 3; k++) {
+                    le.fire_color1[k] = std::isfinite(c1[k]) ? std::clamp(c1[k], 0.0, 4.0) : 0.0;
+                    le.fire_color2[k] = std::isfinite(c2[k]) ? std::clamp(c2[k], 0.0, 4.0) : 0.0;
+                }
+            }
+            le.fire_blend = std::clamp((int)std::llround(fcombo("BLENDMODE", 0.0)), 0, 32);
+            le.fire_refract = fcombo("REFRACT", 1.0) != 0.0;
+            auto fpass_tex = [&](int idx) -> std::string {
+                for (int sel = 0; sel < 2; sel++) {
+                    const Json *ps = sel == 0 ? inst_passes : def_passes;
+                    if (!ps || ps->type != Json::Arr) continue;
+                    for (int pi = (int)ps->a.size() - 1; pi >= 0; pi--) {
+                        const Json &p = ps->a[(size_t)pi];
+                        if (p.type != Json::Obj) continue;
+                        const Json *ts = p.get("textures");
+                        if (!ts || ts->type != Json::Arr || idx >= (int)ts->a.size()) continue;
+                        std::string ref;
+                        if (fb_json_str(&ts->a[(size_t)idx], ref) && !ref.empty() && ref != "null") return ref;
+                    }
+                }
+                return std::string();
+            };
+            {
+                std::string flowRef = fpass_tex(1);
+                if (flowRef.empty()) flowRef = "util/noflow";
+                std::string terr;
+                auto ftex = fb_load_texture(texcache, flowRef, file, terr);
+                if (ftex && ftex->valid_image(0)) le.fire_flow = ftex;
+            }
+            {
+                std::string noiseRef = fpass_tex(2);
+                if (noiseRef.empty()) noiseRef = "util/clouds_256";
+                std::string terr;
+                auto ntex = fb_load_texture(texcache, noiseRef, file, terr);
+                if (ntex && ntex->valid_image(0)) le.fire_noise = ntex;
+            }
+            break;
+        }
         case EffectKind::CustomShader: {
             /* M3.4a/c: project-local GLSL-subset post-effect passes chained (passes[].shader;
              * pass N>0 reads pass N-1 output as its primary sampler; passes[].textures maps
@@ -15687,6 +15818,9 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                 (std::fabs(ef.nitro_speed[0]) + std::fabs(ef.nitro_speed[1]) + std::fabs(ef.nitro_speed[2]) +
                  std::fabs(ef.nitro_speed[3])) > 1e-12)
                 fx_playing = true;
+            /* M3.30 fire: flow/noise scrolling and stream cycles are driven by time when speed > 0. */
+            if (ef.kind == EffectKind::Fire && (ef.fire_noise || ef.fire_flow) && ef.fire_speed > 1e-12)
+                fx_playing = true;
             auto animating = [](const Timeline &tl) { return tl.any() && !tl.paused; };
             if (animating(ef.anim_color) || animating(ef.anim_alpha) || animating(ef.anim_brightness) ||
                 animating(ef.anim_speed) || animating(ef.anim_repeat) || animating(ef.anim_blur) ||
@@ -16186,6 +16320,96 @@ static double fb_nitro_apply(const ColorPost &post, double u, double v, double *
     return blend;
 }
 
+/* M3.30 stock fire (fire.vert/frag): samples the flow map .rg at (u,v) wrap-linear ->
+ * flow = (rg - 0.498) * 2; scaledTime = t * speed; cycles = (frac(st), frac(st + 0.5));
+ * blend = 2|cycles.x - 0.5|; offsets = scale * flow * 0.15 * (cycles - 0.5); samples the noise .r
+ * wrap-linear at (uv*scale + st*0.1) (cloudBackground), (uv*scale + off1) (cloud0) and
+ * (uv*scale + off2) (cloud1); streamNoise = mix(cloud0, cloud1, blend); flowMaskLength =
+ * dot(flow,flow). REFRACT: baseUV = uv + mix(flow, -flow, streamNoise) * cloudBackground * 0.5 *
+ * streamNoise * flowMaskLength * distortion. Then streamNoise = frac(streamNoise + st*0.2);
+ * colorNoise = smoothstep(0, 0.5, streamNoise) * smoothstep(1.0, 0.5, streamNoise) (literal clamp
+ * formula, reversed edges included); cloudColor = mix(color2, color1, colorNoise);
+ * blendNoise = mix(colorNoise*flowMaskLength, 1, flowMaskLength^4) thresholded by
+ * smoothstep(threshold, threshold + feather); streamBlend = alpha * blendNoise. Writes baseUV and
+ * cloudColor when non-null and returns streamBlend. */
+static double fb_fire_eval(const ColorPost &post, double u, double v, double *baseUV, double *cloudColor) {
+    const double scale = post.fire_scale;
+    double flowX = 0.0, flowY = 0.0;
+    if (post.fire_flow) {
+        const Texture *ft = post.fire_flow;
+        const int fw = ft->image_w(0), fh = ft->image_h(0);
+        const uint8_t *frgba = ft->image_rgba(0);
+        if (frgba && fw > 0 && fh > 0) {
+            double fr = 0, fg = 0, fb = 0, fa = 0;
+            fb_texel_raw(frgba, fw, fh, ft->nearest, true, u, v, fr, fg, fb, fa);
+            flowX = (fr - 0.498) * 2.0;
+            flowY = (fg - 0.498) * 2.0;
+        }
+    }
+    const double scaledTime = post.fire_time * post.fire_speed;
+    auto fracd = [](double x) { return x - std::floor(x); };
+    const double cycX = fracd(scaledTime), cycY = fracd(scaledTime + 0.5);
+    const double blend = 2.0 * std::fabs(cycX - 0.5);
+    const double off1x = scale * flowX * 0.15 * (cycX - 0.5), off1y = scale * flowY * 0.15 * (cycX - 0.5);
+    const double off2x = scale * flowX * 0.15 * (cycY - 0.5), off2y = scale * flowY * 0.15 * (cycY - 0.5);
+    double cbg = 0.0, c0 = 0.0, c1 = 0.0;
+    if (post.fire_noise) {
+        const Texture *nt = post.fire_noise;
+        const int nw = nt->image_w(0), nh = nt->image_h(0);
+        const uint8_t *nrgba = nt->image_rgba(0);
+        if (nrgba && nw > 0 && nh > 0) {
+            double r = 0, g = 0, b = 0, a = 0;
+            fb_texel_raw(nrgba, nw, nh, nt->nearest, true, u * scale + scaledTime * 0.1,
+                         v * scale + scaledTime * 0.1, r, g, b, a);
+            cbg = r;
+            fb_texel_raw(nrgba, nw, nh, nt->nearest, true, u * scale + off1x, v * scale + off1y, r, g, b, a);
+            c0 = r;
+            fb_texel_raw(nrgba, nw, nh, nt->nearest, true, u * scale + off2x, v * scale + off2y, r, g, b, a);
+            c1 = r;
+        }
+    }
+    double streamNoise = c0 + (c1 - c0) * blend;
+    const double flowLen = flowX * flowX + flowY * flowY;
+    if (baseUV) {
+        baseUV[0] = u;
+        baseUV[1] = v;
+        if (post.fire_refract) {
+            const double mx = flowX + (-flowX - flowX) * streamNoise;
+            const double my = flowY + (-flowY - flowY) * streamNoise;
+            const double k = cbg * 0.5 * streamNoise * flowLen * post.fire_distortion;
+            baseUV[0] += mx * k;
+            baseUV[1] += my * k;
+        }
+    }
+    streamNoise = fracd(streamNoise + scaledTime * 0.2);
+    auto sstep = [](double e0, double e1, double x) {
+        const double d = e1 - e0;
+        if (std::fabs(d) < 1e-9) return x >= e0 ? 1.0 : 0.0;
+        double q = std::clamp((x - e0) / d, 0.0, 1.0);
+        return q * q * (3.0 - 2.0 * q);
+    };
+    const double colorNoise = sstep(0.0, 0.5, streamNoise) * sstep(1.0, 0.5, streamNoise);
+    if (cloudColor) {
+        for (int k = 0; k < 3; k++)
+            cloudColor[k] = post.fire_color2[k] + (post.fire_color1[k] - post.fire_color2[k]) * colorNoise;
+    }
+    const double l4 = std::pow(flowLen, 4.0);
+    double blendNoise = (colorNoise * flowLen) * (1.0 - l4) + l4;
+    blendNoise = sstep(post.fire_threshold, post.fire_threshold + post.fire_feather, blendNoise);
+    return post.fire_alpha * blendNoise;
+}
+
+/* Blends the fire gradient colour over straight RGB with ApplyBlending(BLENDMODE, rgb, cloudColor,
+ * streamBlend) clamped to [0,1] like the RGBA8 target. */
+static void fb_fire_apply(const ColorPost &post, double u, double v, double *rgb) {
+    double cc[3];
+    const double sb = fb_fire_eval(post, u, v, nullptr, cc);
+    for (int k = 0; k < 3; k++) cc[k] = std::clamp(cc[k], 0.0, 1.0);
+    double out[3];
+    fb_apply_blending3(post.fire_blend, rgb, cc, sb, out);
+    for (int k = 0; k < 3; k++) rgb[k] = std::clamp(out[k], 0.0, 1.0);
+}
+
 static inline void fb_xf_apply_d(double &r, double &g, double &b, const ColorXf &xf, const ColorPost &post,
                                  double u = -1.0, double v = -1.0) {
     double rr = r, gg = g, bb = b;
@@ -16271,6 +16495,13 @@ static inline void fb_xf_apply_d(double &r, double &g, double &b, const ColorXf 
         gg = nrgb[1];
         bb = nrgb[2];
     }
+    if (post.fire_on && u >= 0.0 && v >= 0.0) {
+        double frgb[3] = {rr, gg, bb};
+        fb_fire_apply(post, u, v, frgb);
+        rr = frgb[0];
+        gg = frgb[1];
+        bb = frgb[2];
+    }
     if (post.posterize >= 2.0) {
         /* M3.2v posterize: round to (levels - 1) steps. */
         const double n = post.posterize - 1.0;
@@ -16298,8 +16529,9 @@ static inline void fb_xf_premul(const ColorXf &xf, const ColorPost &post, double
                                 double &a, double u = -1.0, double v = -1.0) {
     const bool cloud_run = post.cloud_on && u >= 0.0 && v >= 0.0;
     const bool nitro_run = post.nitro_on && u >= 0.0 && v >= 0.0;
+    const bool fire_run = post.fire_on && u >= 0.0 && v >= 0.0;
     if ((xf.identity && post.vibrance == 0.0 && post.posterize < 2.0 && !post.threshold_on && !post.bright_pass &&
-         !post.pulse_on && !(post.grain_on && u >= 0.0) && !post.ckey_on && !cloud_run && !nitro_run) ||
+         !post.pulse_on && !(post.grain_on && u >= 0.0) && !post.ckey_on && !cloud_run && !nitro_run && !fire_run) ||
         (!(a > 1e-9) && !(cloud_run && post.cloud_writealpha) && !(nitro_run && post.nitro_writealpha)))
         return;
     const double a0 = a;
@@ -17072,6 +17304,26 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
             const Texture *ntex = L.tex.get();
             const int ntw = ntex ? ntex->image_w(0) : 0, nth = ntex ? ntex->image_h(0) : 0;
             cp.nitro_aspect = (ntw > 0 && nth > 0) ? (double)ntw / (double)nth : 1.0;
+            break;
+        }
+        case EffectKind::Fire: {
+            ColorPost &cp = lk.post;
+            cp.fire_on = ef.fire_noise != nullptr || ef.fire_flow != nullptr;
+            cp.fire_refract = ef.fire_refract;
+            cp.fire_speed = ef.fire_speed;
+            cp.fire_alpha = ef.fire_alpha;
+            cp.fire_threshold = ef.fire_threshold;
+            cp.fire_feather = ef.fire_feather;
+            cp.fire_scale = ef.fire_scale;
+            cp.fire_distortion = ef.fire_distortion;
+            for (int k = 0; k < 3; k++) {
+                cp.fire_color1[k] = ef.fire_color1[k];
+                cp.fire_color2[k] = ef.fire_color2[k];
+            }
+            cp.fire_blend = ef.fire_blend;
+            cp.fire_time = t;
+            cp.fire_flow = ef.fire_flow.get();
+            cp.fire_noise = ef.fire_noise.get();
             break;
         }
         case EffectKind::GodRays:
@@ -18072,6 +18324,23 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                         const double mv = v + (luy - v) * look.post.fish_distortion;
                         su = sp_u0 + sp_ax * mu + sp_bx * mv;
                         sv = sp_v0 + sp_ay * mu + sp_by * mv;
+                        if (look.has_scroll) {
+                            su = su * look.u_scale + look.u_add;
+                            sv = sv * look.v_scale + look.v_add;
+                            su -= std::floor(su);
+                            sv -= std::floor(sv);
+                        }
+                    }
+                    if (look.post.fire_on) {
+                        /* M3.30 stock fire REFRACT: baseUV starts at the quad UV (u,v) and is displaced
+                         * by mix(flow, -flow, streamNoise) * cloudBackground * 0.5 * streamNoise *
+                         * flowMaskLength * distortion (zero when REFRACT=0). The resulting quad UV is
+                         * mapped through the sprite-frame/scroll affine like perspective/fisheye (GPU
+                         * runs the same block on its interpolated i.uv, exact for identity frame/scroll). */
+                        double fbuv[2] = {u, v};
+                        fb_fire_eval(look.post, u, v, fbuv, nullptr);
+                        su = sp_u0 + sp_ax * fbuv[0] + sp_bx * fbuv[1];
+                        sv = sp_v0 + sp_ay * fbuv[0] + sp_by * fbuv[1];
                         if (look.has_scroll) {
                             su = su * look.u_scale + look.u_add;
                             sv = sv * look.v_scale + look.v_add;
@@ -23981,6 +24250,63 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -398;
             }
         }
+        /* M3.30 stock fire: flow-map stream noise -> smoothstep gradient colour blended (BLENDMODE 0)
+         * on the layer's straight RGB, plus REFRACT UV warp of the layer sample. Fixture we-fire:
+         * 64x36 clear 0.1 0.2 0.3, 16x16 non-linear layer at (32,18) size 24x24, 16x16 flow
+         * r=224 g=127 (+x flow), 16x16 noise r=((3x+5y)%16)*17, speed 0.5, alpha 0.8,
+         * threshold 0.0, feather 0.5, scale 2.0, distortion 2.0, colorstart "1 0.25 0",
+         * colorend "1 0.8 0", BLENDMODE=0 REFRACT=1. Expected values derived with calc_fire.js
+         * (independent node reference of fire.vert/frag + CPU straight blend). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-fire";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "unsupported") != nullptr || strstr(diag, "ignored") != nullptr ||
+                    !fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -406;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto inr = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                /* t=0: (32,18) B40 G116 R165, (28,27) B32 G125 R240 (refract; no-refract would be
+                 * R208 G147 B24), (38,12) B186 G218 R194, (26,24) B74 G189 R88. */
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -407;
+                }
+                if (!inr(at(32, 18, 0), 40, 9) || !inr(at(32, 18, 1), 116, 9) || !inr(at(32, 18, 2), 165, 9) ||
+                    !inr(at(28, 27, 0), 32, 9) || !inr(at(28, 27, 1), 125, 9) || !inr(at(28, 27, 2), 240, 9) ||
+                    !inr(at(38, 12, 0), 186, 9) || !inr(at(38, 12, 1), 218, 9) || !inr(at(38, 12, 2), 194, 9) ||
+                    !inr(at(26, 24, 0), 74, 9) || !inr(at(26, 24, 1), 189, 9) || !inr(at(26, 24, 2), 88, 9)) {
+                    fb_win_scene_close(fx);
+                    return -408;
+                }
+                /* t=1.0: (24,27) B113 G201 R156 (refract; no-refract R197 G167 B77), (32,27)
+                 * B109 G152 R153, (32,18) B19 G119 R196, (38,12) B117 G192 R220; clear bg (8,8)
+                 * B77 G51 R26. */
+                fb_win_scene_set_time(fx, 1.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -409;
+                }
+                if (!inr(at(24, 27, 0), 113, 9) || !inr(at(24, 27, 1), 201, 9) || !inr(at(24, 27, 2), 156, 9) ||
+                    !inr(at(32, 27, 0), 109, 9) || !inr(at(32, 27, 1), 152, 9) || !inr(at(32, 27, 2), 153, 9) ||
+                    !inr(at(32, 18, 0), 19, 9) || !inr(at(32, 18, 1), 119, 9) || !inr(at(32, 18, 2), 196, 9) ||
+                    !inr(at(38, 12, 0), 117, 9) || !inr(at(38, 12, 1), 192, 9) || !inr(at(38, 12, 2), 220, 9) ||
+                    !inr(at(8, 8, 0), 77, 4) || !inr(at(8, 8, 1), 51, 4) || !inr(at(8, 8, 2), 26, 4)) {
+                    fb_win_scene_close(fx);
+                    return -409;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -406;
+            }
+        }
         /* M3.29 SceneScript ES parity + robustness: else-if skip fix, nested member/index/compound
          * assignment, ++/-- on members/indices, no-update scripts accepted (init / applyUserProperties),
          * Array.isArray / Object.keys/values/assign / reduce/find/some/every/includes/unshift/sort/
@@ -24123,7 +24449,7 @@ const char kFbGpuVS[] =
     "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.pos, 0.0, 1.0); o.uv = i.uv; o.col = i.col; return o; }\n";
 
 const char kFbGpuPS[] =
-    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; float4 rrow0; float4 rrow1; float4 rrow2; float4 wflow0; float4 wflow1; float4 wflow2; float4 spin0; float4 spin1; float4 spin2; float4 crow0; float4 crow1; float4 crow2; float4 crow3; float4 crow4; float4 crow5; float4 crow6; float4 crow7; float4 crow8; float4 crow9; float4 vhs0; float4 vhs1; float4 vhs2; float4 vhs3; float4 irow0; float4 irow1; float4 pxrow0; float4 pxrow1; float4 pxrow2; float4 ckrow0; float4 ckrow1; float4 ckrow2; float4 fsrow0; float4 fsrow1; float4 rfrow0; float4 rfrow1; float4 rfrow2; float4 rfrow3; float4 rfrow4; float4 nrow0; float4 nrow1; float4 nrow2; float4 nrow3; float4 nrow4; float4 nrow5; };\n"
+    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; float4 rrow0; float4 rrow1; float4 rrow2; float4 wflow0; float4 wflow1; float4 wflow2; float4 spin0; float4 spin1; float4 spin2; float4 crow0; float4 crow1; float4 crow2; float4 crow3; float4 crow4; float4 crow5; float4 crow6; float4 crow7; float4 crow8; float4 crow9; float4 vhs0; float4 vhs1; float4 vhs2; float4 vhs3; float4 irow0; float4 irow1; float4 pxrow0; float4 pxrow1; float4 pxrow2; float4 ckrow0; float4 ckrow1; float4 ckrow2; float4 fsrow0; float4 fsrow1; float4 rfrow0; float4 rfrow1; float4 rfrow2; float4 rfrow3; float4 rfrow4; float4 nrow0; float4 nrow1; float4 nrow2; float4 nrow3; float4 nrow4; float4 nrow5; float4 frrow0; float4 frrow1; float4 frrow2; float4 frrow3; float4 frrow4; };\n"
     "Texture2D tex0 : register(t0);\n"
     "Texture2D tex1 : register(t1);\n"
     "Texture2D tex2 : register(t2);\n"
@@ -24141,6 +24467,8 @@ const char kFbGpuPS[] =
     "Texture2D tex14 : register(t14);\n"
     "Texture2D tex15 : register(t15);\n"
     "Texture2D tex16 : register(t16);\n"
+    "Texture2D tex17 : register(t17);\n"
+    "Texture2D tex18 : register(t18);\n"
     "SamplerState smp0 : register(s0);\n"
     "SamplerState smp1 : register(s1);\n"
     "SamplerState smp2 : register(s2);\n"
@@ -24299,6 +24627,39 @@ const char kFbGpuPS[] =
     "            fmask = 0.0;\n"
     "        }\n"
     "        wwuv = lerp(i.uv, fuv, fsrow0.z);\n"
+    "    }\n"
+    "    float3 frcc = float3(0.0, 0.0, 0.0);\n"
+    "    float frsb = 0.0;\n"
+    "    // M3.30 stock fire (fire.vert/frag): frrow0=(on,speed,alpha,threshold), frrow1=(feather,scale,distortion,refract),\n"
+    "    // frrow2=(color1.rgb,time), frrow3=(color2.rgb,blendmode), frrow4=(has_flow,0,0,0).\n"
+    "    // REFRACT replaces wwuv (computed from i.uv) before the layer sample; frcc/frsb reuse the\n"
+    "    // stream noise for the straight-RGB colour stage after nitro.\n"
+    "    if (frrow0.x > 0.5) {\n"
+    "        float2 fflow = float2(0.0, 0.0);\n"
+    "        if (frrow4.x > 0.5) fflow = (tex17.Sample(smp15, i.uv).rg - 0.498) * 2.0;\n"
+    "        float fst = frrow2.w * frrow0.y;\n"
+    "        float fcx = frac(fst);\n"
+    "        float fcy = frac(fst + 0.5);\n"
+    "        float fbl = 2.0 * abs(fcx - 0.5);\n"
+    "        float fsc = frrow1.y;\n"
+    "        float2 fo1 = fsc * fflow * 0.15 * (fcx - 0.5);\n"
+    "        float2 fo2 = fsc * fflow * 0.15 * (fcy - 0.5);\n"
+    "        float fbg = tex18.Sample(smp15, i.uv * fsc + fst * 0.1).r;\n"
+    "        float fn0 = tex18.Sample(smp15, i.uv * fsc + fo1).r;\n"
+    "        float fn1 = tex18.Sample(smp15, i.uv * fsc + fo2).r;\n"
+    "        float fsn = lerp(fn0, fn1, fbl);\n"
+    "        float flen = dot(fflow, fflow);\n"
+    "        float2 fbuv = i.uv;\n"
+    "        if (frrow1.w > 0.5) fbuv += lerp(fflow, -fflow, fsn) * fbg * 0.5 * fsn * flen * frrow1.z;\n"
+    "        wwuv = fbuv;\n"
+    "        fsn = frac(fsn + fst * 0.2);\n"
+    "        float fcn = fb_ss(0.0, 0.5, fsn) * fb_ss(1.0, 0.5, fsn);\n"
+    "        float3 fcol2 = float3(frrow3.x, frrow3.y, frrow3.z);\n"
+    "        float3 fcol1 = float3(frrow2.x, frrow2.y, frrow2.z);\n"
+    "        frcc = saturate(lerp(fcol2, fcol1, fcn));\n"
+    "        float fbn = lerp(fcn * flen, 1.0, pow(flen, 4.0));\n"
+    "        fbn = fb_ss(frrow0.w, frrow0.w + frrow1.x, fbn);\n"
+    "        frsb = frrow0.z * fbn;\n"
     "    }\n"
     "    float2 idisp = float2(0.0, 0.0);\n"
     "    if (irow0.x > 0.5) {\n"
@@ -24552,6 +24913,8 @@ const char kFbGpuPS[] =
     "        rgb = saturate(fb_ab((int)(nrow5.x + 0.5), rgb, ncol, nblend));\n"
     "        if (nrow1.w > 0.5) o.a = saturate(nblend);\n"
     "    }\n"
+    "    // M3.30 stock fire gradient blend on straight rgb (frcc/frsb computed in the UV block above).\n"
+    "    if (frrow0.x > 0.5) rgb = saturate(fb_ab((int)(frrow3.w + 0.5), rgb, frcc, frsb));\n"
     "    // M3.24 stock colorkey (colorkey.frag): rgb is straight (o = fbase*i.col decoded), o.a is alpha.\n"
     "    // delta = L1 distance key->rgb, blend = smoothstep(.001, .002+fuzz, delta-tol), optional invert,\n"
     "    // o.a *= mix(keyAlpha, 1, blend); FLATTEN multiplies straight rgb by the new alpha so the final\n"
@@ -25344,7 +25707,7 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
         }
         {
             D3D11_BUFFER_DESC cbd = {};
-            cbd.ByteWidth = 944; /* + iris (M3.22) + perspective (M3.23) + colorkey (M3.24) + fisheye (M3.25) + reflection (M3.26) + nitro (M3.28) */
+            cbd.ByteWidth = 1024; /* + iris (M3.22) + perspective (M3.23) + colorkey (M3.24) + fisheye (M3.25) + reflection (M3.26) + nitro (M3.28) + fire (M3.30) */
             cbd.Usage = D3D11_USAGE_DYNAMIC;
             cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -25546,7 +25909,8 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
                     !upload_aux(ef.cloud_noise.get()) || !upload_aux(ef.cloud_mask.get()) ||
                     !upload_aux(ef.vhs_noise.get()) || !upload_aux(ef.vhs_mask.get()) ||
                     !upload_aux(ef.iris_mask.get()) || !upload_aux(ef.refl_mask.get()) ||
-                    !upload_aux(ef.nitro_noise.get()) || !upload_aux(ef.nitro_mask.get()))
+                    !upload_aux(ef.nitro_noise.get()) || !upload_aux(ef.nitro_mask.get()) ||
+                    !upload_aux(ef.fire_flow.get()) || !upload_aux(ef.fire_noise.get()))
                     return fail(-4);
             }
             if (!t) continue;
@@ -25708,7 +26072,9 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         ID3D11ShaderResourceView *aux13_srv = nullptr; /* M3.22 iris opacity mask bound at t13/s13 */
         ID3D11ShaderResourceView *aux14_srv = nullptr; /* M3.26 reflection opacity mask bound at t14/s14 */
         ID3D11ShaderResourceView *aux15_srv = nullptr; /* M3.28 nitro noise texture bound at t15/s15 */
-        ID3D11ShaderResourceView *aux16_srv = nullptr; /* M3.28 nitro opacity mask bound at t16/s16 */
+        ID3D11ShaderResourceView *aux16_srv = nullptr; /* M3.28 nitro opacity mask bound at t16/s15 (shared wrap sampler) */
+        ID3D11ShaderResourceView *aux17_srv = nullptr; /* M3.30 fire flow map bound at t17/s15 (shared wrap sampler) */
+        ID3D11ShaderResourceView *aux18_srv = nullptr; /* M3.30 fire noise texture bound at t18/s15 (shared wrap sampler) */
         std::vector<RaysLook> rays; /* M3.18 godrays chain (uses the shared fullscreen comp quad) */
     };
     try {
@@ -26236,6 +26602,14 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 auto nmt = g->srvs.find(std::make_pair(look.post.nitro_mask, 0));
                 if (nmt != g->srvs.end()) items.back().aux16_srv = nmt->second;
             }
+            if (look.post.fire_on && look.post.fire_flow) {
+                auto fft = g->srvs.find(std::make_pair(look.post.fire_flow, 0));
+                if (fft != g->srvs.end()) items.back().aux17_srv = fft->second;
+            }
+            if (look.post.fire_on && look.post.fire_noise) {
+                auto fnt = g->srvs.find(std::make_pair(look.post.fire_noise, 0));
+                if (fnt != g->srvs.end()) items.back().aux18_srv = fnt->second;
+            }
             if (!look.rays.empty()) {
                 items.back().blur = true; /* render offscreen, then run the rays chain */
                 items.back().rays = look.rays;
@@ -26298,7 +26672,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         auto set_color_cb = [&](const ColorXf &xf, const ColorPost &post) {
             D3D11_MAPPED_SUBRESOURCE cm = {};
             if (SUCCEEDED(ctx->Map(g->cb_color, 0, D3D11_MAP_WRITE_DISCARD, 0, &cm)) && cm.pData) {
-                const float rows[236] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
+                const float rows[256] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
                                         (float)xf.m[1][0], (float)xf.m[1][1], (float)xf.m[1][2], (float)xf.m[1][3],
                                         (float)xf.m[2][0], (float)xf.m[2][1], (float)xf.m[2][2], (float)xf.m[2][3],
                                         (float)post.vibrance, (float)post.posterize, (float)post.threshold,
@@ -26403,7 +26777,16 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                                         (float)post.nitro_speed[2], (float)post.nitro_speed[3],
                                         (float)post.nitro_scale[0], (float)post.nitro_scale[1],
                                         (float)post.nitro_time, (float)post.nitro_aspect,
-                                        (float)post.nitro_blend, 0.0f, 0.0f, 0.0f};
+                                        (float)post.nitro_blend, 0.0f, 0.0f, 0.0f,
+                                        post.fire_on ? 1.0f : 0.0f, (float)post.fire_speed,
+                                        (float)post.fire_alpha, (float)post.fire_threshold,
+                                        (float)post.fire_feather, (float)post.fire_scale,
+                                        (float)post.fire_distortion, post.fire_refract ? 1.0f : 0.0f,
+                                        (float)post.fire_color1[0], (float)post.fire_color1[1],
+                                        (float)post.fire_color1[2], (float)post.fire_time,
+                                        (float)post.fire_color2[0], (float)post.fire_color2[1],
+                                        (float)post.fire_color2[2], (float)post.fire_blend,
+                                        post.fire_flow ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f};
                 memcpy(cm.pData, rows, sizeof(rows));
                 ctx->Unmap(g->cb_color, 0);
             }
@@ -26569,6 +26952,8 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 ID3D11ShaderResourceView *aux14 = it.aux14_srv ? it.aux14_srv : g->white_srv;
                 ID3D11ShaderResourceView *aux15 = it.aux15_srv ? it.aux15_srv : g->white_srv;
                 ID3D11ShaderResourceView *aux16 = it.aux16_srv ? it.aux16_srv : g->white_srv;
+                ID3D11ShaderResourceView *aux17 = it.aux17_srv ? it.aux17_srv : g->white_srv;
+                ID3D11ShaderResourceView *aux18 = it.aux18_srv ? it.aux18_srv : g->white_srv;
                 ID3D11SamplerState *asmp = g->sampler_linear_wrap;
                 ctx->PSSetShaderResources(1, 1, &aux);
                 ctx->PSSetShaderResources(2, 1, &aux2);
@@ -26586,6 +26971,8 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 ctx->PSSetShaderResources(14, 1, &aux14);
                 ctx->PSSetShaderResources(15, 1, &aux15);
                 ctx->PSSetShaderResources(16, 1, &aux16);
+                ctx->PSSetShaderResources(17, 1, &aux17);
+                ctx->PSSetShaderResources(18, 1, &aux18);
                 ctx->PSSetSamplers(1, 1, &asmp);
                 ctx->PSSetSamplers(2, 1, &asmp);
                 ctx->PSSetSamplers(3, 1, &asmp);
@@ -30021,6 +30408,76 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(es);
                 fb_win_scene_close(es);
+            }
+        }
+        /* M3.30: stock fire effect GPU vs CPU at 256x144 (t=1.0), plus pixel spot checks. */
+        if (result == 0) {
+            const char *fdir = "tests/fixtures/we-fire";
+            FbScene *frs = nullptr;
+            if (fb_win_scene_open((const uint8_t *)fdir, strlen(fdir), &frs, nullptr, 0) != 0 || !frs) {
+                result = -230;
+            } else {
+                if (fb_win_scene_gpu_prepare(frs, dev, ctx, nullptr, 0) != 0) {
+                    result = -230;
+                } else {
+                    fb_win_scene_set_time(frs, 1.0);
+                    if (fb_win_scene_gpu_draw(frs, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -231;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mFr = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mFr);
+                        if (FAILED(hr) || !mFr.pData) {
+                            result = -231;
+                        } else {
+                            if (fb_win_scene_compose(frs, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -231;
+                            } else {
+                                size_t badFr = 0;
+                                int mdFr = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mFr.pData), mFr.RowPitch,
+                                                    cpu.data(), W, H, &badFr, &mdFr)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-fire: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badFr, W * H, mdFr);
+                                    result = -232;
+                                } else {
+                                    const uint8_t *g = reinterpret_cast<const uint8_t *>(mFr.pData);
+                                    const uint8_t *c = cpu.data();
+                                    auto gp = [&](int x, int y, int ch) {
+                                        return (int)g[(size_t)y * mFr.RowPitch + (size_t)x * 4 + ch];
+                                    };
+                                    auto cp = [&](int x, int y, int ch) { return (int)c[((size_t)y * W + x) * 4 + ch]; };
+                                    auto okp = [&](int x, int y, int R, int G, int B) {
+                                        return std::abs(gp(x, y, 0) - R) <= 9 && std::abs(gp(x, y, 1) - G) <= 9 &&
+                                               std::abs(gp(x, y, 2) - B) <= 9 && std::abs(cp(x, y, 2) - R) <= 9 &&
+                                               std::abs(cp(x, y, 1) - G) <= 9 && std::abs(cp(x, y, 0) - B) <= 9;
+                                    };
+                                    /* GPU readback is RGBA, CPU compose is BGRA: (98,110) R212 G146 B50,
+                                     * (130,110) R218 G133 B42, (128,74) R237 G84 B4, (150,100) R207 G161 B37,
+                                     * clear bg (16,16) R26 G51 B77. */
+                                    if (!okp(98, 110, 212, 146, 50) || !okp(130, 110, 218, 133, 42) ||
+                                        !okp(128, 74, 237, 84, 4) || !okp(150, 100, 207, 161, 37) ||
+                                        !okp(16, 16, 26, 51, 77)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest fire pixel: (%d,%d,%d) (%d,%d,%d) (%d,%d,%d) "
+                                                "(%d,%d,%d) bg=(%d,%d,%d)\n",
+                                                gp(98, 110, 0), gp(98, 110, 1), gp(98, 110, 2),
+                                                gp(130, 110, 0), gp(130, 110, 1), gp(130, 110, 2),
+                                                gp(128, 74, 0), gp(128, 74, 1), gp(128, 74, 2),
+                                                gp(150, 100, 0), gp(150, 100, 1), gp(150, 100, 2),
+                                                gp(16, 16, 0), gp(16, 16, 1), gp(16, 16, 2));
+                                        result = -233;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(frs);
+                fb_win_scene_close(frs);
             }
         }
     } while (0);
