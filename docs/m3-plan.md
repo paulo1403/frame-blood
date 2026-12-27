@@ -385,6 +385,11 @@ deferred (`docs/linux-status.md`).
   feather blend factors + phase smoothstep: five layer taps (4 flow offsets + base) on CPU
   (sample_ltex) and GPU (aux6/aux7 SRV t6/t7 + wflow0..2 rows, 336 B); fixture we-waterflow
   (-347..-350, GPU -170..-173); corpus unsupported-effect scenes 180.
+- **M3.16 stock `spin` effect (DONE, 0.78.0)**: EffectKind::Spin + parsing
+  (speed/center/ratio/angle/phase/size/feather; REPEAT/ELLIPTICAL combos, opacity mask
+  textures[1]); rotate-about-center vertex UV with elliptical axis/ratio, smoothstep radius
+  mask + mask.r blend on CPU (raster_layer) and GPU (aux8 SRV t8/s8 + spin0..2 rows, 384 B);
+  fixture we-spin (-351..-354, GPU -174..-177); corpus unsupported-effect scenes 173.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

@@ -2056,7 +2056,7 @@ struct LayerTween {
  * Built-in stock effect names recognised by path (effects/<kind>/effect.json) or by the
  * project-local effect definition/material text. Parameters are read from every pass's
  * constantshadervalues with the editor's ui_editor_properties_* uniforms. */
-enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26, WaterRipple = 27, WaterFlow = 28 };
+enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26, WaterRipple = 27, WaterFlow = 28, Spin = 29 };
 
 constexpr double kBlurPxPerScale = 8.0;
 constexpr int kMaxBlurRadiusPx = 64;
@@ -2115,6 +2115,13 @@ struct ColorPost {
     double flow_cx = 0.0, flow_cy = 0.0, flow_cz = 0.0, flow_cw = 0.0, flow_b1 = 0.0, flow_b2 = 0.0;
     const Texture *flow_mask = nullptr;
     const Texture *flow_phase = nullptr;
+    /* M3.16 stock spin: rotated layer sample mixed over the plain sample by an elliptical soft mask */
+    bool spin_on = false;
+    bool spin_repeat = true, spin_elliptical = true;
+    double spin_rot = 0.0; /* speed * t + phase * 2pi (radians) */
+    double spin_cx = 0.5, spin_cy = 0.5, spin_aspect = 1.0, spin_ratio = 1.0;
+    double spin_angle = 0.0, spin_size = 0.1, spin_feather = 0.002;
+    const Texture *spin_mask = nullptr;
 };
 
 struct ShaderFx;
@@ -2182,6 +2189,11 @@ struct LayerEffect {
     /* M3.15 stock waterflow */
     double flow_strength = 1.0, flow_phase_scale = 2.0, flow_speed = 1.0, flow_feather = 0.4;
     std::shared_ptr<Texture> flow_mask, flow_phase;
+    /* M3.16 stock spin (NOISE combo, PERSPECTIVE and old preview MODE=1 vertex spin ignored) */
+    double spin_speed = 1.0, spin_ratio = 1.0, spin_angle = 0.0, spin_phase = 0.0;
+    double spin_size = 0.1, spin_feather = 0.002, spin_cx = 0.5, spin_cy = 0.5;
+    bool spin_repeat = true, spin_elliptical = true;
+    std::shared_ptr<Texture> spin_mask;
     /* M3.9 pulse (stock pulse.frag approximation; noise texture term ignored in v1) */
     double pulse_amount = 1.0, pulse_speed = 3.0, pulse_phase = 0.0, pulse_power = 1.0;
     double pulse_bounds[2] = {0.0, 1.0};
@@ -7145,6 +7157,7 @@ static int fb_effect_kind_token(const std::string &text) {
         return (int)EffectKind::FoliageSway;
     if (l.find("waterripple") != std::string::npos) return (int)EffectKind::WaterRipple;
     if (l.find("waterflow") != std::string::npos) return (int)EffectKind::WaterFlow;
+    if (l.find("spin") != std::string::npos) return (int)EffectKind::Spin;
     return -1;
 }
 
@@ -10941,6 +10954,87 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &tex
             }
             break;
         }
+        case EffectKind::Spin: {
+            /* M3.16 stock spin: speed/center/ratio/angle/phase + size/feather; REPEAT (default 1),
+             * ELLIPTICAL (default 1) combos; optional MASK texture from passes[].textures[1].
+             * NOISE combo (friction/noisespeed/noiseamount), PERSPECTIVE and old preview MODE=1
+             * vertex rotation are ignored. */
+            auto spnum = [&](std::initializer_list<const char *> keys, double fallback) {
+                for (const char *k : keys) {
+                    double v = 0.0;
+                    if (fb_passes_const_num(inst_passes, k, v)) return v;
+                    if (fb_passes_const_num(def_passes, k, v)) return v;
+                }
+                return fallback;
+            };
+            auto spcombo = [&](const char *name, double fallback) {
+                for (int sel = 0; sel < 2; sel++) {
+                    const Json *ps = sel == 0 ? inst_passes : def_passes;
+                    if (!ps || ps->type != Json::Arr) continue;
+                    for (int pi = (int)ps->a.size() - 1; pi >= 0; pi--) {
+                        const Json &p = ps->a[(size_t)pi];
+                        if (p.type != Json::Obj) continue;
+                        const Json *cb = p.get("combos");
+                        if (!cb || cb->type != Json::Obj) continue;
+                        const Json *cv = cb->get(name);
+                        if (!cv) continue;
+                        const Json *dv = fb_dyn_value(cv);
+                        double v = 0.0;
+                        if (dv && fb_json_num(dv, v)) return v;
+                        bool b = false;
+                        if (dv && fb_json_bool(dv, b)) return b ? 1.0 : 0.0;
+                    }
+                }
+                return fallback;
+            };
+            le.spin_speed = std::clamp(spnum({"ui_editor_properties_speed", "speed", "Speed"}, 1.0), -5.0, 5.0);
+            double ctr[2] = {0.5, 0.5};
+            bool have_ctr = false;
+            for (const char *k : {"ui_editor_properties_center", "center", "Center"}) {
+                if (fb_passes_const_vec(inst_passes, k, ctr, 2) || fb_passes_const_vec(def_passes, k, ctr, 2)) {
+                    have_ctr = true;
+                    break;
+                }
+            }
+            le.spin_cx = have_ctr && std::isfinite(ctr[0]) ? ctr[0] : 0.5;
+            le.spin_cy = have_ctr && std::isfinite(ctr[1]) ? ctr[1] : 0.5;
+            le.spin_ratio = std::clamp(spnum({"ui_editor_properties_ratio", "ratio", "Ratio"}, 1.0), 0.01, 10.0);
+            {
+                const double ang = spnum({"ui_editor_properties_angle", "angle", "Angle", "axis", "Axis"}, 0.0);
+                le.spin_angle = std::isfinite(ang) ? ang : 0.0;
+                const double ph = spnum({"ui_editor_properties_time_offset", "ui_editor_properties_phase", "phase",
+                                         "Phase", "timeoffset", "TimeOffset"},
+                                        0.0);
+                le.spin_phase = std::isfinite(ph) ? ph : 0.0;
+            }
+            le.spin_size = std::clamp(spnum({"ui_editor_properties_size", "size", "Size"}, 0.1), 0.0, 1.0);
+            le.spin_feather =
+                std::clamp(spnum({"ui_editor_properties_feather", "feather", "Feather"}, 0.002), 0.0, 0.2);
+            le.spin_repeat = spcombo("REPEAT", 1.0) != 0.0;
+            le.spin_elliptical = spcombo("ELLIPTICAL", 1.0) != 0.0;
+            std::string spinMaskRef;
+            auto pickspin = [&](const Json *ps) {
+                if (!ps || ps->type != Json::Arr) return false;
+                for (int pi = (int)ps->a.size() - 1; pi >= 0; pi--) {
+                    const Json &p = ps->a[(size_t)pi];
+                    if (p.type != Json::Obj) continue;
+                    const Json *ts = p.get("textures");
+                    if (!ts || ts->type != Json::Arr || ts->a.size() < 2) continue;
+                    std::string ref;
+                    if (fb_json_str(&ts->a[1], ref) && !ref.empty()) {
+                        spinMaskRef = ref;
+                        return true;
+                    }
+                }
+                return false;
+            };
+            if (pickspin(inst_passes) || pickspin(def_passes)) {
+                std::string terr;
+                auto mtex = fb_load_texture(texcache, spinMaskRef, file, terr);
+                if (mtex && mtex->valid_image(0)) le.spin_mask = mtex;
+            }
+            break;
+        }
         case EffectKind::CustomShader: {
             /* M3.4a/c: project-local GLSL-subset post-effect passes chained (passes[].shader;
              * pass N>0 reads pass N-1 output as its primary sampler; passes[].textures maps
@@ -13405,6 +13499,7 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                 fx_playing = true;
             if (ef.kind == EffectKind::WaterFlow && ef.flow_mask && ef.flow_strength > 1e-9 && ef.flow_speed > 0.0)
                 fx_playing = true;
+            if (ef.kind == EffectKind::Spin && std::fabs(ef.spin_speed) > 1e-12) fx_playing = true;
             auto animating = [](const Timeline &tl) { return tl.any() && !tl.paused; };
             if (animating(ef.anim_color) || animating(ef.anim_alpha) || animating(ef.anim_brightness) ||
                 animating(ef.anim_speed) || animating(ef.anim_repeat) || animating(ef.anim_blur) ||
@@ -14343,6 +14438,21 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
             lk.post.flow_b2 = sstep2(2.0 * std::fabs(fz - 0.5));
             break;
         }
+        case EffectKind::Spin: {
+            lk.post.spin_on = true;
+            lk.post.spin_repeat = ef.spin_repeat;
+            lk.post.spin_elliptical = ef.spin_elliptical;
+            lk.post.spin_mask = ef.spin_mask.get();
+            lk.post.spin_cx = ef.spin_cx;
+            lk.post.spin_cy = ef.spin_cy;
+            lk.post.spin_aspect = L.h > 1e-9 ? L.w / L.h : 1.0;
+            lk.post.spin_ratio = ef.spin_ratio;
+            lk.post.spin_angle = ef.spin_angle;
+            lk.post.spin_size = ef.spin_size;
+            lk.post.spin_feather = ef.spin_feather;
+            lk.post.spin_rot = ef.spin_speed * t + ef.spin_phase * 6.28318530718;
+            break;
+        }
         case EffectKind::CustomShader: {
             for (const auto &fx : ef.shader_passes) {
                 if (!fx || !fx->valid) continue;
@@ -14954,7 +15064,8 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                             }
                         }
                     }
-                    auto sample_ltex = [&](double uu, double vv, double &pr, double &pg, double &pb, double &pa) {
+                    auto sample_ltex = [&](double uu, double vv, double &pr, double &pg, double &pb, double &pa,
+                                           bool wrap_tex) {
                         if (nearest) {
                             int tx = (int)std::floor(uu * tw);
                             int ty = (int)std::floor(vv * th);
@@ -14973,8 +15084,8 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                             const double wx = fx - flx, wy = fy - fly;
                             int ix0 = (int)flx, iy0 = (int)fly;
                             int ix1 = ix0 + 1, iy1 = iy0 + 1;
-                            if (look.has_scroll) {
-                                /* Scroll repeats: bilinear footprint wraps across the texture edge. */
+                            if (wrap_tex) {
+                                /* Scroll repeats / wrap sampler: bilinear footprint wraps the texture edge. */
                                 ix0 = ((ix0 % tw) + tw) % tw;
                                 ix1 = ((ix1 % tw) + tw) % tw;
                                 iy0 = ((iy0 % th) + th) % th;
@@ -15004,7 +15115,7 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                         }
                     };
                     double pr, pg, pb, pa;
-                    sample_ltex(su, sv, pr, pg, pb, pa);
+                    sample_ltex(su, sv, pr, pg, pb, pa, look.has_scroll);
                     if (look.post.flow_on && look.post.flow_mask) {
                         /* M3.15 stock waterflow: 4 flow-offset layer samples blended by cycles and
                          * the phase map, then mixed with the unmodified sample by flow amount. */
@@ -15033,11 +15144,11 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                                 const double oy = my * look.post.flow_amp * 0.1;
                                 auto mixd = [](double a2, double b2, double t2) { return a2 + (b2 - a2) * t2; };
                                 double s1[4], s2[4], s3[4], s4[4], base[4];
-                                sample_ltex(su + ox * look.post.flow_cx, sv + oy * look.post.flow_cx, s1[0], s1[1], s1[2], s1[3]);
-                                sample_ltex(su + ox * look.post.flow_cy, sv + oy * look.post.flow_cy, s2[0], s2[1], s2[2], s2[3]);
-                                sample_ltex(su + ox * look.post.flow_cz, sv + oy * look.post.flow_cz, s3[0], s3[1], s3[2], s3[3]);
-                                sample_ltex(su + ox * look.post.flow_cw, sv + oy * look.post.flow_cw, s4[0], s4[1], s4[2], s4[3]);
-                                sample_ltex(su, sv, base[0], base[1], base[2], base[3]);
+                                sample_ltex(su + ox * look.post.flow_cx, sv + oy * look.post.flow_cx, s1[0], s1[1], s1[2], s1[3], look.has_scroll);
+                                sample_ltex(su + ox * look.post.flow_cy, sv + oy * look.post.flow_cy, s2[0], s2[1], s2[2], s2[3], look.has_scroll);
+                                sample_ltex(su + ox * look.post.flow_cz, sv + oy * look.post.flow_cz, s3[0], s3[1], s3[2], s3[3], look.has_scroll);
+                                sample_ltex(su + ox * look.post.flow_cw, sv + oy * look.post.flow_cw, s4[0], s4[1], s4[2], s4[3], look.has_scroll);
+                                sample_ltex(su, sv, base[0], base[1], base[2], base[3], look.has_scroll);
                                 const double px = std::clamp((phase - 0.2) / 0.6, 0.0, 1.0);
                                 const double pm = px * px * (3.0 - 2.0 * px);
                                 double outv[4];
@@ -15052,6 +15163,57 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                                 pa = outv[3];
                             }
                         }
+                    }
+                    if (look.post.spin_on) {
+                        /* M3.16 stock spin: rotate the layer UV about center (aspect + optional
+                         * elliptical axis/ratio), sample it (repeated when REPEAT), and blend over
+                         * the plain sample with a smoothstep radius mask (times the opacity mask). */
+                        const double asp = look.post.spin_aspect > 1e-9 ? look.post.spin_aspect : 1.0;
+                        const double scx = look.post.spin_cx, scy = look.post.spin_cy;
+                        const double ratio = look.post.spin_ratio;
+                        double px = (u - scx) * asp, py = v - scy;
+                        const double ca = std::cos(look.post.spin_angle), sa = std::sin(look.post.spin_angle);
+                        if (look.post.spin_elliptical) {
+                            const double rx = px * ca - py * sa, ry = px * sa + py * ca;
+                            px = rx * ratio;
+                            py = ry;
+                        }
+                        const double mdx = look.post.spin_elliptical ? px * ca + py * sa : px;
+                        const double mdy = look.post.spin_elliptical ? -px * sa + py * ca : py;
+                        const double cr2 = std::cos(look.post.spin_rot), sr2 = std::sin(look.post.spin_rot);
+                        double qx = px * cr2 - py * sr2, qy = px * sr2 + py * cr2;
+                        if (look.post.spin_elliptical) {
+                            qx /= ratio;
+                            const double tx = qx * ca + qy * sa, ty = -qx * sa + qy * ca;
+                            qx = tx;
+                            qy = ty;
+                        }
+                        double su2 = qx / asp + scx, sv2 = qy + scy;
+                        if (look.post.spin_repeat) {
+                            su2 -= std::floor(su2);
+                            sv2 -= std::floor(sv2);
+                        }
+                        double spr = 0.0, spg = 0.0, spb = 0.0, spa = 0.0;
+                        sample_ltex(su2, sv2, spr, spg, spb, spa, look.has_scroll);
+                        const double md = std::sqrt(mdx * mdx + mdy * mdy);
+                        const double se0 = look.post.spin_size + look.post.spin_feather + 0.00001;
+                        const double se1 = look.post.spin_size - look.post.spin_feather;
+                        const double stt = std::clamp((md - se0) / (se1 - se0), 0.0, 1.0);
+                        double smk = stt * stt * (3.0 - 2.0 * stt);
+                        if (look.post.spin_mask) {
+                            const Texture *mt = look.post.spin_mask;
+                            const int mw = mt->image_w(0), mh = mt->image_h(0);
+                            const uint8_t *mrgba = mt->image_rgba(0);
+                            if (mrgba && mw > 0 && mh > 0) {
+                                double mr = 0, mg = 0, mb = 0, ma = 0;
+                                fb_texel_raw(mrgba, mw, mh, mt->nearest, true, u, v, mr, mg, mb, ma);
+                                smk *= mr;
+                            }
+                        }
+                        pr += (spr - pr) * smk;
+                        pg += (spg - pg) * smk;
+                        pb += (spb - pb) * smk;
+                        pa += (spa - pa) * smk;
                     }
                     sr = pr * cr * la;
                     sg = pg * cg * la;
@@ -19717,6 +19879,64 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -347;
             }
         }
+        /* M3.16 stock spin: rotated layer sample blended by an elliptical soft mask (REPEAT=1, mask). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-spin";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "unsupported") != nullptr || strstr(diag, "ignored") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -351;
+                }
+                if (!fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -351;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto inr = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                /* t=0.5: wrap-rotated (40,8) B63 G37 R27 (base B236 G20 R224), centre (36,18) R160, clear bg. */
+                fb_win_scene_set_time(fx, 0.5);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -352;
+                }
+                if (!inr(at(40, 8, 0), 63, 9) || !inr(at(40, 8, 1), 37, 9) || !inr(at(40, 8, 2), 27, 9) ||
+                    !inr(at(36, 18, 2), 160, 9) || !inr(at(8, 8, 2), 26, 4) || !inr(at(8, 8, 1), 51, 4) ||
+                    !inr(at(8, 8, 0), 77, 4)) {
+                    fb_win_scene_close(fx);
+                    return -352;
+                }
+                /* t=1.0: (40,8) B105 G73 R33, (36,18) R138. */
+                fb_win_scene_set_time(fx, 1.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -353;
+                }
+                if (!inr(at(40, 8, 0), 105, 9) || !inr(at(40, 8, 1), 73, 9) || !inr(at(40, 8, 2), 33, 9) ||
+                    !inr(at(36, 18, 2), 138, 9)) {
+                    fb_win_scene_close(fx);
+                    return -353;
+                }
+                /* t=1.5: (40,8) B128 G119 R248, (36,18) R116, (35,20) R96. */
+                fb_win_scene_set_time(fx, 1.5);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -354;
+                }
+                if (!inr(at(40, 8, 0), 128, 9) || !inr(at(40, 8, 1), 119, 9) || !inr(at(40, 8, 2), 248, 9) ||
+                    !inr(at(36, 18, 2), 116, 9) || !inr(at(35, 20, 2), 96, 9)) {
+                    fb_win_scene_close(fx);
+                    return -354;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -351;
+            }
+        }
         return 0;
     }
     return 0;
@@ -19784,7 +20004,7 @@ const char kFbGpuVS[] =
     "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.pos, 0.0, 1.0); o.uv = i.uv; o.col = i.col; return o; }\n";
 
 const char kFbGpuPS[] =
-    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; float4 rrow0; float4 rrow1; float4 rrow2; float4 wflow0; float4 wflow1; float4 wflow2; };\n"
+    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; float4 rrow0; float4 rrow1; float4 rrow2; float4 wflow0; float4 wflow1; float4 wflow2; float4 spin0; float4 spin1; float4 spin2; };\n"
     "Texture2D tex0 : register(t0);\n"
     "Texture2D tex1 : register(t1);\n"
     "Texture2D tex2 : register(t2);\n"
@@ -19793,6 +20013,7 @@ const char kFbGpuPS[] =
     "Texture2D tex5 : register(t5);\n"
     "Texture2D tex6 : register(t6);\n"
     "Texture2D tex7 : register(t7);\n"
+    "Texture2D tex8 : register(t8);\n"
     "SamplerState smp0 : register(s0);\n"
     "SamplerState smp1 : register(s1);\n"
     "SamplerState smp2 : register(s2);\n"
@@ -19801,6 +20022,7 @@ const char kFbGpuPS[] =
     "SamplerState smp5 : register(s5);\n"
     "SamplerState smp6 : register(s6);\n"
     "SamplerState smp7 : register(s7);\n"
+    "SamplerState smp8 : register(s8);\n"
     "float3 fb_sl(float3 a, float3 b) { float3 lo = 2.0 * a * b + a * a * (1.0 - 2.0 * b); float3 hi = sqrt(a) * (2.0 * b - 1.0) + 2.0 * a * (1.0 - b); return lerp(lo, hi, step(0.5, b)); }\n"
     "float3 fb_ab(int mode, float3 a, float3 b, float o) {\n"
     "    float3 r = lerp(a, b, o);\n"
@@ -19882,7 +20104,35 @@ const char kFbGpuPS[] =
 "        float4 fl = lerp(fa, fb2, smoothstep(0.2, 0.8, fph));\n"
 "        fbase = lerp(fbase, fl, famt);\n"
 "    }\n"
-"    float4 o = fbase * i.col;\n"
+"    if (spin0.x > 0.5) {\n"
+    "        float2 sp = i.uv - spin1.xy;\n"
+    "        sp.x *= spin1.z;\n"
+    "        float scap = cos(spin2.x), ssap = sin(spin2.x);\n"
+    "        if (spin0.z > 0.5) {\n"
+    "            float2 srp = float2(sp.x * scap - sp.y * ssap, sp.x * ssap + sp.y * scap);\n"
+    "            srp.x *= spin1.w;\n"
+    "            sp = srp;\n"
+    "        }\n"
+    "        float2 smd = spin0.z > 0.5 ? float2(sp.x * scap + sp.y * ssap, -sp.x * ssap + sp.y * scap) : sp;\n"
+    "        float scro = cos(spin2.y), ssnr = sin(spin2.y);\n"
+    "        float2 srq = float2(sp.x * scro - sp.y * ssnr, sp.x * ssnr + sp.y * scro);\n"
+    "        if (spin0.z > 0.5) {\n"
+    "            srq.x /= spin1.w;\n"
+    "            srq = float2(srq.x * scap + srq.y * ssap, -srq.x * ssap + srq.y * scap);\n"
+    "        }\n"
+    "        srq.x /= spin1.z;\n"
+    "        srq += spin1.xy;\n"
+    "        if (spin0.y > 0.5) srq = frac(srq);\n"
+    "        float4 spx = tex0.Sample(smp0, srq);\n"
+    "        float smd2 = length(smd);\n"
+    "        float sse0 = spin2.z + spin2.w + 0.00001;\n"
+    "        float sse1 = spin2.z - spin2.w;\n"
+    "        float sst = saturate((smd2 - sse0) / (sse1 - sse0));\n"
+    "        float smk = sst * sst * (3.0 - 2.0 * sst);\n"
+    "        if (spin0.w > 0.5) smk *= tex8.Sample(smp8, i.uv).r;\n"
+    "        fbase = lerp(fbase, spx, smk);\n"
+    "    }\n"
+    "    float4 o = fbase * i.col;\n"
     "    float3 rgb = o.a > 1e-6 ? o.rgb / o.a : float3(0.0, 0.0, 0.0);\n"
     "    rgb = float3(dot(row0, float4(rgb, 1.0)), dot(row1, float4(rgb, 1.0)), dot(row2, float4(rgb, 1.0)));\n"
     "    float vib = cpad.x;\n"
@@ -20432,7 +20682,7 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
         }
         {
             D3D11_BUFFER_DESC cbd = {};
-            cbd.ByteWidth = 336; /* + waterflow rows (M3.15) */
+            cbd.ByteWidth = 384; /* + spin rows (M3.16) */
             cbd.Usage = D3D11_USAGE_DYNAMIC;
             cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -20613,7 +20863,7 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
                 if (!upload_aux(ef.shake_mask.get()) || !upload_aux(ef.grain_noise.get()) ||
                     !upload_aux(ef.foliage_noise.get()) || !upload_aux(ef.ripple_normal.get()) ||
                     !upload_aux(ef.ripple_mask.get()) || !upload_aux(ef.flow_mask.get()) ||
-                    !upload_aux(ef.flow_phase.get()))
+                    !upload_aux(ef.flow_phase.get()) || !upload_aux(ef.spin_mask.get()))
                     return fail(-4);
             }
             if (!t) continue;
@@ -20767,6 +21017,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         ID3D11ShaderResourceView *aux5_srv = nullptr; /* M3.14 waterripple mask bound at t5/s5 */
         ID3D11ShaderResourceView *aux6_srv = nullptr; /* M3.15 waterflow mask bound at t6/s6 */
         ID3D11ShaderResourceView *aux7_srv = nullptr; /* M3.15 waterflow phase map bound at t7/s7 */
+        ID3D11ShaderResourceView *aux8_srv = nullptr; /* M3.16 spin opacity mask bound at t8/s8 */
     };
     try {
         fb_scene_set_view(*scene, (double)out_w, (double)out_h);
@@ -21252,6 +21503,10 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                     if (flp != g->srvs.end()) items.back().aux7_srv = flp->second;
                 }
             }
+            if (look.post.spin_on && look.post.spin_mask) {
+                auto spm = g->srvs.find(std::make_pair(look.post.spin_mask, 0));
+                if (spm != g->srvs.end()) items.back().aux8_srv = spm->second;
+            }
             cursor += 6;
         }
         /* M3.2d: one fullscreen composite quad per blur layer (white, UV 0..1 top-left). */
@@ -21309,7 +21564,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         auto set_color_cb = [&](const ColorXf &xf, const ColorPost &post) {
             D3D11_MAPPED_SUBRESOURCE cm = {};
             if (SUCCEEDED(ctx->Map(g->cb_color, 0, D3D11_MAP_WRITE_DISCARD, 0, &cm)) && cm.pData) {
-                const float rows[84] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
+                const float rows[96] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
                                         (float)xf.m[1][0], (float)xf.m[1][1], (float)xf.m[1][2], (float)xf.m[1][3],
                                         (float)xf.m[2][0], (float)xf.m[2][1], (float)xf.m[2][2], (float)xf.m[2][3],
                                         (float)post.vibrance, (float)post.posterize, (float)post.threshold,
@@ -21341,7 +21596,13 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                                         post.flow_on ? 1.0f : 0.0f, (float)post.flow_amp, (float)post.flow_phase_scale,
                                         post.flow_phase ? 1.0f : 0.0f,
                                         (float)post.flow_cx, (float)post.flow_cy, (float)post.flow_cz, (float)post.flow_cw,
-                                        (float)post.flow_b1, (float)post.flow_b2, 0.0f, 0.0f};
+                                        (float)post.flow_b1, (float)post.flow_b2, 0.0f, 0.0f,
+                                        post.spin_on ? 1.0f : 0.0f, post.spin_repeat ? 1.0f : 0.0f,
+                                        post.spin_elliptical ? 1.0f : 0.0f, post.spin_mask ? 1.0f : 0.0f,
+                                        (float)post.spin_cx, (float)post.spin_cy, (float)post.spin_aspect,
+                                        (float)post.spin_ratio,
+                                        (float)post.spin_angle, (float)post.spin_rot, (float)post.spin_size,
+                                        (float)post.spin_feather};
                 memcpy(cm.pData, rows, sizeof(rows));
                 ctx->Unmap(g->cb_color, 0);
             }
@@ -21358,6 +21619,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 ID3D11ShaderResourceView *aux5 = it.aux5_srv ? it.aux5_srv : g->white_srv;
                 ID3D11ShaderResourceView *aux6 = it.aux6_srv ? it.aux6_srv : g->white_srv;
                 ID3D11ShaderResourceView *aux7 = it.aux7_srv ? it.aux7_srv : g->white_srv;
+                ID3D11ShaderResourceView *aux8 = it.aux8_srv ? it.aux8_srv : g->white_srv;
                 ID3D11SamplerState *asmp = g->sampler_linear_wrap;
                 ctx->PSSetShaderResources(1, 1, &aux);
                 ctx->PSSetShaderResources(2, 1, &aux2);
@@ -21366,6 +21628,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 ctx->PSSetShaderResources(5, 1, &aux5);
                 ctx->PSSetShaderResources(6, 1, &aux6);
                 ctx->PSSetShaderResources(7, 1, &aux7);
+                ctx->PSSetShaderResources(8, 1, &aux8);
                 ctx->PSSetSamplers(1, 1, &asmp);
                 ctx->PSSetSamplers(2, 1, &asmp);
                 ctx->PSSetSamplers(3, 1, &asmp);
@@ -21373,6 +21636,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 ctx->PSSetSamplers(5, 1, &asmp);
                 ctx->PSSetSamplers(6, 1, &asmp);
                 ctx->PSSetSamplers(7, 1, &asmp);
+                ctx->PSSetSamplers(8, 1, &asmp);
             }
             if (it.snapshot) {
                 /* M3.8: capture everything drawn so far, then redraw the snapshot through this quad. */
@@ -23685,6 +23949,67 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(wfs);
                 fb_win_scene_close(wfs);
+            }
+        }
+        /* M3.16: stock spin effect GPU vs CPU at 256x144 (t=0.5). */
+        if (result == 0) {
+            const char *spdir = "tests/fixtures/we-spin";
+            FbScene *sps = nullptr;
+            if (fb_win_scene_open((const uint8_t *)spdir, strlen(spdir), &sps, nullptr, 0) != 0 || !sps) {
+                result = -174;
+            } else {
+                if (fb_win_scene_gpu_prepare(sps, dev, ctx, nullptr, 0) != 0) {
+                    result = -174;
+                } else {
+                    fb_win_scene_set_time(sps, 0.5);
+                    if (fb_win_scene_gpu_draw(sps, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -175;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mSp = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mSp);
+                        if (FAILED(hr) || !mSp.pData) {
+                            result = -175;
+                        } else {
+                            if (fb_win_scene_compose(sps, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -175;
+                            } else {
+                                size_t badSp = 0;
+                                int mdSp = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mSp.pData), mSp.RowPitch,
+                                                    cpu.data(), W, H, &badSp, &mdSp)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-spin: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badSp, W * H, mdSp);
+                                    result = -176;
+                                } else {
+                                    const uint8_t *gr =
+                                        reinterpret_cast<const uint8_t *>(mSp.pData) + (size_t)88 * mSp.RowPitch;
+                                    const uint8_t *gr2 =
+                                        reinterpret_cast<const uint8_t *>(mSp.pData) + (size_t)80 * mSp.RowPitch;
+                                    const uint8_t *grb =
+                                        reinterpret_cast<const uint8_t *>(mSp.pData) + (size_t)16 * mSp.RowPitch;
+                                    const uint8_t *crr = cpu.data() + (size_t)88 * (size_t)W * 4;
+                                    const uint8_t *crr2 = cpu.data() + (size_t)80 * (size_t)W * 4;
+                                    auto close_to = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                                    if (!close_to(gr[152 * 4 + 1], 202, 9) || !close_to(crr[152 * 4 + 1], 202, 9) ||
+                                        !close_to(gr2[136 * 4 + 0], 134, 9) || !close_to(crr2[136 * 4 + 2], 134, 9) ||
+                                        !close_to(grb[16 * 4 + 0], 26, 6) || !close_to(grb[16 * 4 + 2], 77, 6)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest spin pixel: gpu=(%d,%d) cpu=(%d,%d) bg=(%d,%d,%d)\n",
+                                                gr[152 * 4 + 1], gr2[136 * 4 + 0], crr[152 * 4 + 1], crr2[136 * 4 + 2],
+                                                grb[16 * 4 + 0], grb[16 * 4 + 1], grb[16 * 4 + 2]);
+                                        result = -177;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(sps);
+                fb_win_scene_close(sps);
             }
         }
     } while (0);
