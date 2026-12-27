@@ -2056,7 +2056,7 @@ struct LayerTween {
  * Built-in stock effect names recognised by path (effects/<kind>/effect.json) or by the
  * project-local effect definition/material text. Parameters are read from every pass's
  * constantshadervalues with the editor's ui_editor_properties_* uniforms. */
-enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23 };
+enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24 };
 
 constexpr double kBlurPxPerScale = 8.0;
 constexpr int kMaxBlurRadiusPx = 64;
@@ -2086,6 +2086,10 @@ struct ColorPost {
     double ww_dirx = 0.0, ww_diry = 1.0;
     double ww_speed = 5.0, ww_scale = 200.0, ww_exponent = 1.0, ww_strength = 0.1;
     double ww_time = 0.0;
+    /* M3.11 stock shake: UV offset along the per-pixel flow mask; k = offset * strength^2 */
+    bool shake_on = false;
+    double shake_k = 0.0;
+    const Texture *shake_mask = nullptr;
 };
 
 struct ShaderFx;
@@ -2129,6 +2133,14 @@ struct LayerEffect {
     /* M3.10 stock waterwaves (single wave, perspective/dual/timeoffset/mask ignored) */
     double ww_strength = 0.1, ww_speed = 5.0, ww_scale = 200.0, ww_exponent = 1.0;
     double ww_direction = 0.0; /* radians */
+    /* M3.11 stock shake (flow-mask UV offset; noise/audio combos approximated) */
+    double shake_strength = 0.1, shake_speed = 1.0;
+    double shake_friction[2] = {1.0, 1.0};
+    double shake_bounds[2] = {0.0, 1.0};
+    int shake_dir = 0, shake_audio = 0;
+    double shake_aamt = 1.0, shake_ab[2] = {0.0, 1.2}, shake_aexp = 1.0;
+    int shake_fmin = 0, shake_fmax = 1;
+    std::shared_ptr<Texture> shake_mask;
     /* M3.9 pulse (stock pulse.frag approximation; noise texture term ignored in v1) */
     double pulse_amount = 1.0, pulse_speed = 3.0, pulse_phase = 0.0, pulse_power = 1.0;
     double pulse_bounds[2] = {0.0, 1.0};
@@ -7086,6 +7098,7 @@ static int fb_effect_kind_token(const std::string &text) {
         return (int)EffectKind::ChromaticAberration;
     if (l.find("pulse") != std::string::npos) return (int)EffectKind::Pulse;
     if (l.find("waterwave") != std::string::npos) return (int)EffectKind::WaterWaves;
+    if (l.find("shake") != std::string::npos) return (int)EffectKind::Shake;
     return -1;
 }
 
@@ -10564,6 +10577,86 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &tex
             /* PERSPECTIVE/DUALWAVES combos, mask and timeoffset textures ignored in v1. */
             break;
         }
+        case EffectKind::Shake: {
+            /* M3.11 stock shake: time/friction/bounds offset scaled by strength^2 along a flow mask
+             * texture (passes[].textures[1]; absent -> util/noflow, i.e. no displacement). */
+            auto snum = [&](std::initializer_list<const char *> keys, double fallback) {
+                for (const char *k : keys) {
+                    double v = 0.0;
+                    if (fb_passes_const_num(inst_passes, k, v)) return v;
+                    if (fb_passes_const_num(def_passes, k, v)) return v;
+                }
+                return fallback;
+            };
+            auto svec = [&](std::initializer_list<const char *> keys, double *out, int n, const double *fill) {
+                for (int i = 0; i < n; i++) out[i] = fill[i];
+                for (const char *k : keys) {
+                    if (fb_passes_const_vec(inst_passes, k, out, n)) return;
+                    if (fb_passes_const_vec(def_passes, k, out, n)) return;
+                }
+            };
+            auto scombo = [&](const char *name, double fallback) {
+                for (int sel = 0; sel < 2; sel++) {
+                    const Json *ps = sel == 0 ? inst_passes : def_passes;
+                    if (!ps || ps->type != Json::Arr) continue;
+                    for (int pi = (int)ps->a.size() - 1; pi >= 0; pi--) {
+                        const Json &p = ps->a[(size_t)pi];
+                        if (p.type != Json::Obj) continue;
+                        const Json *cb = p.get("combos");
+                        if (!cb || cb->type != Json::Obj) continue;
+                        const Json *cv = cb->get(name);
+                        if (!cv) continue;
+                        const Json *dv = fb_dyn_value(cv);
+                        double v = 0.0;
+                        if (dv && fb_json_num(dv, v)) return v;
+                        bool b = false;
+                        if (dv && fb_json_bool(dv, b)) return b ? 1.0 : 0.0;
+                    }
+                }
+                return fallback;
+            };
+            le.shake_strength = std::clamp(snum({"ui_editor_properties_strength", "strength", "Strength"}, 0.1), 0.0, 1.0);
+            le.shake_speed = std::clamp(snum({"ui_editor_properties_speed", "speed", "Speed"}, 1.0), 0.0, 10.0);
+            const double frdef[2] = {1.0, 1.0};
+            svec({"ui_editor_properties_friction", "friction", "Friction"}, le.shake_friction, 2, frdef);
+            for (int k = 0; k < 2; k++)
+                le.shake_friction[k] = std::clamp(std::isfinite(le.shake_friction[k]) ? le.shake_friction[k] : 1.0, 0.01, 10.0);
+            const double bddef[2] = {0.0, 1.0};
+            svec({"ui_editor_properties_bounds", "bounds", "Bounds"}, le.shake_bounds, 2, bddef);
+            for (int k = 0; k < 2; k++)
+                le.shake_bounds[k] = std::isfinite(le.shake_bounds[k]) ? le.shake_bounds[k] : bddef[k];
+            le.shake_dir = std::clamp((int)std::llround(scombo("DIRECTION", 0.0)), 0, 2);
+            le.shake_audio = std::clamp((int)std::llround(scombo("AUDIOPROCESSING", 0.0)), 0, 3);
+            /* NOISE combo and TIMEOFFSET/MASK textures ignored in v1. */
+            le.shake_aamt = std::clamp(snum({"audioamount"}, 1.0), 0.0, 2.0);
+            const double abdef[2] = {0.0, 1.2};
+            svec({"audiobounds"}, le.shake_ab, 2, abdef);
+            le.shake_aexp = std::clamp(snum({"audioexponent"}, 1.0), 0.0, 4.0);
+            le.shake_fmin = std::clamp((int)std::llround(snum({"frequencymin"}, 0.0)), 0, 15);
+            le.shake_fmax = std::clamp((int)std::llround(snum({"frequencymax"}, 1.0)), 0, 15);
+            std::string maskref;
+            auto pickmask = [&](const Json *ps) {
+                if (!ps || ps->type != Json::Arr) return false;
+                for (int pi = (int)ps->a.size() - 1; pi >= 0; pi--) {
+                    const Json &p = ps->a[(size_t)pi];
+                    if (p.type != Json::Obj) continue;
+                    const Json *ts = p.get("textures");
+                    if (!ts || ts->type != Json::Arr || ts->a.size() < 2) continue;
+                    std::string ref;
+                    if (fb_json_str(&ts->a[1], ref) && !ref.empty()) {
+                        maskref = ref;
+                        return true;
+                    }
+                }
+                return false;
+            };
+            if (pickmask(inst_passes) || pickmask(def_passes)) {
+                std::string terr;
+                auto masktex = fb_load_texture(texcache, maskref, file, terr);
+                if (masktex && masktex->valid_image(0)) le.shake_mask = masktex;
+            }
+            break;
+        }
         case EffectKind::CustomShader: {
             /* M3.4a/c: project-local GLSL-subset post-effect passes chained (passes[].shader;
              * pass N>0 reads pass N-1 output as its primary sampler; passes[].textures maps
@@ -13017,6 +13110,9 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             if (ef.kind == EffectKind::Pulse && ef.pulse_amount > 1e-9 && ef.pulse_speed > 1e-9)
                 fx_playing = true;
             if (ef.kind == EffectKind::WaterWaves && ef.ww_strength > 1e-9 && ef.ww_speed > 1e-9) fx_playing = true;
+            if (ef.kind == EffectKind::Shake && ef.shake_strength > 1e-9 && ef.shake_mask &&
+                (ef.shake_audio != 0 || ef.shake_speed > 1e-9))
+                fx_playing = true;
             auto animating = [](const Timeline &tl) { return tl.any() && !tl.paused; };
             if (animating(ef.anim_color) || animating(ef.anim_alpha) || animating(ef.anim_brightness) ||
                 animating(ef.anim_speed) || animating(ef.anim_repeat) || animating(ef.anim_blur) ||
@@ -13729,6 +13825,49 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
             lk.post.ww_time = t;
             break;
         }
+        case EffectKind::Shake: {
+            /* M3.11: stock offset; CENTER (0) maps 0..1 -> -1..1, LEFT (1) keeps 0..1, RIGHT (2) - 1. */
+            const double M2PI = 6.28318530718;
+            double off = 0.0;
+            if (ef.shake_audio != 0) {
+                /* Approximated from the 4-band engine audio (bass/mid/treble) mapped over 0..15. */
+                const auto &ab = fb_audio_view(sc);
+                int fmin = std::min(ef.shake_fmin, ef.shake_fmax), fmax = std::max(ef.shake_fmin, ef.shake_fmax);
+                double resp = 0.0;
+                for (int a = fmin; a <= fmax; a++) {
+                    const double f = (double)a / 15.0;
+                    resp += f < 0.34 ? ab[0] : f < 0.67 ? ab[1] : ab[2];
+                }
+                resp /= (double)(fmax - fmin + 1);
+                const double e0 = ef.shake_ab[0], e1 = ef.shake_ab[1];
+                double sm = 0.0;
+                if (e1 > e0) {
+                    const double x = std::clamp((resp - e0) / (e1 - e0), 0.0, 1.0);
+                    sm = x * x * (3.0 - 2.0 * x);
+                } else {
+                    sm = resp >= e0 ? 1.0 : 0.0;
+                }
+                const double pulse = std::clamp(std::pow(sm, ef.shake_aexp), 0.0, 1.0) * ef.shake_aamt;
+                if (ef.shake_dir == 0) off = pulse;
+                else if (ef.shake_dir == 1) off = 1.0 - pulse;
+                else off = -pulse;
+            } else {
+                const double tm = ef.shake_speed * t;
+                off = std::sin((tm / M2PI - std::floor(tm / M2PI)) * M2PI) * 0.498 + 0.5;
+                const bool pos = std::cos(tm) >= 0.0;
+                const double lo = 1.0 - std::pow(std::max(1.0 - off, 0.0), ef.shake_friction[0]);
+                const double hi = std::pow(std::max(off, 0.0), ef.shake_friction[1]);
+                off = pos ? hi : lo;
+                const double span = ef.shake_bounds[1] - ef.shake_bounds[0];
+                off = std::clamp((off - ef.shake_bounds[0]) / (std::fabs(span) > 1e-9 ? span : 1e-9), 0.0, 1.0);
+                if (ef.shake_dir == 0) off = off * 2.0 - 1.0;
+                else if (ef.shake_dir == 2) off = off - 1.0;
+            }
+            lk.post.shake_mask = ef.shake_mask.get();
+            lk.post.shake_on = ef.shake_mask && ef.shake_strength > 1e-9;
+            lk.post.shake_k = off * ef.shake_strength * ef.shake_strength;
+            break;
+        }
         case EffectKind::CustomShader: {
             for (const auto &fx : ef.shader_passes) {
                 if (!fx || !fx->valid) continue;
@@ -13926,6 +14065,56 @@ static inline void fb_texel_premul(const uint8_t *trgba, int tw, int th, bool ne
     g = (p00[1] * a00 * w00 + p10[1] * a10 * w10 + p01[1] * a01 * w01 + p11[1] * a11 * w11) / 255.0;
     b = (p00[2] * a00 * w00 + p10[2] * a10 * w10 + p01[2] * a01 * w01 + p11[2] * a11 * w11) / 255.0;
     a = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
+}
+
+/* M3.11: raw (non-premultiplied) RGBA texel sample at normalized (u,v), nearest or bilinear,
+ * clamp or repeat wrap; used for effect masks/noise (flow masks encode direction in RG). */
+static inline void fb_texel_raw(const uint8_t *rgba, int tw, int th, bool nearest, bool wrap, double u, double v,
+                                double &r, double &g, double &b, double &a) {
+    if (wrap) {
+        u -= std::floor(u);
+        v -= std::floor(v);
+    }
+    if (nearest) {
+        int tx = (int)std::floor(u * tw), ty = (int)std::floor(v * th);
+        if (wrap) {
+            tx = ((tx % tw) + tw) % tw;
+            ty = ((ty % th) + th) % th;
+        } else {
+            tx = std::clamp(tx, 0, tw - 1);
+            ty = std::clamp(ty, 0, th - 1);
+        }
+        const uint8_t *p = rgba + ((size_t)ty * (size_t)tw + (size_t)tx) * 4;
+        r = p[0] / 255.0;
+        g = p[1] / 255.0;
+        b = p[2] / 255.0;
+        a = p[3] / 255.0;
+        return;
+    }
+    const double fx = u * tw - 0.5, fy = v * th - 0.5;
+    const double flx = std::floor(fx), fly = std::floor(fy);
+    const double wx = fx - flx, wy = fy - fly;
+    int ix0 = (int)flx, iy0 = (int)fly, ix1 = ix0 + 1, iy1 = iy0 + 1;
+    if (wrap) {
+        ix0 = ((ix0 % tw) + tw) % tw;
+        ix1 = ((ix1 % tw) + tw) % tw;
+        iy0 = ((iy0 % th) + th) % th;
+        iy1 = ((iy1 % th) + th) % th;
+    } else {
+        ix0 = std::clamp(ix0, 0, tw - 1);
+        ix1 = std::clamp(ix1, 0, tw - 1);
+        iy0 = std::clamp(iy0, 0, th - 1);
+        iy1 = std::clamp(iy1, 0, th - 1);
+    }
+    const uint8_t *p00 = rgba + ((size_t)iy0 * (size_t)tw + (size_t)ix0) * 4;
+    const uint8_t *p10 = rgba + ((size_t)iy0 * (size_t)tw + (size_t)ix1) * 4;
+    const uint8_t *p01 = rgba + ((size_t)iy1 * (size_t)tw + (size_t)ix0) * 4;
+    const uint8_t *p11 = rgba + ((size_t)iy1 * (size_t)tw + (size_t)ix1) * 4;
+    const double w00 = (1 - wx) * (1 - wy), w10 = wx * (1 - wy), w01 = (1 - wx) * wy, w11 = wx * wy;
+    r = (p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11) / 255.0;
+    g = (p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11) / 255.0;
+    b = (p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11) / 255.0;
+    a = (p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11) / 255.0;
 }
 
 /* ---- M3.5a/b 3D models: TRS transform, fixed pinhole camera, directional lighting ------------
@@ -14262,6 +14451,18 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                         const double str = look.post.ww_strength * look.post.ww_strength;
                         su += val * sgn * diry * str;
                         sv += val * sgn * (-dirx) * str;
+                    }
+                    if (look.post.shake_on && look.post.shake_mask) {
+                        /* M3.11 stock shake: flow mask RG sampled at the layer quad UV -> UV offset. */
+                        const Texture *mt = look.post.shake_mask;
+                        const int mw = mt->image_w(0), mh = mt->image_h(0);
+                        const uint8_t *mrgba = mt->image_rgba(0);
+                        if (mrgba && mw > 0 && mh > 0) {
+                            double mr = 0, mg = 0, mb = 0, ma = 0;
+                            fb_texel_raw(mrgba, mw, mh, mt->nearest, true, u, v, mr, mg, mb, ma);
+                            su += look.post.shake_k * (mr - 0.498) * 2.0;
+                            sv += look.post.shake_k * (mg - 0.498) * 2.0;
+                        }
                     }
                     double pr, pg, pb, pa;
                     if (nearest) {
@@ -18707,6 +18908,62 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -329;
             }
         }
+        /* M3.11 stock shake: flow-mask driven UV offset (left half +u, right half -u on a red ramp). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-shake";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "unsupported") != nullptr || strstr(diag, "ignored") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -332;
+                }
+                if (!fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -332;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                /* t=0: offset 0 -> ramp baseline: left-mask px (24,18) ~43, right-mask px (40,18) ~224. */
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -332;
+                }
+                const int l0 = at(24, 18, 2), r0s = at(40, 18, 2);
+                if (l0 < 37 || l0 > 49 || r0s < 218 || r0s > 230 || std::abs(at(8, 8, 2) - 26) > 4 ||
+                    std::abs(at(8, 8, 1) - 51) > 4 || std::abs(at(8, 8, 0) - 77) > 4) {
+                    fb_win_scene_close(fx);
+                    return -333;
+                }
+                /* t=pi/2: offset 0.996, k=0.249 -> flow +x left (red ~111), flow -x right (red ~156). */
+                fb_win_scene_set_time(fx, 1.57079632679);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -334;
+                }
+                const int l1 = at(24, 18, 2), r1s = at(40, 18, 2);
+                if (l1 < 103 || l1 > 119 || r1s < 148 || r1s > 164 || l1 < l0 + 50 || r1s > r0s - 50) {
+                    fb_win_scene_close(fx);
+                    return -334;
+                }
+                /* t=3pi/2: offset -0.996 -> left samples texel 0 (red 0), right clamps to texel 15 (255). */
+                fb_win_scene_set_time(fx, 4.71238898038);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -335;
+                }
+                if (at(24, 18, 2) > 8 || at(40, 18, 2) < 247) {
+                    fb_win_scene_close(fx);
+                    return -335;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -332;
+            }
+        }
         return 0;
     }
     return 0;
@@ -18774,9 +19031,11 @@ const char kFbGpuVS[] =
     "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.pos, 0.0, 1.0); o.uv = i.uv; o.col = i.col; return o; }\n";
 
 const char kFbGpuPS[] =
-    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; };\n"
+    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; };\n"
     "Texture2D tex0 : register(t0);\n"
+    "Texture2D tex1 : register(t1);\n"
     "SamplerState smp0 : register(s0);\n"
+    "SamplerState smp1 : register(s1);\n"
     "struct PSIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 col : COLOR0; };\n"
     "float4 main(PSIn i) : SV_Target {\n"
     "    float2 wwuv = i.uv;\n"
@@ -18788,6 +19047,10 @@ const char kFbGpuPS[] =
 "        float wwsgn = wwval >= 0.0 ? 1.0 : -1.0;\n"
 "        wwval = pow(abs(wwval), wrow1.z);\n"
 "        wwuv += wwval * wwsgn * wwoff * (wrow1.w * wrow1.w);\n"
+"    }\n"
+"    if (srow0.x > 0.5) {\n"
+"        float2 sflow = (tex1.Sample(smp1, i.uv).rg - 0.498) * 2.0;\n"
+"        wwuv += srow0.y * sflow;\n"
 "    }\n"
 "    float4 o = tex0.Sample(smp0, wwuv) * i.col;\n"
     "    float3 rgb = o.a > 1e-6 ? o.rgb / o.a : float3(0.0, 0.0, 0.0);\n"
@@ -19324,7 +19587,7 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
         }
         {
             D3D11_BUFFER_DESC cbd = {};
-            cbd.ByteWidth = 144; /* 16 color + 12 pulse + 8 waterwaves floats (M3.10) */
+            cbd.ByteWidth = 160; /* 16 color + 12 pulse + 8 waterwaves + 4 shake floats (M3.11) */
             cbd.Usage = D3D11_USAGE_DYNAMIC;
             cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -19487,6 +19750,20 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
                     }
                 }
             }
+            for (const LayerEffect &ef : L.effects) {
+                const Texture *at = ef.shake_mask.get();
+                if (!at) continue;
+                for (int img = 0; img < at->image_count(); img++) {
+                    if (!at->valid_image(img)) continue;
+                    auto key = std::make_pair(at, img);
+                    if (g->srvs.find(key) != g->srvs.end()) continue;
+                    ID3D11ShaderResourceView *asrv = nullptr;
+                    if (!fb_gpu_upload_texture(dev, at->image_rgba(img), at->image_w(img), at->image_h(img), &asrv,
+                                               L.label.c_str(), d))
+                        return fail(-4);
+                    g->srvs[key] = asrv;
+                }
+            }
             if (!t) continue;
             for (int img = 0; img < t->image_count(); img++) {
                 if (!t->valid_image(img)) continue;
@@ -19631,6 +19908,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         std::vector<ShaderPassLook> sh_passes; /* M3.4b/c evaluated per-pass uniforms */
         UINT count = 6; /* M3.5a vertices in this draw (3 per model triangle, 6 per quad) */
         bool snapshot = false; /* M3.8 _rt_FullFrameBuffer barrier item (srv bound from rt_snap) */
+        ID3D11ShaderResourceView *aux_srv = nullptr; /* M3.11 effect mask/noise texture bound at t1/s1 */
     };
     try {
         fb_scene_set_view(*scene, (double)out_w, (double)out_h);
@@ -20088,6 +20366,10 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                              (float)look.glow_intensity, look.glow_bright_pass, (float)look.glow_threshold, do_px,
                              look.pixel_bx, look.pixel_by, do_chroma, (float)look.chroma_strength, do_shader,
                              look.shader_passes});
+            if (look.post.shake_on && look.post.shake_mask) {
+                auto mit = g->srvs.find(std::make_pair(look.post.shake_mask, 0));
+                if (mit != g->srvs.end()) items.back().aux_srv = mit->second;
+            }
             cursor += 6;
         }
         /* M3.2d: one fullscreen composite quad per blur layer (white, UV 0..1 top-left). */
@@ -20145,7 +20427,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         auto set_color_cb = [&](const ColorXf &xf, const ColorPost &post) {
             D3D11_MAPPED_SUBRESOURCE cm = {};
             if (SUCCEEDED(ctx->Map(g->cb_color, 0, D3D11_MAP_WRITE_DISCARD, 0, &cm)) && cm.pData) {
-                const float rows[36] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
+                const float rows[40] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
                                         (float)xf.m[1][0], (float)xf.m[1][1], (float)xf.m[1][2], (float)xf.m[1][3],
                                         (float)xf.m[2][0], (float)xf.m[2][1], (float)xf.m[2][2], (float)xf.m[2][3],
                                         (float)post.vibrance, (float)post.posterize, (float)post.threshold,
@@ -20158,7 +20440,8 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                                         (float)post.ww_dirx, (float)post.ww_diry, (float)post.ww_time,
                                         post.ww_on ? 1.0f : 0.0f,
                                         (float)post.ww_speed, (float)post.ww_scale, (float)post.ww_exponent,
-                                        (float)post.ww_strength};
+                                        (float)post.ww_strength,
+                                        post.shake_on ? 1.0f : 0.0f, (float)post.shake_k, 0.0f, 0.0f};
                 memcpy(cm.pData, rows, sizeof(rows));
                 ctx->Unmap(g->cb_color, 0);
             }
@@ -20166,6 +20449,13 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
             ctx->PSSetConstantBuffers(1, 1, cbs);
         };
         for (const DrawItem &it : items) {
+            {
+                /* M3.11: effect mask/noise texture at t1, s1 (repeat linear), white when unused. */
+                ID3D11ShaderResourceView *aux = it.aux_srv ? it.aux_srv : g->white_srv;
+                ID3D11SamplerState *asmp = g->sampler_linear_wrap;
+                ctx->PSSetShaderResources(1, 1, &aux);
+                ctx->PSSetSamplers(1, 1, &asmp);
+            }
             if (it.snapshot) {
                 /* M3.8: capture everything drawn so far, then redraw the snapshot through this quad. */
                 ctx->OMSetRenderTargets(0, nullptr, nullptr); /* unbind destination before CopyResource */
@@ -22189,6 +22479,64 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(wws);
                 fb_win_scene_close(wws);
+            }
+        }
+        /* M3.11: stock shake effect GPU vs CPU at 256x144 (t=pi/2). */
+        if (result == 0) {
+            const char *shdir = "tests/fixtures/we-shake";
+            FbScene *shs = nullptr;
+            if (fb_win_scene_open((const uint8_t *)shdir, strlen(shdir), &shs, nullptr, 0) != 0 || !shs) {
+                result = -154;
+            } else {
+                if (fb_win_scene_gpu_prepare(shs, dev, ctx, nullptr, 0) != 0) {
+                    result = -154;
+                } else {
+                    fb_win_scene_set_time(shs, 1.57079632679);
+                    if (fb_win_scene_gpu_draw(shs, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -155;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mSh = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mSh);
+                        if (FAILED(hr) || !mSh.pData) {
+                            result = -155;
+                        } else {
+                            if (fb_win_scene_compose(shs, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -155;
+                            } else {
+                                size_t badSh = 0;
+                                int mdSh = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mSh.pData), mSh.RowPitch,
+                                                    cpu.data(), W, H, &badSh, &mdSh)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-shake: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badSh, W * H, mdSh);
+                                    result = -156;
+                                } else {
+                                    /* left mask px (96,72) red ~106; right mask px (160,72) red ~152. */
+                                    const uint8_t *gr =
+                                        reinterpret_cast<const uint8_t *>(mSh.pData) + (size_t)72 * mSh.RowPitch;
+                                    const uint8_t *crr = cpu.data() + (size_t)72 * (size_t)W * 4;
+                                    auto close_to = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                                    if (!close_to(gr[96 * 4 + 0], 106, 9) || !close_to(crr[96 * 4 + 2], 106, 9) ||
+                                        !close_to(gr[160 * 4 + 0], 152, 9) || !close_to(crr[160 * 4 + 2], 152, 9) ||
+                                        !close_to(gr[16 * 4 + 0], 26, 6) || !close_to(gr[16 * 4 + 2], 77, 6)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest shake pixel: left gpu=(%d) cpu=(%d) right gpu=(%d) cpu=(%d) "
+                                                "bg=(%d,%d,%d)\n",
+                                                gr[96 * 4 + 0], crr[96 * 4 + 2], gr[160 * 4 + 0], crr[160 * 4 + 2],
+                                                gr[16 * 4 + 0], gr[16 * 4 + 1], gr[16 * 4 + 2]);
+                                        result = -157;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(shs);
+                fb_win_scene_close(shs);
             }
         }
     } while (0);

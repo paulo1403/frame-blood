@@ -358,6 +358,12 @@ deferred (`docs/linux-status.md`).
   displacement along rotate((0,1), direction) with strength^2 amplitude on CPU raster_layer
   (after scroll, before sampling) and GPU default PS (cb_color wrow0/wrow1 rows, 144 B);
   fixture we-waterwaves (-329..-331, GPU -150..-153); perspective/dualwaves/mask/timeoffset ignored.
+- **M3.11 stock `shake` effect (DONE, 0.73.0)**: EffectKind::Shake + parsing (strength/speed/
+  friction/bounds, DIRECTION/AUDIOPROCESSING combos, audio constants, flow-mask texture
+  passes[].textures[1]); stock time/friction/bounds/direction offset * strength^2 applied along
+  per-pixel flow mask RG on CPU (fb_texel_raw) and GPU (aux SRV t1/s1 + srow0 cb row, 160 B);
+  audio path approximated from 4-band audio; fixture we-shake (-332..-335, GPU -154..-157);
+  corpus 309/309 open+compose, unsupported-effect scenes 221 (was 247).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);
