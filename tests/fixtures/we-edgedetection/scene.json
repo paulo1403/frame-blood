@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "plate", "image": "models/ramp.json", "origin": "32 18 0", "size": "24 24", "color": "1 1 1", "alpha": 1.0, "visible": true,
+      "effects": [ { "file": "effects/edgedetection/effect.json", "passes": [ {
+        "combos": { "BLENDMODE": 0 },
+        "constantshadervalues": {
+          "alpha": 1.0,
+          "brightness": 1.0,
+          "outlinecolor": "1 0 0",
+          "outlinecolorbg": "1 1 1",
+          "detectthreshold": 0.3,
+          "detectmultiply": 1.5,
+          "size": 1.0
+        } } ] } ] }
+  ]
+}

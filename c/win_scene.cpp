@@ -2059,7 +2059,7 @@ struct LayerTween {
  * Built-in stock effect names recognised by path (effects/<kind>/effect.json) or by the
  * project-local effect definition/material text. Parameters are read from every pass's
  * constantshadervalues with the editor's ui_editor_properties_* uniforms. */
-enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26, WaterRipple = 27, WaterFlow = 28, Spin = 29, GodRays = 30, Shine = 31, Clouds = 32, Vhs = 33, Iris = 34, Perspective = 35, ColorKey = 36, Fisheye = 37, Reflection = 38, Nitro = 39, Fire = 40, DepthParallax = 41 };
+enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26, WaterRipple = 27, WaterFlow = 28, Spin = 29, GodRays = 30, Shine = 31, Clouds = 32, Vhs = 33, Iris = 34, Perspective = 35, ColorKey = 36, Fisheye = 37, Reflection = 38, Nitro = 39, Fire = 40, DepthParallax = 41, EdgeDetection = 42 };
 
 constexpr double kBlurPxPerScale = 8.0;
 constexpr int kMaxBlurRadiusPx = 64;
@@ -2200,6 +2200,14 @@ struct ColorPost {
     double dp_px = 0.5, dp_py = 0.5; /* g_ParallaxPosition ~ (cursor_nx*0.5+0.5, cursor_ny*0.5+0.5) */
     const Texture *dp_depth = nullptr;
     const Texture *dp_mask = nullptr;
+    /* M3.32 stock edgedetection: 3x3 Sobel on the straight RGB -> threshold/multiply mix of the
+     * outline colours blended on the straight RGB; alpha unchanged. edge_tx/edge_ty =
+     * edge_size / (L.w * cover), edge_size / (L.h * cover) (layer pixel size on screen). */
+    bool edge_on = false;
+    int edge_blend = 0;
+    double edge_alpha = 1.0, edge_brightness = 1.0, edge_threshold = 0.5, edge_multiply = 1.0;
+    double edge_color1[3] = {0.0, 0.0, 0.0}, edge_color2[3] = {1.0, 1.0, 1.0};
+    double edge_size = 1.0, edge_tx = 0.0, edge_ty = 0.0;
 };
 
 struct ShaderFx;
@@ -2347,6 +2355,16 @@ struct LayerEffect {
     int dp_quality = 1;
     bool dp_mask_on = false;
     std::shared_ptr<Texture> dp_depth, dp_mask;
+    /* M3.32 stock edgedetection (edgedetection.vert/frag): g_BlendAlpha = material "alpha"
+     * (default 1, 0.01..1), g_BlendBrightness = "brightness" (default 1, 0..2), g_OutlineColor1 =
+     * "outlinecolor" vec3 (default 0 0 0), g_OutlineColor2 = "outlinecolorbg" vec3 (default 1 1 1),
+     * g_DetectionThreshold = "detectthreshold" (default 0.5, 0..5), g_DetectionMultiply =
+     * "detectmultiply" (default 1, 0..5), g_DetectionSize = "size" (default 1, 0..5); combo
+     * BLENDMODE (default 0 = mix). No aux textures. */
+    double edge_alpha = 1.0, edge_brightness = 1.0, edge_threshold = 0.5, edge_multiply = 1.0;
+    double edge_color1[3] = {0.0, 0.0, 0.0}, edge_color2[3] = {1.0, 1.0, 1.0};
+    double edge_size = 1.0;
+    int edge_blend = 0;
     /* M3.18 stock godrays (half-res downsample/cast/gaussian/combine rays pipeline) */
     bool rays_noise = true;
     double rays_threshold = 0.5, rays_noise_amount = 0.4, rays_noise_smooth = 0.2;
@@ -8411,6 +8429,7 @@ static int fb_effect_kind_token(const std::string &text) {
     if (l.find("nitro") != std::string::npos) return (int)EffectKind::Nitro;
     if (l.find("fire") != std::string::npos) return (int)EffectKind::Fire;
     if (l.find("depthparallax") != std::string::npos) return (int)EffectKind::DepthParallax;
+    if (l.find("edgedetection") != std::string::npos) return (int)EffectKind::EdgeDetection;
     return -1;
 }
 
@@ -13366,6 +13385,77 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &tex
             }
             break;
         }
+        case EffectKind::EdgeDetection: {
+            /* M3.32 stock edgedetection (edgedetection.vert/frag): material aliases
+             * "alpha"/"brightness"/"outlinecolor"/"outlinecolorbg"/"detectthreshold"/
+             * "detectmultiply"/"size" (or ui_editor_properties_* keys, capitalized spellings),
+             * combo BLENDMODE (default 0 = mix). No textures. */
+            auto ennum = [&](std::initializer_list<const char *> keys, double fallback) {
+                for (const char *k : keys) {
+                    double v = 0.0;
+                    if (fb_passes_const_num(inst_passes, k, v)) return v;
+                    if (fb_passes_const_num(def_passes, k, v)) return v;
+                }
+                return fallback;
+            };
+            auto envec = [&](std::initializer_list<const char *> keys, double *out, int n) {
+                for (const char *k : keys) {
+                    if (fb_passes_const_vec(inst_passes, k, out, n)) return true;
+                    if (fb_passes_const_vec(def_passes, k, out, n)) return true;
+                }
+                return false;
+            };
+            auto encombo = [&](const char *name, double fallback) {
+                for (int sel = 0; sel < 2; sel++) {
+                    const Json *ps = sel == 0 ? inst_passes : def_passes;
+                    if (!ps || ps->type != Json::Arr) continue;
+                    for (int pi = (int)ps->a.size() - 1; pi >= 0; pi--) {
+                        const Json &p = ps->a[(size_t)pi];
+                        if (p.type != Json::Obj) continue;
+                        const Json *cb = p.get("combos");
+                        if (!cb || cb->type != Json::Obj) continue;
+                        const Json *cv = cb->get(name);
+                        if (!cv) continue;
+                        const Json *dv = fb_dyn_value(cv);
+                        double v = 0.0;
+                        if (dv && fb_json_num(dv, v)) return v;
+                        bool b = false;
+                        if (dv && fb_json_bool(dv, b)) return b ? 1.0 : 0.0;
+                    }
+                }
+                return fallback;
+            };
+            le.edge_alpha = std::clamp(ennum({"ui_editor_properties_alpha", "alpha", "Alpha"}, 1.0), 0.01, 1.0);
+            le.edge_brightness =
+                std::clamp(ennum({"ui_editor_properties_brightness", "brightness", "Brightness"}, 1.0), 0.0, 2.0);
+            {
+                double c1[3] = {0.0, 0.0, 0.0}, c2[3] = {1.0, 1.0, 1.0};
+                envec({"ui_editor_properties_outline_color", "ui_editor_properties_outlinecolor", "outlinecolor",
+                       "OutlineColor", "outline_color", "Outlinecolor"},
+                      c1, 3);
+                envec({"ui_editor_properties_outline_background", "ui_editor_properties_outlinecolorbg",
+                       "outlinecolorbg", "OutlineColorBg", "OutlineColorbg", "outline_color_bg", "outlinecolor_bg"},
+                      c2, 3);
+                for (int k = 0; k < 3; k++) {
+                    le.edge_color1[k] = std::isfinite(c1[k]) ? std::clamp(c1[k], 0.0, 4.0) : 0.0;
+                    le.edge_color2[k] = std::isfinite(c2[k]) ? std::clamp(c2[k], 0.0, 4.0) : 1.0;
+                }
+            }
+            le.edge_threshold = std::clamp(
+                ennum({"ui_editor_properties_detection_threshold", "ui_editor_properties_detectthreshold",
+                       "detectthreshold", "DetectThreshold", "detection_threshold", "detectionthreshold"}, 0.5),
+                0.0, 5.0);
+            le.edge_multiply = std::clamp(
+                ennum({"ui_editor_properties_detection_multiply", "ui_editor_properties_detectmultiply",
+                       "detectmultiply", "DetectMultiply", "detection_multiply", "detectionmultiply"}, 1.0),
+                0.0, 5.0);
+            le.edge_size = std::clamp(
+                ennum({"ui_editor_properties_detection_size", "ui_editor_properties_size", "size", "Size",
+                       "detection_size", "detectionsize"}, 1.0),
+                0.0, 5.0);
+            le.edge_blend = std::clamp((int)std::llround(encombo("BLENDMODE", 0.0)), 0, 32);
+            break;
+        }
         case EffectKind::CustomShader: {
             /* M3.4a/c: project-local GLSL-subset post-effect passes chained (passes[].shader;
              * pass N>0 reads pass N-1 output as its primary sampler; passes[].textures maps
@@ -17553,6 +17643,21 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
             cp.dp_mask = ef.dp_mask.get();
             break;
         }
+        case EffectKind::EdgeDetection: {
+            ColorPost &cp = lk.post;
+            cp.edge_on = true;
+            cp.edge_blend = ef.edge_blend;
+            cp.edge_alpha = ef.edge_alpha;
+            cp.edge_brightness = ef.edge_brightness;
+            cp.edge_threshold = ef.edge_threshold;
+            cp.edge_multiply = ef.edge_multiply;
+            cp.edge_size = ef.edge_size;
+            for (int k = 0; k < 3; k++) {
+                cp.edge_color1[k] = ef.edge_color1[k];
+                cp.edge_color2[k] = ef.edge_color2[k];
+            }
+            break;
+        }
         case EffectKind::GodRays:
         case EffectKind::Shine: {
             RaysLook rl;
@@ -18663,6 +18768,78 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                     };
                     double pr, pg, pb, pa;
                     sample_ltex(su, sv, pr, pg, pb, pa, look.has_scroll);
+                    if (look.post.edge_on) {
+                        /* M3.32 stock edgedetection (edgedetection.vert/frag): 3x3 Sobel on the
+                         * layer's straight RGB around the warped sample UV (su,sv). Stock
+                         * g_Texture0Resolution.zw is the layer's screen pixel size = (L.w*cover,
+                         * L.h*cover), so the kernel step is size/(L.w*cover) and size/(L.h*cover)
+                         * (computed per output size; GPU computes the same in fb_win_scene_gpu_draw).
+                         * The 8 neighbour taps use the same clamp/wrap rule as the primary sample;
+                         * our layer texture is premultiplied, so each tap is decoded to straight
+                         * RGB = rgb/a (0 when a == 0; opaque texels have straight == premultiplied).
+                         * gx = s20-s00 + 2*(s21-s01) + s22-s02, gy = s00-s02 + 2*(s10-s12) + s20-s22;
+                         * g = |dot(gx,(0.11,0.59,0.3))| + |dot(gy,...)|; combinedColor =
+                         * mix(outlinecolorbg, outlinecolor, clamp((g-threshold)*multiply,0,1)) *
+                         * brightness; out = ApplyBlending(BLENDMODE, albedo.rgb, combinedColor,
+                         * alpha) clamped to [0,1] (fb_apply_blending clamps its inputs like the GPU
+                         * saturate before fb_ab); output alpha stays the primary alpha and rgb is
+                         * re-premultiplied by it. Applied right after the primary sample, before the
+                         * perspective/fisheye/iris masks (GPU mirrors this order). */
+                        const double etx = L.w > 1e-9 ? look.post.edge_size / (L.w * cover) : 0.0;
+                        const double ety = L.h > 1e-9 ? look.post.edge_size / (L.h * cover) : 0.0;
+                        auto edge_straight = [](double r, double g, double b, double a, double out[3]) {
+                            if (a > 1e-6) {
+                                out[0] = r / a;
+                                out[1] = g / a;
+                                out[2] = b / a;
+                            } else {
+                                out[0] = out[1] = out[2] = 0.0;
+                            }
+                        };
+                        double s00[3], s10[3], s20[3], s01[3], s21[3], s02[3], s12[3], s22[3], alb[3];
+                        double tr, tg, tb, ta;
+                        sample_ltex(su - etx, sv - ety, tr, tg, tb, ta, look.has_scroll);
+                        edge_straight(tr, tg, tb, ta, s00);
+                        sample_ltex(su, sv - ety, tr, tg, tb, ta, look.has_scroll);
+                        edge_straight(tr, tg, tb, ta, s10);
+                        sample_ltex(su + etx, sv - ety, tr, tg, tb, ta, look.has_scroll);
+                        edge_straight(tr, tg, tb, ta, s20);
+                        sample_ltex(su - etx, sv, tr, tg, tb, ta, look.has_scroll);
+                        edge_straight(tr, tg, tb, ta, s01);
+                        sample_ltex(su + etx, sv, tr, tg, tb, ta, look.has_scroll);
+                        edge_straight(tr, tg, tb, ta, s21);
+                        sample_ltex(su - etx, sv + ety, tr, tg, tb, ta, look.has_scroll);
+                        edge_straight(tr, tg, tb, ta, s02);
+                        sample_ltex(su, sv + ety, tr, tg, tb, ta, look.has_scroll);
+                        edge_straight(tr, tg, tb, ta, s12);
+                        sample_ltex(su + etx, sv + ety, tr, tg, tb, ta, look.has_scroll);
+                        edge_straight(tr, tg, tb, ta, s22);
+                        edge_straight(pr, pg, pb, pa, alb);
+                        double grey_gx = 0.0, grey_gy = 0.0;
+                        for (int k = 0; k < 3; k++) {
+                            const double gx = s20[k] - s00[k] + 2.0 * (s21[k] - s01[k]) + s22[k] - s02[k];
+                            const double gy = s00[k] - s02[k] + 2.0 * (s10[k] - s12[k]) + s20[k] - s22[k];
+                            const double w = k == 0 ? 0.11 : (k == 1 ? 0.59 : 0.30);
+                            grey_gx += gx * w;
+                            grey_gy += gy * w;
+                        }
+                        const double eg = std::fabs(grey_gx) + std::fabs(grey_gy);
+                        const double ek =
+                            std::clamp((eg - look.post.edge_threshold) * look.post.edge_multiply, 0.0, 1.0);
+                        double eout[3];
+                        for (int k = 0; k < 3; k++) {
+                            const double comb = (look.post.edge_color2[k] +
+                                                 (look.post.edge_color1[k] - look.post.edge_color2[k]) * ek) *
+                                                look.post.edge_brightness;
+                            const double cc = std::clamp(comb, 0.0, 1.0);
+                            eout[k] =
+                                std::clamp(fb_apply_blending(look.post.edge_blend, alb[k], cc, look.post.edge_alpha),
+                                           0.0, 1.0);
+                        }
+                        pr = eout[0] * pa;
+                        pg = eout[1] * pa;
+                        pb = eout[2] * pa;
+                    }
                     /* M3.23 perspective: mask multiplies the premultiplied sample (rgb + a), like
                      * the GPU fbase *= pmask and stock gl_FragColor.a *= mask on straight alpha. */
                     pr *= persp_mask;
@@ -24611,6 +24788,50 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -410;
             }
         }
+        /* M3.32 stock edgedetection: 3x3 Sobel grey gradient -> threshold/multiply mix of the
+         * outline colours blended on the straight RGB (BLENDMODE 0 = mix, alpha unchanged).
+         * Fixture we-edgedetection: 64x36 clear 0.1 0.2 0.3, 16x16 bold block layer at (32,18)
+         * size 24x24 (dark bg rgb(24,56,88), yellow block x=2..13,y=2..13 rgb(232,208,48), inner
+         * dark detail block x=6..9,y=6..9 rgb(16,32,96)), alpha 1, brightness 1, outlinecolor
+         * "1 0 0", outlinecolorbg "1 1 1", detectthreshold 0.3, detectmultiply 1.5, size 1.0,
+         * BLENDMODE=0. Expected values derived with calc_edgedetection.js (independent node
+         * reference of edgedetection.vert/frag + CPU clamp-bilinear + premultiplied src-over):
+         * edge (22,18) R255 G0 B0, partial edge (24,10) R255 G177 B177, flat interior (26,18)
+         * R255 G255 B255, clear bg (8,8) R26 G51 B77. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-edgedetection";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "unsupported") != nullptr || strstr(diag, "ignored") != nullptr ||
+                    fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -414;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto inr = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -415;
+                }
+                if (!inr(at(22, 18, 0), 0, 9) || !inr(at(22, 18, 1), 0, 9) || !inr(at(22, 18, 2), 255, 9) ||
+                    !inr(at(24, 10, 0), 177, 9) || !inr(at(24, 10, 1), 177, 9) || !inr(at(24, 10, 2), 255, 9)) {
+                    fb_win_scene_close(fx);
+                    return -416;
+                }
+                if (!inr(at(26, 18, 0), 255, 9) || !inr(at(26, 18, 1), 255, 9) || !inr(at(26, 18, 2), 255, 9) ||
+                    !inr(at(8, 8, 0), 77, 4) || !inr(at(8, 8, 1), 51, 4) || !inr(at(8, 8, 2), 26, 4)) {
+                    fb_win_scene_close(fx);
+                    return -417;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -414;
+            }
+        }
         /* M3.29 SceneScript ES parity + robustness: else-if skip fix, nested member/index/compound
          * assignment, ++/-- on members/indices, no-update scripts accepted (init / applyUserProperties),
          * Array.isArray / Object.keys/values/assign / reduce/find/some/every/includes/unshift/sort/
@@ -24753,7 +24974,7 @@ const char kFbGpuVS[] =
     "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.pos, 0.0, 1.0); o.uv = i.uv; o.col = i.col; return o; }\n";
 
 const char kFbGpuPS[] =
-    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; float4 rrow0; float4 rrow1; float4 rrow2; float4 wflow0; float4 wflow1; float4 wflow2; float4 spin0; float4 spin1; float4 spin2; float4 crow0; float4 crow1; float4 crow2; float4 crow3; float4 crow4; float4 crow5; float4 crow6; float4 crow7; float4 crow8; float4 crow9; float4 vhs0; float4 vhs1; float4 vhs2; float4 vhs3; float4 irow0; float4 irow1; float4 pxrow0; float4 pxrow1; float4 pxrow2; float4 ckrow0; float4 ckrow1; float4 ckrow2; float4 fsrow0; float4 fsrow1; float4 rfrow0; float4 rfrow1; float4 rfrow2; float4 rfrow3; float4 rfrow4; float4 nrow0; float4 nrow1; float4 nrow2; float4 nrow3; float4 nrow4; float4 nrow5; float4 frrow0; float4 frrow1; float4 frrow2; float4 frrow3; float4 frrow4; float4 dpr0; float4 dpr1; float4 dpr2; };\n"
+    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; float4 rrow0; float4 rrow1; float4 rrow2; float4 wflow0; float4 wflow1; float4 wflow2; float4 spin0; float4 spin1; float4 spin2; float4 crow0; float4 crow1; float4 crow2; float4 crow3; float4 crow4; float4 crow5; float4 crow6; float4 crow7; float4 crow8; float4 crow9; float4 vhs0; float4 vhs1; float4 vhs2; float4 vhs3; float4 irow0; float4 irow1; float4 pxrow0; float4 pxrow1; float4 pxrow2; float4 ckrow0; float4 ckrow1; float4 ckrow2; float4 fsrow0; float4 fsrow1; float4 rfrow0; float4 rfrow1; float4 rfrow2; float4 rfrow3; float4 rfrow4; float4 nrow0; float4 nrow1; float4 nrow2; float4 nrow3; float4 nrow4; float4 nrow5; float4 frrow0; float4 frrow1; float4 frrow2; float4 frrow3; float4 frrow4; float4 dpr0; float4 dpr1; float4 dpr2; float4 erow0; float4 erow1; float4 erow2; float4 erow3; };\n"
     "Texture2D tex0 : register(t0);\n"
     "Texture2D tex1 : register(t1);\n"
     "Texture2D tex2 : register(t2);\n"
@@ -25031,6 +25252,37 @@ const char kFbGpuPS[] =
     "        wwuv += idisp;\n"
     "    }\n"
     "    float4 fbase = tex0.Sample(smp0, wwuv);\n"
+    "    // M3.32 stock edgedetection (edgedetection.vert/frag): 3x3 Sobel on the straight layer RGB around wwuv.\n"
+    "    // erow0=(on,blendmode,alpha,brightness), erow1=(outlinecolor.rgb,threshold),\n"
+    "    // erow2=(outlinecolorbg.rgb,multiply), erow3=(texel.x,texel.y,0,0). The 8 neighbour taps use smp0\n"
+    "    // (same clamp/wrap rule as the primary sample) and decode straight rgb=rgb/a (0 if a=0).\n"
+    "    if (erow0.x > 0.5) {\n"
+    "        float2 et = erow3.xy;\n"
+    "        float4 e00 = tex0.Sample(smp0, wwuv + float2(-et.x, -et.y));\n"
+    "        float4 e10 = tex0.Sample(smp0, wwuv + float2(0.0, -et.y));\n"
+    "        float4 e20 = tex0.Sample(smp0, wwuv + float2(et.x, -et.y));\n"
+    "        float4 e01 = tex0.Sample(smp0, wwuv + float2(-et.x, 0.0));\n"
+    "        float4 e21 = tex0.Sample(smp0, wwuv + float2(et.x, 0.0));\n"
+    "        float4 e02 = tex0.Sample(smp0, wwuv + float2(-et.x, et.y));\n"
+    "        float4 e12 = tex0.Sample(smp0, wwuv + float2(0.0, et.y));\n"
+    "        float4 e22 = tex0.Sample(smp0, wwuv + float2(et.x, et.y));\n"
+    "        float3 s00 = e00.a > 1e-6 ? e00.rgb / e00.a : float3(0.0, 0.0, 0.0);\n"
+    "        float3 s10 = e10.a > 1e-6 ? e10.rgb / e10.a : float3(0.0, 0.0, 0.0);\n"
+    "        float3 s20 = e20.a > 1e-6 ? e20.rgb / e20.a : float3(0.0, 0.0, 0.0);\n"
+    "        float3 s01 = e01.a > 1e-6 ? e01.rgb / e01.a : float3(0.0, 0.0, 0.0);\n"
+    "        float3 s21 = e21.a > 1e-6 ? e21.rgb / e21.a : float3(0.0, 0.0, 0.0);\n"
+    "        float3 s02 = e02.a > 1e-6 ? e02.rgb / e02.a : float3(0.0, 0.0, 0.0);\n"
+    "        float3 s12 = e12.a > 1e-6 ? e12.rgb / e12.a : float3(0.0, 0.0, 0.0);\n"
+    "        float3 s22 = e22.a > 1e-6 ? e22.rgb / e22.a : float3(0.0, 0.0, 0.0);\n"
+    "        float3 alg = fbase.a > 1e-6 ? fbase.rgb / fbase.a : float3(0.0, 0.0, 0.0);\n"
+    "        float3 egx = s20 - s00 + (s21 - s01) * 2.0 + s22 - s02;\n"
+    "        float3 egy = s00 - s02 + (s10 - s12) * 2.0 + s20 - s22;\n"
+    "        float eg = abs(dot(egx, float3(0.11, 0.59, 0.3))) + abs(dot(egy, float3(0.11, 0.59, 0.3)));\n"
+    "        float ek = clamp((eg - erow1.w) * erow2.w, 0.0, 1.0);\n"
+    "        float3 ecomb = lerp(erow2.rgb, erow1.rgb, ek) * erow0.w;\n"
+    "        float3 eout = saturate(fb_ab((int)(erow0.y + 0.5), saturate(alg), saturate(ecomb), erow0.z));\n"
+    "        fbase = float4(eout * fbase.a, fbase.a);\n"
+    "    }\n"
     "    fbase *= pmask * fmask;\n"
     "    if (irow0.x > 0.5 && irow0.w > 0.5 && irow1.x > 0.5) {\n"
     "        float im1 = tex13.Sample(smp13, i.uv + idisp).r;\n"
@@ -26070,7 +26322,7 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
         }
         {
             D3D11_BUFFER_DESC cbd = {};
-            cbd.ByteWidth = 1072; /* + iris (M3.22) + perspective (M3.23) + colorkey (M3.24) + fisheye (M3.25) + reflection (M3.26) + nitro (M3.28) + fire (M3.30) + depthparallax (M3.31) */
+            cbd.ByteWidth = 1136; /* + iris (M3.22) + perspective (M3.23) + colorkey (M3.24) + fisheye (M3.25) + reflection (M3.26) + nitro (M3.28) + fire (M3.30) + depthparallax (M3.31) + edgedetection (M3.32) */
             cbd.Usage = D3D11_USAGE_DYNAMIC;
             cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -26810,6 +27062,12 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
             bool point = true;
             LayerLook look;
             fb_layer_look(*scene, L, scene->anim_time, look);
+            if (look.post.edge_on) {
+                /* M3.32: g_Texture0Resolution.zw is the layer's screen pixel size (L.w*cover, L.h*cover);
+                 * computed here per output size so CPU and GPU agree. */
+                look.post.edge_tx = L.w > 1e-9 ? look.post.edge_size / (L.w * cover) : 0.0;
+                look.post.edge_ty = L.h > 1e-9 ? look.post.edge_size / (L.h * cover) : 0.0;
+            }
             double sp_u0 = 0.0, sp_v0 = 0.0, sp_ax = 1.0, sp_ay = 0.0, sp_bx = 0.0, sp_by = 1.0;
             if (L.kind == LayerKind::Image) {
                 const Texture *t = L.tex.get();
@@ -27048,7 +27306,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         auto set_color_cb = [&](const ColorXf &xf, const ColorPost &post) {
             D3D11_MAPPED_SUBRESOURCE cm = {};
             if (SUCCEEDED(ctx->Map(g->cb_color, 0, D3D11_MAP_WRITE_DISCARD, 0, &cm)) && cm.pData) {
-                const float rows[268] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
+                const float rows[284] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
                                         (float)xf.m[1][0], (float)xf.m[1][1], (float)xf.m[1][2], (float)xf.m[1][3],
                                         (float)xf.m[2][0], (float)xf.m[2][1], (float)xf.m[2][2], (float)xf.m[2][3],
                                         (float)post.vibrance, (float)post.posterize, (float)post.threshold,
@@ -27167,7 +27425,14 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                                         (float)post.dp_scale[1], (float)post.dp_sens,
                                         (float)post.dp_center, (float)post.dp_zoom, (float)post.dp_px,
                                         (float)post.dp_py, post.dp_mask_on ? 1.0f : 0.0f,
-                                        (float)post.dp_quality, post.dp_depth ? 1.0f : 0.0f, 0.0f};
+                                        (float)post.dp_quality, post.dp_depth ? 1.0f : 0.0f, 0.0f,
+                                        post.edge_on ? 1.0f : 0.0f, (float)post.edge_blend, (float)post.edge_alpha,
+                                        (float)post.edge_brightness,
+                                        (float)post.edge_color1[0], (float)post.edge_color1[1],
+                                        (float)post.edge_color1[2], (float)post.edge_threshold,
+                                        (float)post.edge_color2[0], (float)post.edge_color2[1],
+                                        (float)post.edge_color2[2], (float)post.edge_multiply,
+                                        (float)post.edge_tx, (float)post.edge_ty, 0.0f, 0.0f};
                 memcpy(cm.pData, rows, sizeof(rows));
                 ctx->Unmap(g->cb_color, 0);
             }
@@ -30934,6 +31199,79 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(drs);
                 fb_win_scene_close(drs);
+            }
+        }
+        /* M3.32: stock edgedetection effect GPU vs CPU at 256x144 (static), plus pixel spot checks
+         * (expected values from calc_edgedetection.js at 256x144 where cover = 4, so the kernel
+         * spans the same UV distance but a different pixel grid than CPU 64x36). */
+        if (result == 0) {
+            const char *edir = "tests/fixtures/we-edgedetection";
+            FbScene *eds = nullptr;
+            if (fb_win_scene_open((const uint8_t *)edir, strlen(edir), &eds, nullptr, 0) != 0 || !eds) {
+                result = -238;
+            } else {
+                if (fb_win_scene_gpu_prepare(eds, dev, ctx, nullptr, 0) != 0) {
+                    result = -238;
+                } else {
+                    fb_win_scene_set_time(eds, 0.0);
+                    if (fb_win_scene_gpu_draw(eds, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -239;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mEd = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mEd);
+                        if (FAILED(hr) || !mEd.pData) {
+                            result = -239;
+                        } else {
+                            if (fb_win_scene_compose(eds, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -239;
+                            } else {
+                                size_t badEd = 0;
+                                int mdEd = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mEd.pData), mEd.RowPitch,
+                                                    cpu.data(), W, H, &badEd, &mdEd)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-edgedetection: %zu/%d pixels exceed "
+                                            "tolerance (max diff %d)\n",
+                                            badEd, W * H, mdEd);
+                                    result = -240;
+                                } else {
+                                    const uint8_t *g = reinterpret_cast<const uint8_t *>(mEd.pData);
+                                    const uint8_t *c = cpu.data();
+                                    auto gp = [&](int x, int y, int ch) {
+                                        return (int)g[(size_t)y * mEd.RowPitch + (size_t)x * 4 + ch];
+                                    };
+                                    auto cp = [&](int x, int y, int ch) { return (int)c[((size_t)y * W + x) * 4 + ch]; };
+                                    auto okp = [&](int x, int y, int R, int G, int B) {
+                                        return std::abs(gp(x, y, 0) - R) <= 9 && std::abs(gp(x, y, 1) - G) <= 9 &&
+                                               std::abs(gp(x, y, 2) - B) <= 9 && std::abs(cp(x, y, 2) - R) <= 9 &&
+                                               std::abs(cp(x, y, 1) - G) <= 9 && std::abs(cp(x, y, 0) - B) <= 9;
+                                    };
+                                    /* GPU readback is RGBA, CPU compose is BGRA: (90,72) partial side edge
+                                     * R255 G169 B169, (100,33) partial top edge R255 G219 B219, (108,72)
+                                     * flat yellow R255 G255 B255, (128,72) flat inner R255 G255 B255,
+                                     * clear bg (32,32) R26 G51 B77. */
+                                    if (!okp(90, 72, 255, 169, 169) || !okp(100, 33, 255, 219, 219) ||
+                                        !okp(108, 72, 255, 255, 255) || !okp(128, 72, 255, 255, 255) ||
+                                        !okp(32, 32, 26, 51, 77)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest edgedetection pixel: (%d,%d,%d) (%d,%d,%d) (%d,%d,%d) "
+                                                "(%d,%d,%d) bg=(%d,%d,%d)\n",
+                                                gp(90, 72, 0), gp(90, 72, 1), gp(90, 72, 2),
+                                                gp(100, 33, 0), gp(100, 33, 1), gp(100, 33, 2),
+                                                gp(108, 72, 0), gp(108, 72, 1), gp(108, 72, 2),
+                                                gp(128, 72, 0), gp(128, 72, 1), gp(128, 72, 2),
+                                                gp(32, 32, 0), gp(32, 32, 1), gp(32, 32, 2));
+                                        result = -241;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(eds);
+                fb_win_scene_close(eds);
             }
         }
     } while (0);
