@@ -349,6 +349,15 @@ deferred (`docs/linux-status.md`).
   bits >=2 ignored (bit0 worldspace only); exact-texture snapshot layers capture the accumulated
   framebuffer and redraw it tinted/clipped on CPU+GPU; fixtures we-pflags (-321..-322,
   GPU -138..-141) and we-rtcompose (-323..-325, GPU -142..-145).
+- **M3.9 stock `pulse` effect (DONE, 0.71.0)**: EffectKind::Pulse + parameter/combo parsing;
+  per-frame factor k from sin/smoothstep(bounds)/amount/power; tintlow/tinthigh blend (modes
+  5/7/9/2/10 + lerp) and optional alpha on CPU (ColorPost) and GPU (cb_color prow rows, 112 B);
+  fixture we-pulse (-326..-328, GPU -146..-149).
+- **M3.10 stock `waterwaves` effect (DONE, 0.72.0)**: EffectKind::WaterWaves + parsing
+  (strength/speed/scale/exponent/direction, lowercase/capitalized/ui_ keys); signed sine UV
+  displacement along rotate((0,1), direction) with strength^2 amplitude on CPU raster_layer
+  (after scroll, before sampling) and GPU default PS (cb_color wrow0/wrow1 rows, 144 B);
+  fixture we-waterwaves (-329..-331, GPU -150..-153); perspective/dualwaves/mask/timeoffset ignored.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

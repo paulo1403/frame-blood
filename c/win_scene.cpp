@@ -2056,7 +2056,7 @@ struct LayerTween {
  * Built-in stock effect names recognised by path (effects/<kind>/effect.json) or by the
  * project-local effect definition/material text. Parameters are read from every pass's
  * constantshadervalues with the editor's ui_editor_properties_* uniforms. */
-enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22 };
+enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23 };
 
 constexpr double kBlurPxPerScale = 8.0;
 constexpr int kMaxBlurRadiusPx = 64;
@@ -2081,6 +2081,11 @@ struct ColorPost {
     double pulse_k = 0.0;
     double pulse_low[3] = {1.0, 1.0, 1.0};
     double pulse_high[3] = {1.0, 1.0, 1.0};
+    /* M3.10 stock waterwaves (single wave) */
+    bool ww_on = false;
+    double ww_dirx = 0.0, ww_diry = 1.0;
+    double ww_speed = 5.0, ww_scale = 200.0, ww_exponent = 1.0, ww_strength = 0.1;
+    double ww_time = 0.0;
 };
 
 struct ShaderFx;
@@ -2120,6 +2125,10 @@ struct LayerEffect {
     double pixel_x = 1.0, pixel_y = 1.0;   /* Pixelate: block size = round(scale * 8) pixels */
     /* M3.3a chromatic aberration */
     double chroma_strength = 0.0;          /* radial R/B shift factor (0..0.5 of pixel distance) */
+    /* M3.9 stock pulse (values) */
+    /* M3.10 stock waterwaves (single wave, perspective/dual/timeoffset/mask ignored) */
+    double ww_strength = 0.1, ww_speed = 5.0, ww_scale = 200.0, ww_exponent = 1.0;
+    double ww_direction = 0.0; /* radians */
     /* M3.9 pulse (stock pulse.frag approximation; noise texture term ignored in v1) */
     double pulse_amount = 1.0, pulse_speed = 3.0, pulse_phase = 0.0, pulse_power = 1.0;
     double pulse_bounds[2] = {0.0, 1.0};
@@ -7076,6 +7085,7 @@ static int fb_effect_kind_token(const std::string &text) {
     if (l.find("chromatic") != std::string::npos || l.find("aberration") != std::string::npos)
         return (int)EffectKind::ChromaticAberration;
     if (l.find("pulse") != std::string::npos) return (int)EffectKind::Pulse;
+    if (l.find("waterwave") != std::string::npos) return (int)EffectKind::WaterWaves;
     return -1;
 }
 
@@ -10527,6 +10537,33 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &tex
             /* noiseamount/noisespeed (stock noise texture term) ignored in v1. */
             break;
         }
+        case EffectKind::WaterWaves: {
+            /* M3.10 stock waterwaves: material keys are short lowercase (stock preview uses
+             * capitalized names); accept ui_editor_properties_* too. */
+            auto wnum = [&](const char *uik, const char *shortk, const char *capk, double fallback) {
+                const char *keys[3] = {uik, shortk, capk};
+                for (int pass = 0; pass < 2; pass++) {
+                    const Json *ps = pass == 0 ? inst_passes : def_passes;
+                    for (int k = 0; k < 3; k++) {
+                        double v = 0.0;
+                        if (fb_passes_const_num(ps, keys[k], v)) return v;
+                    }
+                }
+                return fallback;
+            };
+            const double str = std::clamp(wnum("ui_editor_properties_strength", "strength", "Strength", 0.1), 0.0, 1.0);
+            const double spd = std::clamp(wnum("ui_editor_properties_speed", "speed", "Speed", 5.0), 0.01, 50.0);
+            const double scl = std::clamp(wnum("ui_editor_properties_scale", "scale", "Scale", 200.0), 0.01, 1000.0);
+            const double expv = std::clamp(wnum("ui_editor_properties_exponent", "exponent", "Exponent", 1.0), 0.51, 4.0);
+            const double dir = wnum("ui_editor_properties_direction", "direction", "Direction", 0.0);
+            le.ww_strength = str;
+            le.ww_speed = spd;
+            le.ww_scale = scl;
+            le.ww_exponent = expv;
+            le.ww_direction = dir;
+            /* PERSPECTIVE/DUALWAVES combos, mask and timeoffset textures ignored in v1. */
+            break;
+        }
         case EffectKind::CustomShader: {
             /* M3.4a/c: project-local GLSL-subset post-effect passes chained (passes[].shader;
              * pass N>0 reads pass N-1 output as its primary sampler; passes[].textures maps
@@ -12979,6 +13016,7 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                 has_blur = true;
             if (ef.kind == EffectKind::Pulse && ef.pulse_amount > 1e-9 && ef.pulse_speed > 1e-9)
                 fx_playing = true;
+            if (ef.kind == EffectKind::WaterWaves && ef.ww_strength > 1e-9 && ef.ww_speed > 1e-9) fx_playing = true;
             auto animating = [](const Timeline &tl) { return tl.any() && !tl.paused; };
             if (animating(ef.anim_color) || animating(ef.anim_alpha) || animating(ef.anim_brightness) ||
                 animating(ef.anim_speed) || animating(ef.anim_repeat) || animating(ef.anim_blur) ||
@@ -13679,6 +13717,18 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
             lk.chroma_strength = std::clamp(ef.chroma_strength, 0.0, 0.5);
             break;
         }
+        case EffectKind::WaterWaves: {
+            const double rad = ef.ww_direction;
+            lk.post.ww_on = ef.ww_strength > 1e-9;
+            lk.post.ww_dirx = -std::sin(rad);
+            lk.post.ww_diry = std::cos(rad);
+            lk.post.ww_speed = ef.ww_speed;
+            lk.post.ww_scale = ef.ww_scale;
+            lk.post.ww_exponent = ef.ww_exponent;
+            lk.post.ww_strength = ef.ww_strength;
+            lk.post.ww_time = t;
+            break;
+        }
         case EffectKind::CustomShader: {
             for (const auto &fx : ef.shader_passes) {
                 if (!fx || !fx->valid) continue;
@@ -14199,6 +14249,19 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                         sv = sv * look.v_scale + look.v_add;
                         su -= std::floor(su);
                         sv -= std::floor(sv);
+                    }
+                    if (look.post.ww_on) {
+                        /* M3.10 stock waterwaves: displace the sampled UV by a signed sine wave
+                         * (same formula as the GPU PS, applied to the interpolated source UV). */
+                        const double dirx = look.post.ww_dirx, diry = look.post.ww_diry;
+                        const double dist = look.post.ww_time * look.post.ww_speed +
+                                            (su * dirx + sv * diry) * look.post.ww_scale;
+                        double val = std::sin(dist);
+                        const double sgn = val >= 0.0 ? 1.0 : -1.0;
+                        val = std::pow(std::fabs(val), look.post.ww_exponent);
+                        const double str = look.post.ww_strength * look.post.ww_strength;
+                        su += val * sgn * diry * str;
+                        sv += val * sgn * (-dirx) * str;
                     }
                     double pr, pg, pb, pa;
                     if (nearest) {
@@ -18597,6 +18660,53 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -326;
             }
         }
+        /* M3.10 stock waterwaves: sine UV displacement along direction (centre pixel on red ramp). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-waterwaves";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "unsupported") != nullptr || strstr(diag, "ignored") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -329;
+                }
+                if (!fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -329;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                /* t=0: sin~0 -> ramp baseline at layer centre (32,18); R is +2 in the BGRA buffer. */
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -329;
+                }
+                const int r0 = at(32, 18, 2);
+                if (r0 < 122 || r0 > 146 || at(32, 18, 1) > 6 || at(32, 18, 0) > 6 ||
+                    std::abs(at(8, 8, 2) - 26) > 4 || std::abs(at(8, 8, 1) - 51) > 4 ||
+                    std::abs(at(8, 8, 0) - 77) > 4) {
+                    fb_win_scene_close(fx);
+                    return -330;
+                }
+                /* t=pi/2: sin=1, strength^2=0.25 -> uv +0.25 in u -> red ~201 at centre. */
+                fb_win_scene_set_time(fx, 1.57079632679);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -331;
+                }
+                const int r1 = at(32, 18, 2);
+                if (r1 < 190 || r1 > 212 || at(32, 18, 1) > 6 || at(32, 18, 0) > 6 || r1 < r0 + 40) {
+                    fb_win_scene_close(fx);
+                    return -331;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -329;
+            }
+        }
         return 0;
     }
     return 0;
@@ -18664,12 +18774,22 @@ const char kFbGpuVS[] =
     "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.pos, 0.0, 1.0); o.uv = i.uv; o.col = i.col; return o; }\n";
 
 const char kFbGpuPS[] =
-    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; };\n"
+    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; };\n"
     "Texture2D tex0 : register(t0);\n"
     "SamplerState smp0 : register(s0);\n"
     "struct PSIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 col : COLOR0; };\n"
     "float4 main(PSIn i) : SV_Target {\n"
-    "    float4 o = tex0.Sample(smp0, i.uv) * i.col;\n"
+    "    float2 wwuv = i.uv;\n"
+"    if (wrow0.w > 0.5) {\n"
+"        float2 wwdir = float2(wrow0.x, wrow0.y);\n"
+"        float2 wwoff = float2(wwdir.y, -wwdir.x);\n"
+"        float wwdist = wrow0.z * wrow1.x + dot(wwuv, wwdir) * wrow1.y;\n"
+"        float wwval = sin(wwdist);\n"
+"        float wwsgn = wwval >= 0.0 ? 1.0 : -1.0;\n"
+"        wwval = pow(abs(wwval), wrow1.z);\n"
+"        wwuv += wwval * wwsgn * wwoff * (wrow1.w * wrow1.w);\n"
+"    }\n"
+"    float4 o = tex0.Sample(smp0, wwuv) * i.col;\n"
     "    float3 rgb = o.a > 1e-6 ? o.rgb / o.a : float3(0.0, 0.0, 0.0);\n"
     "    rgb = float3(dot(row0, float4(rgb, 1.0)), dot(row1, float4(rgb, 1.0)), dot(row2, float4(rgb, 1.0)));\n"
     "    float vib = cpad.x;\n"
@@ -19204,7 +19324,7 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
         }
         {
             D3D11_BUFFER_DESC cbd = {};
-            cbd.ByteWidth = 112; /* 16 color floats + 12 pulse floats (M3.9) */
+            cbd.ByteWidth = 144; /* 16 color + 12 pulse + 8 waterwaves floats (M3.10) */
             cbd.Usage = D3D11_USAGE_DYNAMIC;
             cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -20025,7 +20145,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         auto set_color_cb = [&](const ColorXf &xf, const ColorPost &post) {
             D3D11_MAPPED_SUBRESOURCE cm = {};
             if (SUCCEEDED(ctx->Map(g->cb_color, 0, D3D11_MAP_WRITE_DISCARD, 0, &cm)) && cm.pData) {
-                const float rows[28] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
+                const float rows[36] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
                                         (float)xf.m[1][0], (float)xf.m[1][1], (float)xf.m[1][2], (float)xf.m[1][3],
                                         (float)xf.m[2][0], (float)xf.m[2][1], (float)xf.m[2][2], (float)xf.m[2][3],
                                         (float)post.vibrance, (float)post.posterize, (float)post.threshold,
@@ -20034,7 +20154,11 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                                         (float)post.pulse_high[0], (float)post.pulse_high[1], (float)post.pulse_high[2],
                                         (float)post.pulse_k, (float)post.pulse_blend_mode,
                                         post.pulse_on && post.pulse_color ? 1.0f : 0.0f,
-                                        post.pulse_on && post.pulse_alpha ? 1.0f : 0.0f, 0.0f, 0.0f};
+                                        post.pulse_on && post.pulse_alpha ? 1.0f : 0.0f, 0.0f, 0.0f,
+                                        (float)post.ww_dirx, (float)post.ww_diry, (float)post.ww_time,
+                                        post.ww_on ? 1.0f : 0.0f,
+                                        (float)post.ww_speed, (float)post.ww_scale, (float)post.ww_exponent,
+                                        (float)post.ww_strength};
                 memcpy(cm.pData, rows, sizeof(rows));
                 ctx->Unmap(g->cb_color, 0);
             }
@@ -22007,6 +22131,64 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(pus);
                 fb_win_scene_close(pus);
+            }
+        }
+        /* M3.10: stock waterwaves effect GPU vs CPU at 256x144 (t=pi/2, full displacement). */
+        if (result == 0) {
+            const char *wwdir = "tests/fixtures/we-waterwaves";
+            FbScene *wws = nullptr;
+            if (fb_win_scene_open((const uint8_t *)wwdir, strlen(wwdir), &wws, nullptr, 0) != 0 || !wws) {
+                result = -150;
+            } else {
+                if (fb_win_scene_gpu_prepare(wws, dev, ctx, nullptr, 0) != 0) {
+                    result = -150;
+                } else {
+                    fb_win_scene_set_time(wws, 1.57079632679);
+                    if (fb_win_scene_gpu_draw(wws, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -151;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mW = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mW);
+                        if (FAILED(hr) || !mW.pData) {
+                            result = -151;
+                        } else {
+                            if (fb_win_scene_compose(wws, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -151;
+                            } else {
+                                size_t badW = 0;
+                                int mdW = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mW.pData), mW.RowPitch,
+                                                    cpu.data(), W, H, &badW, &mdW)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-waterwaves: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badW, W * H, mdW);
+                                    result = -152;
+                                } else {
+                                    /* layer centre world (32,18) -> px (128,72): displaced ramp red ~197. */
+                                    const uint8_t *gr =
+                                        reinterpret_cast<const uint8_t *>(mW.pData) + (size_t)72 * mW.RowPitch;
+                                    const uint8_t *crr = cpu.data() + (size_t)72 * (size_t)W * 4;
+                                    auto close_to = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                                    if (!close_to(gr[128 * 4 + 0], 197, 9) || !close_to(crr[128 * 4 + 2], 197, 9) ||
+                                        !(gr[128 * 4 + 1] <= 6) || !(gr[128 * 4 + 2] <= 6) ||
+                                        !close_to(gr[16 * 4 + 0], 26, 6) || !close_to(gr[16 * 4 + 2], 77, 6)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest waterwaves pixel: gpu=(%d,%d,%d) cpu=(%d,%d,%d) bg=(%d,%d,%d)\n",
+                                                gr[128 * 4 + 0], gr[128 * 4 + 1], gr[128 * 4 + 2], crr[128 * 4 + 2],
+                                                crr[128 * 4 + 1], crr[128 * 4 + 0], gr[16 * 4 + 0], gr[16 * 4 + 1],
+                                                gr[16 * 4 + 2]);
+                                        result = -153;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(wws);
+                fb_win_scene_close(wws);
             }
         }
     } while (0);
