@@ -364,6 +364,12 @@ deferred (`docs/linux-status.md`).
   per-pixel flow mask RG on CPU (fb_texel_raw) and GPU (aux SRV t1/s1 + srow0 cb row, 160 B);
   audio path approximated from 4-band audio; fixture we-shake (-332..-335, GPU -154..-157);
   corpus 309/309 open+compose, unsupported-effect scenes 221 (was 247).
+- **M3.12 stock `filmgrain` effect (DONE, 0.74.0)**: EffectKind::FilmGrain + parsing
+  (strength/exponent(power)/scale, BLENDMODE/GREYSCALE combos, noise texture passes[].textures[1]
+  default util/noise); two scrolling noise samples (.gbr second), greyscale (0.11/0.59/0.3),
+  saturate(n1*n2)^exponent then ApplyBlending subset on straight RGB: CPU in fb_xf_apply_d with
+  layer uv, GPU aux2 SRV t2/s2 + grow0/grow1 cb rows (192 B) + fb_ab/fb_sl helpers; fixture
+  we-filmgrain (-336..-339, GPU -158..-161); corpus unsupported-effect scenes 219.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

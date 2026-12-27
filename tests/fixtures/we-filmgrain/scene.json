@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "grained", "image": "models/gray.json", "origin": "32 18 0", "size": "24 24", "color": "1 1 1", "alpha": 1.0, "visible": true,
+      "effects": [ { "file": "effects/filmgrain/effect.json", "passes": [ { "combos": { "BLENDMODE": 12, "GREYSCALE": 1 }, "constantshadervalues": {
+        "strength": 2.0, "exponent": 0.5, "scale": 1.0
+      }, "textures": [null, "materials/noise.tex"] } ] } ] }
+  ]
+}
