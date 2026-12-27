@@ -14,6 +14,6 @@
       "visible": { "value": true, "script": "export function update(value) { return Math.floor(engine.runtime * 2) % 2 === 0; }" } },
     { "id": 4, "name": "loop", "solid": true, "origin": { "value": "12 12 0", "script": "export function update(value) { let x = 0; for (let i = 0; i < 4; i++) { x += 2; } if (x > 4) { x = x + engine.runtime * 4; } return [value[0] + x, value[1], 0]; }" }, "size": "2 2", "color": "1 1 1", "alpha": 1.0, "visible": true },
     { "id": 5, "name": "badscript", "solid": true, "origin": "40 12 0", "size": "2 2", "color": "1 0 1", "visible": true,
-      "alpha": { "value": 1.0, "script": "const nothing = 1;" } }
+      "alpha": { "value": 1.0, "script": "export function update(value) { return 1 @ 2; }" } }
   ]
 }

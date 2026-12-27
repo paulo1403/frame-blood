@@ -538,6 +538,36 @@ deferred (`docs/linux-status.md`).
   when noise bound and any speed nonzero. Fixture tools/make_nitro_fixture.ps1/we-nitro
   (-398..-401, GPU -222..-225); corpus 309/309, 0 fail, nitro diagnostics 9 -> 0, unsupported-
   effect scenes 85 -> 80.
+- **M3.29 SceneScript ES parity + script acceptance robustness (DONE, 0.91.0)**: interpreter in
+  c/win_scene.cpp. skip_stmt skips exactly one `if (c) stmt [else stmt]` (plus for/while/switch/
+  do/try/function statements): untaken else-if chains no longer swallow the next statement.
+  fb_js_extract_update no longer refuses scripts without update() (init/applyUserProperties/
+  cursor-only, other event handlers, comment-only): accepted with no diag, property keeps its base
+  value, lifecycle still runs; top-level params reject default/rest/destructuring with a clean diag.
+  LValTrace (root/root_builtin/root_value/segments) in JsInterp: postfix records variable/member/
+  index paths, binary/unary/call levels invalidate; assignment()/write_lval/write_from handle
+  member, index (o['k'], o[0]), nested (o.a.b, shared.o.n, arr[i].push write-back), compound ops
+  (= += -= *= /= %= **= <<= >>= >>>= &= |= ^=), prefix/postfix ++/-- on members/indices, chained
+  assignment, arr.length = n, and builtin values returned from calls
+  (thisLayer.getAnimationLayer(i).rate = x). Syntax: for...of (arrays/strings), do...while,
+  switch/case/default (===, fallthrough, break, nested), throw + try/catch(e)/finally via
+  Flow::FlThrow (same body only; across call boundaries or uncaught = script runtime error),
+  typeof, & | ^ ~ << >> >>> with JS ToInt32 semantics, ** (right assoc, tighter than * / %), ??,
+  template literals (Tpl token, ${expr} evaluated in the same JsInterp state, escapes, no nested
+  backticks), local function declarations bind a closure, exec_block skips the rest of a block on
+  non-normal flow so try/catch/finally detection stays correct. Stdlib: Math.random (xorshift64*
+  state on ScriptRuntime, reseeded from the scene clock at every fb_js_run_body start ->
+  deterministic per time t on CPU/GPU/selftests), Math.cbrt, variadic hypot, sign(NaN)=NaN,
+  LOG2E/LOG10E/SQRT1_2; Object.keys/values/assign (sorted map order), Array.isArray,
+  Number.isFinite/isInteger/isNaN, String()/Number()/Boolean()/parseInt/parseFloat/isNaN as
+  values, Infinity; array unshift/reduce/find/findIndex/some/every/includes/concat/sort/splice,
+  string repeat/padStart/padEnd/charCodeAt/lastIndexOf/includes. Reserved words class/delete/void/
+  instanceof/with/yield/extends/super fail cleanly. Deferred: class/this/prototype/user new, ?.,
+  ??=/&&=/||=, destructuring, spread/rest, nested default params, for...in, regex literals,
+  delete/void, Date, closure capture by reference. Fixture tools/make_es2_fixture.ps1/we-es2
+  (-402..-405, GPU -226..-229); we-script badscript now uses an `@` tokenizer error. Corpus
+  309/309 open+compose, 0 fail; script-ignored diags 11 -> 9, "no update()" 2 -> 0;
+  unsupported-effect scenes 80 (unchanged).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

@@ -2024,6 +2024,9 @@ struct ScriptRuntime {
     int next_timer_id = 1;
     /* M3.3k imported project JS modules (alias -> module instance). */
     std::map<std::string, std::shared_ptr<ScriptModuleInst>> modules;
+    /* M3.29 deterministic Math.random state (xorshift64*; reseeded from the scene clock at the start
+     * of every script body run in fb_js_run_body, so CPU/GPU/selftests agree at the same time t). */
+    uint64_t rng_state = 0x9E3779B97F4A7C15ull;
 };
 
 struct PropScript {
@@ -3153,10 +3156,19 @@ namespace {
  * numbers / strings / booleans / arrays, arithmetic, comparisons, logic, ternary,
  * assignments and ++/--, let/const/var, if/else, while, for, return/break/continue,
  * Math.* and engine.runtime/frametime. Unsupported JS fails the script at open (diag) or
- * at run time (property keeps its timeline/base value); there is no step-loop risk. */
+ * at run time (property keeps its timeline/base value); there is no step-loop risk.
+ * M3.29 additions: general lvalue traces (member / index / nested / compound assignment,
+ * ++/-- on members and indices, array length writes), for...of, do...while, switch/case/default,
+ * throw + try/catch/finally (same body; throws across call boundaries fail the run),
+ * typeof, bitwise/shifts, **, ??, template literals, local function declarations,
+ * deterministic Math.random, Object/Array/Number/String/Boolean helpers and more array/string
+ * methods. Scripts without update() (init / applyUserProperties / cursor / comment-only) are
+ * accepted. Still unsupported (runtime error, base value kept): class/this/delete/instanceof,
+ * optional chaining, destructuring, spread/rest, default params in nested functions, for...in,
+ * regex literals, Date, prototype. */
 
 struct JsTok {
-    enum Kind { Num, Str, Id, Sym, End } kind = End;
+    enum Kind { Num, Str, Id, Sym, Tpl, End } kind = End; /* M3.29: Tpl = template literal raw text */
     double num = 0.0;
     std::string s;
 };
@@ -3269,6 +3281,71 @@ static bool fb_js_tokenize(const std::string &src, std::vector<JsTok> &out, std:
             out.push_back(t);
             continue;
         }
+        if (c == 0x60) {
+            /* M3.29: template literal -> one Tpl token holding the raw text with ${expr} sections. */
+            i++;
+            std::string raw;
+            bool closed = false;
+            while (i < n) {
+                char ch = src[i];
+                if (ch == 0x60) {
+                    i++;
+                    closed = true;
+                    break;
+                }
+                if (ch == '\\' && i + 1 < n) {
+                    raw += ch;
+                    raw += src[i + 1];
+                    i += 2;
+                    continue;
+                }
+                if (ch == '$' && i + 1 < n && src[i + 1] == '{') {
+                    raw += "${";
+                    i += 2;
+                    int depth = 1;
+                    while (i < n && depth > 0) {
+                        char e = src[i];
+                        if (e == '\'' || e == '"') {
+                            char q = e;
+                            raw += e;
+                            i++;
+                            while (i < n) {
+                                char f = src[i];
+                                raw += f;
+                                i++;
+                                if (f == '\\' && i < n) {
+                                    raw += src[i];
+                                    i++;
+                                    continue;
+                                }
+                                if (f == q) break;
+                            }
+                            continue;
+                        }
+                        if (e == '{') depth++;
+                        else if (e == '}') depth--;
+                        raw += e;
+                        i++;
+                    }
+                    if (depth != 0) {
+                        err = "unterminated template expression";
+                        return false;
+                    }
+                    continue;
+                }
+                raw += ch;
+                i++;
+            }
+            if (!closed) {
+                err = "unterminated template literal";
+                return false;
+            }
+            JsTok t;
+            t.kind = JsTok::Tpl;
+            t.s = std::move(raw);
+            out.push_back(t);
+            continue;
+        }
         if (is_id0(c)) {
             size_t st = i++;
             while (i < n && is_idc((unsigned char)src[i])) i++;
@@ -3278,9 +3355,24 @@ static bool fb_js_tokenize(const std::string &src, std::vector<JsTok> &out, std:
             out.push_back(t);
             continue;
         }
-        static const char *three[] = {"===", "!==", nullptr};
-        static const char *two[] = {"==", "!=", "<=", ">=", "&&", "||", "++", "--", "+=", "-=", "*=", "/=", "%=", "=>", nullptr};
+        /* M3.29: bitwise / shift / ** / ?? operators (longest match first). */
+        static const char *four[] = {">>>=", nullptr};
+        static const char *three[] = {"===", "!==", ">>>", "<<=", ">>=", "**=", nullptr};
+        static const char *two[] = {"==", "!=", "<=", ">=", "&&", "||", "++", "--", "+=", "-=", "*=", "/=", "%=",
+                                    "=>", "**", "<<", ">>", "&=", "|=", "^=", "??", nullptr};
         bool matched = false;
+        for (int k = 0; four[k]; k++) {
+            if (src.compare(i, 4, four[k]) == 0) {
+                JsTok t;
+                t.kind = JsTok::Sym;
+                t.s = four[k];
+                out.push_back(t);
+                i += 4;
+                matched = true;
+                break;
+            }
+        }
+        if (matched) continue;
         for (int k = 0; three[k]; k++) {
             if (src.compare(i, 3, three[k]) == 0) {
                 JsTok t;
@@ -3305,7 +3397,7 @@ static bool fb_js_tokenize(const std::string &src, std::vector<JsTok> &out, std:
             }
         }
         if (matched) continue;
-        static const std::string singles = "+-*/%(){}[],.;?:<>!=";
+        static const std::string singles = "+-*/%(){}[],.;?:<>=!&|^~";
         if (singles.find((char)c) != std::string::npos) {
             JsTok t;
             t.kind = JsTok::Sym;
@@ -3384,9 +3476,20 @@ static bool fb_js_extract_update(const std::vector<JsTok> &all, ScriptProgram &o
             }
             j++;
             ScriptFn fn;
+            bool want_param = true;
             while (j < all.size() && all[j].kind != JsTok::End &&
                    !(all[j].kind == JsTok::Sym && all[j].s == ")")) {
-                if (all[j].kind == JsTok::Id) fn.params.push_back(all[j].s);
+                if (all[j].kind == JsTok::Id && want_param) {
+                    fn.params.push_back(all[j].s);
+                    want_param = false;
+                } else if (all[j].kind == JsTok::Sym && all[j].s == "," && !want_param) {
+                    want_param = true;
+                } else {
+                    /* M3.29: default / rest / destructured parameters are rejected at compile time instead of
+                     * being silently dropped (plain identifier parameters only). */
+                    err = "unsupported " + fname + " parameter syntax";
+                    return false;
+                }
                 j++;
             }
             if (j >= all.size() || all[j].kind == JsTok::End) {
@@ -3464,10 +3567,11 @@ static bool fb_js_extract_update(const std::vector<JsTok> &all, ScriptProgram &o
     e.kind = JsTok::End;
     top.push_back(e);
     out.top = std::move(top);
-    if (!have_any && require_handler) {
-        err = "no update() function";
-        return false;
-    }
+    /* M3.29: scripts without update() (init/applyUserProperties/cursor-only, other WE event
+     * handlers, top-level-only or comment-only scripts) are accepted like WE/QuickJS does;
+     * a property whose script has no update() simply keeps its base value. */
+    (void)have_any;
+    (void)require_handler;
     return true;
 }
 
@@ -3906,6 +4010,24 @@ struct JsInterp {
     int steps = 0;
     bool failed = false;
     std::string err;
+    ScriptValue throw_val;
+    /* M3.29: lvalue trace for variable / member / index / nested / compound assignment. */
+    struct LvSeg {
+        bool idx = false;
+        std::string key;
+        double i = 0.0;
+    };
+    struct LValTrace {
+        bool valid = false;
+        std::string root; /* root variable or builtin name */
+        bool root_builtin = false;
+        bool has_root_value = false;
+        ScriptValue root_value; /* value root, e.g. thisLayer.getAnimationLayer(0) */
+        std::vector<LvSeg> segs;
+    };
+    LValTrace last_lval;   /* trace of the last parsed postfix chain */
+    std::string prim_lval; /* primary(): lvalue root name, "" when the primary is not an lvalue */
+    bool prim_lval_builtin = false;
 
     const JsTok &cur() const { return (*toks)[std::min(pos, toks->size() - 1)]; }
     const JsTok &peek(size_t k = 1) const { return (*toks)[std::min(pos + k, toks->size() - 1)]; }
@@ -4006,6 +4128,129 @@ struct JsInterp {
         }
         return &vars[name];
     }
+    /* M3.29: JS ToInt32 for bitwise operators. */
+    static int32_t to_i32(double d) {
+        if (!std::isfinite(d) || d == 0.0) return 0;
+        double m = std::fmod(std::trunc(d), 4294967296.0);
+        if (m < 0.0) m += 4294967296.0;
+        return (int32_t)(uint32_t)m;
+    }
+    static const char *type_name(const ScriptValue &v) {
+        switch (v.type) {
+        case ScriptValue::Undef: return "undefined";
+        case ScriptValue::Num: return "number";
+        case ScriptValue::Bool: return "boolean";
+        case ScriptValue::Str: return "string";
+        case ScriptValue::Func: return "function";
+        default: return "object";
+        }
+    }
+    /* M3.29 deterministic Math.random: xorshift64* with a fixed seed per script runtime. */
+    double next_random() {
+        if (!rt) return 0.5;
+        uint64_t x = rt->rng_state ? rt->rng_state : 0x9E3779B97F4A7C15ull;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        rt->rng_state = x;
+        const uint64_t r = x * 0x2545F4914F6CDD1Dull;
+        return (double)(r >> 11) * (1.0 / 9007199254740992.0);
+    }
+    /* M3.29: write `val` through the remaining path segments of `tr` starting at container `cur`. */
+    bool write_from(ScriptValue cur, const LValTrace &tr, size_t k, const ScriptValue &val, ScriptValue &out) {
+        if (k >= tr.segs.size()) {
+            out = val;
+            return true;
+        }
+        const LvSeg &sg = tr.segs[k];
+        if (cur.type == ScriptValue::Obj && cur.obj) {
+            const std::string key = sg.idx ? to_str(ScriptValue::number(sg.i)) : sg.key;
+            ScriptValue child;
+            auto it = cur.obj->find(key);
+            if (it != cur.obj->end()) child = it->second;
+            ScriptValue newchild;
+            if (!write_from(child, tr, k + 1, val, newchild)) return false;
+            (*cur.obj)[key] = newchild;
+            out = cur;
+            return true;
+        }
+        if (cur.type == ScriptValue::Arr) {
+            if (!sg.idx && sg.key == "length") {
+                if (k + 1 != tr.segs.size()) return false;
+                const double dv = to_num(val);
+                if (std::isfinite(dv) && dv >= 0.0) cur.arr.resize((size_t)std::min(dv, 1000000.0));
+                out = cur;
+                return true;
+            }
+            size_t ai = 0;
+            if (sg.idx) {
+                if (!std::isfinite(sg.i) || sg.i < 0.0) {
+                    out = cur; /* negative / NaN index: ignored like a plain property write */
+                    return true;
+                }
+                if (sg.i > 1000000.0) return false;
+                ai = (size_t)sg.i;
+            } else if (sg.key == "x") {
+                ai = 0;
+            } else if (sg.key == "y") {
+                ai = 1;
+            } else if (sg.key == "z") {
+                ai = 2;
+            } else if (sg.key == "w") {
+                ai = 3;
+            } else {
+                return false;
+            }
+            if (cur.arr.size() <= ai) cur.arr.resize(ai + 1);
+            ScriptValue newchild;
+            if (!write_from(cur.arr[ai], tr, k + 1, val, newchild)) return false;
+            cur.arr[ai] = newchild;
+            out = cur;
+            return true;
+        }
+        if (cur.type == ScriptValue::Builtin) {
+            const std::string key = sg.idx ? to_str(ScriptValue::number(sg.i)) : sg.key;
+            if (cur.s == "shared") {
+                if (!ctx || !ctx->fb || !ctx->fb->shared_vars) {
+                    if (k + 1 == tr.segs.size()) fail("shared unavailable");
+                    return false;
+                }
+                auto &m = *ctx->fb->shared_vars;
+                auto it = m.find(key);
+                ScriptValue child = it == m.end() ? ScriptValue() : it->second;
+                ScriptValue newchild;
+                if (!write_from(child, tr, k + 1, val, newchild)) return false;
+                m[key] = newchild;
+                out = ScriptValue::builtin("shared");
+                return true;
+            }
+            if (k + 1 == tr.segs.size()) {
+                set_builtin_prop(cur, key, val);
+                out = val;
+                return !failed;
+            }
+            return false;
+        }
+        return false;
+    }
+    bool write_lval(const LValTrace &tr, const ScriptValue &val, ScriptValue &out) {
+        if (!tr.valid) return false;
+        if (tr.segs.empty()) {
+            if (tr.has_root_value || tr.root_builtin) return false;
+            *slot(tr.root) = val;
+            out = val;
+            return true;
+        }
+        ScriptValue root;
+        if (tr.has_root_value) root = tr.root_value;
+        else if (tr.root_builtin) root = ScriptValue::builtin(tr.root);
+        else root = get_var(tr.root);
+        ScriptValue newroot;
+        if (!write_from(root, tr, 0, val, newroot)) return false;
+        if (!tr.has_root_value && !tr.root_builtin) *slot(tr.root) = newroot;
+        out = val;
+        return true;
+    }
     ScriptValue binary(const std::string &op, const ScriptValue &a, const ScriptValue &b) {
         if (op == "+") {
             if (a.type == ScriptValue::Str || b.type == ScriptValue::Str)
@@ -4059,6 +4304,17 @@ struct JsInterp {
         if (op == "*") return ScriptValue::number(x * y);
         if (op == "/") return ScriptValue::number(x / y);
         if (op == "%") return ScriptValue::number(std::fmod(x, y));
+        if (op == "**") return ScriptValue::number(std::pow(x, y));
+        if (op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" || op == ">>>") {
+            const int32_t ia = to_i32(x), ib = to_i32(y);
+            if (op == "&") return ScriptValue::number((double)(ia & ib));
+            if (op == "|") return ScriptValue::number((double)(ia | ib));
+            if (op == "^") return ScriptValue::number((double)(ia ^ ib));
+            const uint32_t sh = (uint32_t)ib & 31u;
+            if (op == "<<") return ScriptValue::number((double)(int32_t)((uint32_t)ia << sh));
+            if (op == ">>") return ScriptValue::number((double)(ia >> sh));
+            return ScriptValue::number((double)((uint32_t)ia >> sh));
+        }
         return ScriptValue::number(std::nan(""));
     }
 
@@ -4089,10 +4345,13 @@ struct JsInterp {
     /* M3.3j: array and string methods (map/filter/forEach/push/pop/reverse/join/slice/
      * indexOf/split/trim/substring/substr/charAt/case/replace/startsWith/endsWith). */
     ScriptValue call_value_method(ScriptValue base, const std::string &prop, std::vector<ScriptValue> &args,
-                                  const std::string &lval, bool &handled) {
+                                  const LValTrace *lv, bool &handled) {
         handled = true;
         auto writeback = [&]() {
-            if (!lval.empty() && (vars.count(lval) || (globals && globals->count(lval)))) *slot(lval) = base;
+            if (lv && lv->valid) {
+                ScriptValue wr;
+                if (!write_lval(*lv, base, wr)) fail("invalid assignment target");
+            }
         };
         auto norm_slice = [](double dv, int n, int def) {
             if (!std::isfinite(dv)) return def;
@@ -4164,6 +4423,106 @@ struct JsInterp {
                 }
                 if (prop == "forEach") return ScriptValue();
                 return ScriptValue::array(std::move(out));
+            }
+            if (prop == "unshift") {
+                a.insert(a.begin(), args.begin(), args.end());
+                writeback();
+                return ScriptValue::number((double)a.size());
+            }
+            if (prop == "includes") {
+                if (args.empty()) return ScriptValue::boolean(false);
+                for (int i = 0; i < n; i++) {
+                    if (truthy(binary("===", a[(size_t)i], args[0]))) return ScriptValue::boolean(true);
+                    if (a[(size_t)i].type == ScriptValue::Num && args[0].type == ScriptValue::Num &&
+                        std::isnan(a[(size_t)i].num) && std::isnan(args[0].num))
+                        return ScriptValue::boolean(true);
+                }
+                return ScriptValue::boolean(false);
+            }
+            if (prop == "concat") {
+                std::vector<ScriptValue> out = a;
+                for (const ScriptValue &v : args) {
+                    if (v.type == ScriptValue::Arr) out.insert(out.end(), v.arr.begin(), v.arr.end());
+                    else out.push_back(v);
+                }
+                return ScriptValue::array(std::move(out));
+            }
+            if (prop == "reduce") {
+                if (args.empty() || args[0].type != ScriptValue::Func) {
+                    fail("reduce needs a callback function");
+                    return ScriptValue();
+                }
+                ScriptValue acc;
+                int start = 0;
+                if (args.size() > 1) {
+                    acc = args[1];
+                } else if (n == 0) {
+                    fail("reduce of empty array with no initial value");
+                    return ScriptValue();
+                } else {
+                    acc = a[0];
+                    start = 1;
+                }
+                for (int i = start; i < n && !failed; i++) {
+                    std::vector<ScriptValue> cargs = {acc, a[(size_t)i], ScriptValue::number((double)i)};
+                    acc = call_closure(args[0], cargs);
+                    if (failed) return ScriptValue();
+                }
+                return acc;
+            }
+            if (prop == "find" || prop == "findIndex" || prop == "some" || prop == "every") {
+                if (args.empty() || args[0].type != ScriptValue::Func) {
+                    fail(prop + " needs a callback function");
+                    return ScriptValue();
+                }
+                for (int i = 0; i < n && !failed; i++) {
+                    std::vector<ScriptValue> cargs = {a[(size_t)i], ScriptValue::number((double)i)};
+                    ScriptValue r = call_closure(args[0], cargs);
+                    if (failed) return ScriptValue();
+                    const bool t = truthy(r);
+                    if (prop == "find" && t) return a[(size_t)i];
+                    if (prop == "findIndex" && t) return ScriptValue::number((double)i);
+                    if (prop == "some" && t) return ScriptValue::boolean(true);
+                    if (prop == "every" && !t) return ScriptValue::boolean(false);
+                }
+                if (failed) return ScriptValue();
+                if (prop == "find") return ScriptValue();
+                if (prop == "findIndex") return ScriptValue::number(-1.0);
+                return ScriptValue::boolean(prop == "every");
+            }
+            if (prop == "sort") {
+                if (!args.empty() && args[0].type == ScriptValue::Func) {
+                    const ScriptValue cmp = args[0];
+                    std::stable_sort(a.begin(), a.end(), [&](const ScriptValue &x, const ScriptValue &y) {
+                        if (failed) return false;
+                        ScriptValue r = call_closure(cmp, {x, y});
+                        return !failed && to_num(r) < 0.0;
+                    });
+                } else {
+                    std::stable_sort(a.begin(), a.end(), [&](const ScriptValue &x, const ScriptValue &y) {
+                        return to_str(x) < to_str(y);
+                    });
+                }
+                if (failed) return ScriptValue();
+                writeback();
+                return base;
+            }
+            if (prop == "splice") {
+                if (args.empty()) return ScriptValue::array({});
+                const int st = norm_slice(to_num(args[0]), n, 0);
+                int del = n - st;
+                if (args.size() > 1) {
+                    const double dv = to_num(args[1]);
+                    del = std::isfinite(dv) ? std::clamp((int)dv, 0, n - st) : 0;
+                }
+                std::vector<ScriptValue> removed(a.begin() + st, a.begin() + st + del);
+                std::vector<ScriptValue> next;
+                next.insert(next.end(), a.begin(), a.begin() + st);
+                for (size_t k = 2; k < args.size(); k++) next.push_back(args[k]);
+                next.insert(next.end(), a.begin() + st + del, a.end());
+                base.arr = std::move(next);
+                writeback();
+                return ScriptValue::array(std::move(removed));
             }
             handled = false;
             return base;
@@ -4256,6 +4615,57 @@ struct JsInterp {
                 }
                 return ScriptValue::array(std::move(out));
             }
+            if (prop == "repeat") {
+                const double cv = args.empty() ? 0.0 : to_num(args[0]);
+                if (!std::isfinite(cv) || cv < 0.0 || cv > 100000.0) {
+                    fail("repeat count out of range");
+                    return ScriptValue::string("");
+                }
+                const int count = (int)cv;
+                if ((size_t)count * s.size() > ((size_t)1 << 20)) {
+                    fail("repeat result too large");
+                    return ScriptValue::string("");
+                }
+                std::string r;
+                r.reserve(s.size() * (size_t)count);
+                for (int k = 0; k < count; k++) r += s;
+                return ScriptValue::string(r);
+            }
+            if (prop == "padStart" || prop == "padEnd") {
+                const double lv = args.empty() ? 0.0 : to_num(args[0]);
+                const int target = std::isfinite(lv) ? (int)std::clamp(lv, 0.0, 1048576.0) : 0;
+                if (target <= n) return ScriptValue::string(s);
+                const std::string pad = args.size() > 1 ? to_str(args[1]) : std::string(" ");
+                if (pad.empty()) return ScriptValue::string(s);
+                const int need = target - n;
+                std::string fill;
+                fill.reserve((size_t)need);
+                while ((int)fill.size() < need) fill += pad;
+                fill.resize((size_t)need);
+                return ScriptValue::string(prop == "padStart" ? fill + s : s + fill);
+            }
+            if (prop == "charCodeAt") {
+                if (args.empty()) return ScriptValue::number(std::nan(""));
+                const double iv = to_num(args[0]);
+                if (!std::isfinite(iv)) return ScriptValue::number(std::nan(""));
+                const int i = (int)iv;
+                if (i < 0 || i >= n) return ScriptValue::number(std::nan(""));
+                return ScriptValue::number((double)(unsigned char)s[(size_t)i]);
+            }
+            if (prop == "lastIndexOf") {
+                const std::string sub = args.empty() ? std::string("") : to_str(args[0]);
+                int from = n;
+                if (args.size() > 1) {
+                    const double fv = to_num(args[1]);
+                    if (std::isfinite(fv)) from = std::clamp((int)fv, 0, n);
+                }
+                const size_t p = s.rfind(sub, (size_t)from);
+                return ScriptValue::number(p == std::string::npos ? -1.0 : (double)p);
+            }
+            if (prop == "includes") {
+                const std::string sub = args.empty() ? std::string("") : to_str(args[0]);
+                return ScriptValue::boolean(s.find(sub) != std::string::npos);
+            }
             handled = false;
             return base;
         }
@@ -4311,6 +4721,77 @@ struct JsInterp {
             }
             return false;
         };
+        if (obj == "Object") {
+            /* M3.29: Object.keys / Object.values / Object.assign (key order = sorted map order). */
+            if (fn == "keys" || fn == "values") {
+                std::vector<ScriptValue> out;
+                if (!args.empty() && args[0].type == ScriptValue::Obj && args[0].obj) {
+                    for (const auto &kv : *args[0].obj)
+                        out.push_back(fn == "keys" ? ScriptValue::string(kv.first) : kv.second);
+                } else if (!args.empty() && args[0].type == ScriptValue::Arr) {
+                    for (size_t i = 0; i < args[0].arr.size(); i++)
+                        out.push_back(fn == "keys" ? ScriptValue::string(std::to_string(i)) : args[0].arr[i]);
+                } else if (!args.empty() && args[0].type == ScriptValue::Str) {
+                    for (size_t i = 0; i < args[0].s.size(); i++)
+                        out.push_back(fn == "keys" ? ScriptValue::string(std::to_string(i))
+                                                   : ScriptValue::string(args[0].s.substr(i, 1)));
+                } else {
+                    fail("Object." + fn + " needs an object");
+                    return ScriptValue();
+                }
+                return ScriptValue::array(std::move(out));
+            }
+            if (fn == "assign") {
+                if (args.empty() || args[0].type != ScriptValue::Obj || !args[0].obj) {
+                    fail("Object.assign needs a target object");
+                    return ScriptValue();
+                }
+                for (size_t k = 1; k < args.size(); k++)
+                    if (args[k].type == ScriptValue::Obj && args[k].obj)
+                        for (const auto &kv : *args[k].obj) (*args[0].obj)[kv.first] = kv.second;
+                return args[0];
+            }
+            fail("unsupported Object." + fn);
+            return ScriptValue();
+        }
+        if (obj == "Array") {
+            if (fn == "isArray") return ScriptValue::boolean(!args.empty() && args[0].type == ScriptValue::Arr);
+            fail("unsupported Array." + fn);
+            return ScriptValue();
+        }
+        if (obj == "Number") {
+            /* M3.29: Number.isFinite / Number.isInteger / Number.isNaN (bare Number(x) handled in primary). */
+            if (fn == "isFinite")
+                return ScriptValue::boolean(!args.empty() && args[0].type == ScriptValue::Num && std::isfinite(args[0].num));
+            if (fn == "isInteger")
+                return ScriptValue::boolean(!args.empty() && args[0].type == ScriptValue::Num &&
+                                             std::isfinite(args[0].num) && std::floor(args[0].num) == args[0].num);
+            if (fn == "isNaN")
+                return ScriptValue::boolean(!args.empty() && args[0].type == ScriptValue::Num && std::isnan(args[0].num));
+            if (fn.empty()) return ScriptValue::number(args.empty() ? 0.0 : to_num(args[0]));
+            fail("unsupported Number." + fn);
+            return ScriptValue();
+        }
+        if (obj == "String") {
+            if (fn.empty()) return ScriptValue::string(args.empty() ? std::string("") : to_str(args[0]));
+            fail("unsupported String." + fn);
+            return ScriptValue();
+        }
+        if (obj == "Boolean") {
+            if (fn.empty()) return ScriptValue::boolean(!args.empty() && truthy(args[0]));
+            fail("unsupported Boolean." + fn);
+            return ScriptValue();
+        }
+        if (obj == "parseInt" || obj == "parseFloat" || obj == "isNaN") {
+            if (!fn.empty()) {
+                fail("unsupported " + obj + "." + fn);
+                return ScriptValue();
+            }
+            double v = args.empty() ? std::nan("") : to_num(args[0]);
+            if (obj == "parseInt" && std::isfinite(v)) v = std::trunc(v);
+            if (obj == "isNaN") return ScriptValue::boolean(std::isnan(v));
+            return ScriptValue::number(v);
+        }
         if (obj == "Vec2" || obj == "Vec3" || obj == "Vec4")
             return vec_object(obj == "Vec2" ? 2 : obj == "Vec3" ? 3 : 4, args);
         auto vec_rgb = [](double x, double y, double z) {
@@ -4414,7 +4895,9 @@ struct JsInterp {
             if (fn == "ceil") return ScriptValue::number(std::ceil(a));
             if (fn == "round") return ScriptValue::number(std::floor(a + 0.5));
             if (fn == "trunc") return ScriptValue::number(std::trunc(a));
-            if (fn == "sign") return ScriptValue::number(a > 0 ? 1.0 : (a < 0 ? -1.0 : 0.0));
+            if (fn == "sign") return ScriptValue::number(a > 0 ? 1.0 : (a < 0 ? -1.0 : (std::isnan(a) ? a : 0.0)));
+            if (fn == "cbrt") return ScriptValue::number(std::cbrt(a));
+            if (fn == "random") return ScriptValue::number(next_random());
             if (fn == "sqrt") return ScriptValue::number(std::sqrt(a));
             if (fn == "sin") return ScriptValue::number(std::sin(a));
             if (fn == "cos") return ScriptValue::number(std::cos(a));
@@ -4431,7 +4914,11 @@ struct JsInterp {
             if (fn == "log10") return ScriptValue::number(std::log10(a));
             if (fn == "atan2") return ScriptValue::number(std::atan2(a, arg(1)));
             if (fn == "pow") return ScriptValue::number(std::pow(a, arg(1)));
-            if (fn == "hypot") return ScriptValue::number(std::hypot(a, arg(1)));
+            if (fn == "hypot") {
+                double r = 0.0;
+                for (const ScriptValue &v : args) r = std::hypot(r, to_num(v));
+                return ScriptValue::number(r);
+            }
             if (fn == "min" || fn == "max") {
                 if (args.empty()) return ScriptValue::number(fn == "min" ? INFINITY : -INFINITY);
                 double r = to_num(args[0]);
@@ -4837,6 +5324,9 @@ struct JsInterp {
             if (prop == "LN10") return ScriptValue::number(2.30258509299404568402);
             if (prop == "SQRT2") return ScriptValue::number(1.41421356237309504880);
             if (prop == "TAU") return ScriptValue::number(6.28318530717958647692);
+            if (prop == "LOG2E") return ScriptValue::number(1.44269504088896340736);
+            if (prop == "LOG10E") return ScriptValue::number(0.43429448190325182765);
+            if (prop == "SQRT1_2") return ScriptValue::number(0.70710678118654752440);
             fail("unsupported Math." + prop);
             return ScriptValue();
         }
@@ -5129,8 +5619,80 @@ struct JsInterp {
         return finish_arrow(std::move(params), false);
     }
 
+    /* M3.29: template literal `text ${expr} text` evaluation (simple expressions only; no nested backticks). */
+    ScriptValue eval_template(const std::string &raw) {
+        std::string out;
+        size_t i = 0, n = raw.size();
+        while (i < n && !failed) {
+            const char ch = raw[i];
+            if (ch == '\\' && i + 1 < n) {
+                const char e = raw[i + 1];
+                i += 2;
+                switch (e) {
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                case '0': out.push_back('\0'); break;
+                default: out.push_back(e); break;
+                }
+                continue;
+            }
+            if (ch == '$' && i + 1 < n && raw[i + 1] == '{') {
+                size_t j = i + 2;
+                int depth = 1;
+                while (j < n && depth > 0) {
+                    const char e = raw[j];
+                    if (e == '\'' || e == '"') {
+                        const char q = e;
+                        j++;
+                        while (j < n) {
+                            const char f = raw[j++];
+                            if (f == '\\' && j < n) {
+                                j++;
+                                continue;
+                            }
+                            if (f == q) break;
+                        }
+                        continue;
+                    }
+                    if (e == '{') depth++;
+                    else if (e == '}') depth--;
+                    if (depth > 0) j++;
+                }
+                if (depth != 0) {
+                    fail("unterminated template expression");
+                    return ScriptValue::string(out);
+                }
+                const std::string inner = raw.substr(i + 2, j - (i + 2));
+                i = j + 1;
+                std::vector<JsTok> sub;
+                std::string serr;
+                if (!fb_js_tokenize(inner, sub, serr)) {
+                    fail("template: " + serr);
+                    return ScriptValue::string(out);
+                }
+                const std::vector<JsTok> *saved_toks = toks;
+                const size_t saved_pos = pos;
+                toks = &sub;
+                pos = 0;
+                ScriptValue v = expr();
+                if (!failed && cur().kind != JsTok::End) fail("bad template expression");
+                toks = saved_toks;
+                pos = saved_pos;
+                if (failed) return ScriptValue::string(out);
+                out += to_str(v);
+                continue;
+            }
+            out.push_back(ch);
+            i++;
+        }
+        return ScriptValue::string(out);
+    }
+
     ScriptValue primary() {
         tick();
+        prim_lval.clear();
+        prim_lval_builtin = false;
         if (failed) return ScriptValue();
         const JsTok &t = cur();
         if (t.kind == JsTok::Num) {
@@ -5139,9 +5701,18 @@ struct JsInterp {
             return ScriptValue::number(v);
         }
         if (t.kind == JsTok::Str) {
-            std::string s = t.s;
+            std::string sv = t.s;
             pos++;
-            return ScriptValue::string(s);
+            return ScriptValue::string(sv);
+        }
+        if (t.kind == JsTok::Tpl) {
+            /* M3.29: template literal token. */
+            const std::string raw = t.s;
+            pos++;
+            ScriptValue v = eval_template(raw);
+            prim_lval.clear();
+            prim_lval_builtin = false;
+            return v;
         }
         if (t.kind == JsTok::Id) {
             std::string name = t.s;
@@ -5160,7 +5731,10 @@ struct JsInterp {
                         return ScriptValue();
                     }
                     std::vector<ScriptValue> args = parse_args();
-                    return vec_object(cname == "Vec2" ? 2 : cname == "Vec3" ? 3 : 4, args);
+                    ScriptValue v = vec_object(cname == "Vec2" ? 2 : cname == "Vec3" ? 3 : 4, args);
+                    prim_lval.clear();
+                    prim_lval_builtin = false;
+                    return v;
                 }
                 fail("unsupported constructor new " + cname);
                 return ScriptValue();
@@ -5182,25 +5756,43 @@ struct JsInterp {
                     pos++;
                 }
                 expect_sym(")");
-                return finish_arrow(std::move(params), true);
+                ScriptValue v = finish_arrow(std::move(params), true);
+                prim_lval.clear();
+                prim_lval_builtin = false;
+                return v;
             }
             if (peek().kind == JsTok::Sym && peek().s == "=>") {
                 pos += 2;
-                return finish_arrow({name}, false);
+                ScriptValue v = finish_arrow({name}, false);
+                prim_lval.clear();
+                prim_lval_builtin = false;
+                return v;
+            }
+            if (name == "class" || name == "delete" || name == "void" || name == "instanceof" || name == "with" ||
+                name == "yield" || name == "extends" || name == "super") {
+                /* M3.29: unsupported reserved words fail cleanly instead of being read as undefined variables. */
+                fail("unsupported keyword '" + name + "'");
+                return ScriptValue();
             }
             if (name == "true" || name == "false") {
                 pos++;
                 return ScriptValue::boolean(name == "true");
             }
-            if (name == "null" || name == "undefined" || name == "NaN") {
+            if (name == "null" || name == "undefined" || name == "NaN" || name == "Infinity") {
                 pos++;
-                return name == "NaN" ? ScriptValue::number(std::nan("")) : ScriptValue();
+                if (name == "NaN") return ScriptValue::number(std::nan(""));
+                if (name == "Infinity") return ScriptValue::number(INFINITY);
+                return ScriptValue();
             }
             if (name == "Math" || name == "engine" || name == "WEMath" || name == "thisLayer" ||
                 name == "thisScene" || name == "userProperties" || name == "audio" || name == "input" ||
                 name == "console" || name == "shared" || name == "localStorage" || name == "Vec2" ||
-                name == "Vec3" || name == "Vec4" || name == "IEngineAnimationOptions" || name == "JSON") {
+                name == "Vec3" || name == "Vec4" || name == "IEngineAnimationOptions" || name == "JSON" ||
+                name == "Object" || name == "Array" || name == "Number" || name == "String" ||
+                name == "Boolean") {
                 pos++;
+                prim_lval = name;
+                prim_lval_builtin = true;
                 return ScriptValue::builtin(name);
             }
             if ((name == "parseFloat" || name == "Number" || name == "parseInt") && peek().kind == JsTok::Sym &&
@@ -5209,15 +5801,20 @@ struct JsInterp {
                 std::vector<ScriptValue> args = parse_args();
                 double v = args.empty() ? std::nan("") : to_num(args[0]);
                 if (name == "parseInt" && std::isfinite(v)) v = std::trunc(v);
+                prim_lval.clear();
+                prim_lval_builtin = false;
                 return ScriptValue::number(v);
             }
             if ((name == "isNaN") && peek().kind == JsTok::Sym && peek().s == "(") {
                 pos++;
                 std::vector<ScriptValue> args = parse_args();
                 double v = args.empty() ? std::nan("") : to_num(args[0]);
+                prim_lval.clear();
+                prim_lval_builtin = false;
                 return ScriptValue::boolean(std::isnan(v));
             }
             pos++;
+            prim_lval = name;
             return get_var(name);
         }
         if (is_sym("{")) {
@@ -5245,12 +5842,21 @@ struct JsInterp {
             } else {
                 pos++;
             }
+            prim_lval.clear();
+            prim_lval_builtin = false;
             return ScriptValue::object(std::move(m));
         }
-        if (arrow_ahead()) return parse_arrow_paren();
+        if (arrow_ahead()) {
+            ScriptValue v = parse_arrow_paren();
+            prim_lval.clear();
+            prim_lval_builtin = false;
+            return v;
+        }
         if (eat_sym("(")) {
             ScriptValue v = expr();
             expect_sym(")");
+            prim_lval.clear();
+            prim_lval_builtin = false;
             return v;
         }
         if (eat_sym("[")) {
@@ -5263,6 +5869,8 @@ struct JsInterp {
                     break;
                 }
             }
+            prim_lval.clear();
+            prim_lval_builtin = false;
             return ScriptValue::array(std::move(arr));
         }
         fail("unexpected token '" + (t.kind == JsTok::Sym || t.kind == JsTok::Id ? t.s : std::string("?")) + "'");
@@ -5270,102 +5878,129 @@ struct JsInterp {
     }
 
     ScriptValue postfix() {
-        if (cur().kind == JsTok::Id && peek().kind == JsTok::Sym && (peek().s == "++" || peek().s == "--")) {
-            std::string name = cur().s;
-            bool inc = peek().s == "++";
-            pos += 2;
-            double old = to_num(get_var(name));
-            *slot(name) = ScriptValue::number(old + (inc ? 1.0 : -1.0));
-            return ScriptValue::number(old);
-        }
-        std::string lval;
-        if (cur().kind == JsTok::Id) lval = cur().s;
         ScriptValue base = primary();
-        bool var_source = !lval.empty() && (vars.count(lval) != 0 || (globals && globals->count(lval) != 0));
+        LValTrace tr;
+        if (!prim_lval.empty() && !failed) {
+            tr.valid = true;
+            tr.root = prim_lval;
+            tr.root_builtin = prim_lval_builtin;
+        }
         while (!failed) {
             if (eat_sym(".")) {
                 if (cur().kind != JsTok::Id) {
                     fail("expected property name");
+                    tr.valid = false;
                     break;
                 }
                 std::string prop = cur().s;
                 pos++;
                 if (base.type == ScriptValue::Arr && prop == "length") {
                     base = ScriptValue::number((double)base.arr.size());
-                    var_source = false;
+                    if (tr.valid) tr.segs.push_back({false, "length", 0.0});
                     continue;
                 }
                 if (base.type == ScriptValue::Str && prop == "length") {
                     base = ScriptValue::number((double)base.s.size());
-                    var_source = false;
+                    tr.valid = false;
                     continue;
                 }
                 if (base.type == ScriptValue::Arr && (prop == "x" || prop == "y" || prop == "z" || prop == "w")) {
                     const size_t ai = prop == "x" ? 0 : prop == "y" ? 1 : prop == "z" ? 2 : 3;
                     base = ai < base.arr.size() ? base.arr[ai] : ScriptValue();
-                    var_source = false;
+                    if (tr.valid) tr.segs.push_back({false, prop, 0.0});
                     continue;
                 }
                 if (base.type == ScriptValue::Obj && base.obj) {
                     /* M3.3h: plain object / VecN member read (missing keys -> undefined). */
                     auto oit = base.obj->find(prop);
                     base = oit == base.obj->end() ? ScriptValue() : oit->second;
-                    var_source = false;
+                    if (tr.valid) tr.segs.push_back({false, prop, 0.0});
                     continue;
                 }
                 if ((base.type == ScriptValue::Arr || base.type == ScriptValue::Str) && is_sym("(")) {
-                    /* M3.3j: array/string method call (mutating methods write back to the variable). */
+                    /* M3.3j: array/string method call (mutating methods write back through the lvalue trace). */
                     std::vector<ScriptValue> args = parse_args();
                     bool handled = false;
-                    base = call_value_method(std::move(base), prop, args, var_source ? lval : std::string(), handled);
-                    var_source = false;
+                    base = call_value_method(std::move(base), prop, args, tr.valid ? &tr : nullptr, handled);
+                    tr.valid = false;
                     if (handled) continue;
                     fail("unsupported method '" + prop + "'");
                     break;
                 }
                 if (base.type != ScriptValue::Builtin) {
                     fail("property access on non-builtin ('." + prop + "')");
+                    tr.valid = false;
                     break;
                 }
                 if (is_sym("(")) {
                     std::vector<ScriptValue> args = parse_args();
-                    base = call_builtin(base.s, prop, args);
+                    const std::string bname = base.s;
+                    base = call_builtin(bname, prop, args);
+                    tr.valid = false;
+                    if (!failed && base.type == ScriptValue::Builtin) {
+                        /* M3.29: a builtin returned by a call (thisLayer.getAnimationLayer(i)) is writable. */
+                        tr = LValTrace{};
+                        tr.valid = true;
+                        tr.has_root_value = true;
+                        tr.root_value = base;
+                    }
                 } else {
                     base = get_builtin_prop(base.s, prop);
+                    if (tr.valid) tr.segs.push_back({false, prop, 0.0});
                 }
-                var_source = false;
             } else if (eat_sym("[")) {
                 ScriptValue idx = expr();
                 expect_sym("]");
-                double iv = to_num(idx);
+                const double iv = to_num(idx);
                 if (base.type == ScriptValue::Builtin && idx.type == ScriptValue::Str) {
-                    if (base.s == "userProperties") base = lookup_map(ctx ? ctx->user : nullptr, idx.s);
-                    else if (base.s == "changedProperties") base = lookup_map(ctx ? ctx->user : nullptr, idx.s);
+                    const std::string key = idx.s;
+                    if (base.s == "userProperties") base = lookup_map(ctx ? ctx->user : nullptr, key);
+                    else if (base.s == "changedProperties") base = lookup_map(ctx ? ctx->user : nullptr, key);
                     else if (base.s == "shared") {
                         if (ctx && ctx->fb && ctx->fb->shared_vars) {
-                            auto it = ctx->fb->shared_vars->find(idx.s);
+                            auto it = ctx->fb->shared_vars->find(key);
                             base = it == ctx->fb->shared_vars->end() ? ScriptValue() : it->second;
-                        } else
+                        } else {
                             base = ScriptValue();
-                    }
-                    else if (base.s == "thisLayer") base = lookup_map(ctx ? ctx->layer : nullptr, idx.s);
-                    else if (base.s == "thisScene") base = lookup_map(ctx ? ctx->scene : nullptr, idx.s);
+                        }
+                    } else if (base.s == "thisLayer") base = lookup_map(ctx ? ctx->layer : nullptr, key);
+                    else if (base.s == "thisScene") base = lookup_map(ctx ? ctx->scene : nullptr, key);
                     else if (base.s == "audio") {
-                        const std::string &k = idx.s;
-                        int ai = k == "bass" ? 0 : k == "mid" ? 1 : k == "treble" ? 2 : k == "level" ? 3 : -1;
+                        int ai = key == "bass" ? 0 : key == "mid" ? 1 : key == "treble" ? 2 : key == "level" ? 3 : -1;
                         base = ScriptValue::number((ai >= 0 && ctx && ctx->audio) ? (*ctx->audio)[(size_t)ai] : 0.0);
-                    } else base = ScriptValue();
+                        tr.valid = false;
+                    } else {
+                        base = ScriptValue();
+                        tr.valid = false;
+                    }
+                    if (tr.valid) tr.segs.push_back({false, key, 0.0});
                 } else if (base.type == ScriptValue::Arr && std::isfinite(iv)) {
                     int i = (int)iv;
                     base = (i >= 0 && i < (int)base.arr.size()) ? base.arr[(size_t)i] : ScriptValue();
+                    if (tr.valid) tr.segs.push_back({true, std::string(), iv});
+                } else if (base.type == ScriptValue::Arr && idx.type == ScriptValue::Str) {
+                    if (idx.s == "length") {
+                        base = ScriptValue::number((double)base.arr.size());
+                        if (tr.valid) tr.segs.push_back({false, "length", 0.0});
+                    } else {
+                        base = ScriptValue();
+                        tr.valid = false;
+                    }
                 } else if (base.type == ScriptValue::Str && std::isfinite(iv)) {
                     int i = (int)iv;
                     base = (i >= 0 && i < (int)base.s.size()) ? ScriptValue::string(base.s.substr((size_t)i, 1))
                                                               : ScriptValue();
+                    tr.valid = false;
+                } else if (base.type == ScriptValue::Obj && base.obj) {
+                    /* M3.29: object bracket access o['key'] / o[0]. */
+                    const std::string key = idx.type == ScriptValue::Str ? idx.s : to_str(idx);
+                    auto oit = base.obj->find(key);
+                    base = oit == base.obj->end() ? ScriptValue() : oit->second;
+                    if (tr.valid) tr.segs.push_back({false, key, 0.0});
                 } else {
                     base = ScriptValue();
+                    tr.valid = false;
                 }
-                var_source = false;
             } else if (is_sym("(")) {
                 if (base.type == ScriptValue::Func) {
                     /* M3.3d: call a closure value (e.g. timer callback variable). */
@@ -5392,14 +6027,38 @@ struct JsInterp {
                     /* M3.3h: Vec2(...)/Vec3(...)/Vec4(...) call form without `new`. */
                     std::vector<ScriptValue> args = parse_args();
                     base = call_builtin(base.s, "", args);
+                } else if (base.type == ScriptValue::Builtin &&
+                           (base.s == "String" || base.s == "Boolean" || base.s == "Number" ||
+                            base.s == "parseInt" || base.s == "parseFloat" || base.s == "isNaN")) {
+                    /* M3.29: coercion helpers String(x) / Boolean(x) / Number(x) (and parseInt/parseFloat/isNaN). */
+                    std::vector<ScriptValue> args = parse_args();
+                    base = call_builtin(base.s, std::string(), args);
                 } else {
                     fail("unsupported function call");
+                    tr.valid = false;
                     break;
                 }
+                tr.valid = false;
             } else {
                 break;
             }
         }
+        if (!failed && (is_sym("++") || is_sym("--"))) {
+            /* M3.29: postfix ++/-- on variables, members and indices. */
+            const bool inc = cur().s == "++";
+            pos++;
+            if (!tr.valid) {
+                fail("++/-- needs a variable");
+                last_lval = LValTrace{};
+                return base;
+            }
+            const double old = to_num(base);
+            ScriptValue wr;
+            if (!write_lval(tr, ScriptValue::number(old + (inc ? 1.0 : -1.0)), wr)) fail("++/-- needs a variable");
+            last_lval = LValTrace{};
+            return ScriptValue::number(old);
+        }
+        last_lval = tr;
         return base;
     }
 
@@ -5407,38 +6066,70 @@ struct JsInterp {
         tick();
         if (is_sym("!")) {
             pos++;
-            return ScriptValue::boolean(!truthy(unary()));
+            const ScriptValue v = unary();
+            last_lval.valid = false;
+            return ScriptValue::boolean(!truthy(v));
         }
         if (is_sym("-")) {
             pos++;
-            return ScriptValue::number(-to_num(unary()));
+            const ScriptValue v = unary();
+            last_lval.valid = false;
+            return ScriptValue::number(-to_num(v));
         }
         if (is_sym("+")) {
             pos++;
-            return ScriptValue::number(to_num(unary()));
+            const ScriptValue v = unary();
+            last_lval.valid = false;
+            return ScriptValue::number(to_num(v));
+        }
+        if (is_sym("~")) {
+            pos++;
+            const ScriptValue v = unary();
+            last_lval.valid = false;
+            return ScriptValue::number((double)(~to_i32(to_num(v))));
+        }
+        if (is_id("typeof")) {
+            pos++;
+            const ScriptValue v = unary();
+            last_lval.valid = false;
+            return ScriptValue::string(type_name(v));
         }
         if (is_sym("++") || is_sym("--")) {
-            bool inc = cur().s == "++";
+            const bool inc = cur().s == "++";
             pos++;
-            if (cur().kind == JsTok::Id) {
-                std::string name = cur().s;
-                pos++;
-                double v = to_num(get_var(name)) + (inc ? 1.0 : -1.0);
-                *slot(name) = ScriptValue::number(v);
-                return ScriptValue::number(v);
+            const ScriptValue old = postfix();
+            if (failed) return old;
+            if (!last_lval.valid) {
+                fail("++/-- needs a variable");
+                return old;
             }
-            fail("++/-- needs a variable");
-            return ScriptValue();
+            const double nv = to_num(old) + (inc ? 1.0 : -1.0);
+            ScriptValue wr;
+            if (!write_lval(last_lval, ScriptValue::number(nv), wr)) fail("++/-- needs a variable");
+            last_lval.valid = false;
+            return ScriptValue::number(nv);
         }
         return postfix();
     }
 
-    ScriptValue multiplicative() {
+    /* M3.29: ** (right-associative, binds tighter than * / %). */
+    ScriptValue power() {
         ScriptValue v = unary();
+        if (!failed && is_sym("**")) {
+            pos++;
+            const ScriptValue r = power();
+            last_lval.valid = false;
+            v = ScriptValue::number(std::pow(to_num(v), to_num(r)));
+        }
+        return v;
+    }
+    ScriptValue multiplicative() {
+        ScriptValue v = power();
         while (!failed && cur().kind == JsTok::Sym && (cur().s == "*" || cur().s == "/" || cur().s == "%")) {
             std::string op = cur().s;
             pos++;
-            ScriptValue r = unary();
+            ScriptValue r = power();
+            last_lval.valid = false;
             v = binary(op, v, r);
         }
         return v;
@@ -5449,17 +6140,31 @@ struct JsInterp {
             std::string op = cur().s;
             pos++;
             ScriptValue r = multiplicative();
+            last_lval.valid = false;
+            v = binary(op, v, r);
+        }
+        return v;
+    }
+    /* M3.29: << >> >>> shifts. */
+    ScriptValue shift() {
+        ScriptValue v = additive();
+        while (!failed && cur().kind == JsTok::Sym && (cur().s == "<<" || cur().s == ">>" || cur().s == ">>>")) {
+            std::string op = cur().s;
+            pos++;
+            ScriptValue r = additive();
+            last_lval.valid = false;
             v = binary(op, v, r);
         }
         return v;
     }
     ScriptValue relational() {
-        ScriptValue v = additive();
+        ScriptValue v = shift();
         while (!failed && cur().kind == JsTok::Sym &&
                (cur().s == "<" || cur().s == "<=" || cur().s == ">" || cur().s == ">=")) {
             std::string op = cur().s;
             pos++;
-            ScriptValue r = additive();
+            ScriptValue r = shift();
+            last_lval.valid = false;
             v = binary(op, v, r);
         }
         return v;
@@ -5471,15 +6176,48 @@ struct JsInterp {
             std::string op = cur().s;
             pos++;
             ScriptValue r = relational();
+            last_lval.valid = false;
             v = binary(op, v, r);
         }
         return v;
     }
-    ScriptValue logical_and() {
+    /* M3.29: bitwise & ^ | (JS precedence: equality < & < ^ < | < &&). */
+    ScriptValue bit_and() {
         ScriptValue v = equality();
-        while (!failed && is_sym("&&")) {
+        while (!failed && is_sym("&")) {
             pos++;
             ScriptValue r = equality();
+            last_lval.valid = false;
+            v = binary("&", v, r);
+        }
+        return v;
+    }
+    ScriptValue bit_xor() {
+        ScriptValue v = bit_and();
+        while (!failed && is_sym("^")) {
+            pos++;
+            ScriptValue r = bit_and();
+            last_lval.valid = false;
+            v = binary("^", v, r);
+        }
+        return v;
+    }
+    ScriptValue bit_or() {
+        ScriptValue v = bit_xor();
+        while (!failed && is_sym("|")) {
+            pos++;
+            ScriptValue r = bit_xor();
+            last_lval.valid = false;
+            v = binary("|", v, r);
+        }
+        return v;
+    }
+    ScriptValue logical_and() {
+        ScriptValue v = bit_or();
+        while (!failed && is_sym("&&")) {
+            pos++;
+            ScriptValue r = bit_or();
+            last_lval.valid = false;
             v = truthy(v) ? r : v;
         }
         return v;
@@ -5489,101 +6227,92 @@ struct JsInterp {
         while (!failed && is_sym("||")) {
             pos++;
             ScriptValue r = logical_and();
+            last_lval.valid = false;
             v = truthy(v) ? v : r;
         }
         return v;
     }
+    /* M3.29: ?? nullish coalescing (null / undefined -> Undef in this runtime). */
+    ScriptValue nullish() {
+        ScriptValue v = logical_or();
+        while (!failed && is_sym("??")) {
+            pos++;
+            ScriptValue r = logical_or();
+            last_lval.valid = false;
+            v = v.type == ScriptValue::Undef ? r : v;
+        }
+        return v;
+    }
     ScriptValue ternary() {
-        ScriptValue c = logical_or();
+        ScriptValue c = nullish();
         if (!failed && is_sym("?")) {
             pos++;
+            last_lval.valid = false;
             ScriptValue a = assignment();
             expect_sym(":");
             ScriptValue b = assignment();
+            last_lval.valid = false;
             return truthy(c) ? a : b;
         }
         return c;
     }
     ScriptValue assignment() {
         tick();
-        if (cur().kind == JsTok::Id && peek(1).kind == JsTok::Sym && peek(1).s == "." &&
-            peek(2).kind == JsTok::Id && peek(3).kind == JsTok::Sym &&
-            (peek(3).s == "=" || peek(3).s == "+=" || peek(3).s == "-=" || peek(3).s == "*=" || peek(3).s == "/=" ||
-             peek(3).s == "%=")) {
-            std::string objname = cur().s;
-            const std::string op = peek(3).s;
-            const bool compound = op != "=";
-            pos++; /* object variable */
-            pos++; /* . */
-            std::string prop = cur().s;
-            pos++; /* property name */
-            pos++; /* op */
-            ScriptValue rhs = assignment();
-            if (objname == "shared") {
-                /* M3.3f: shared.<prop> = value (and compound ops) writes the scene-shared map. */
-                if (!ctx || !ctx->fb || !ctx->fb->shared_vars) {
-                    fail("shared unavailable");
-                    return ScriptValue();
-                }
-                auto &m = *ctx->fb->shared_vars;
-                ScriptValue val = rhs;
-                if (compound) {
-                    auto it = m.find(prop);
-                    ScriptValue oldv = it == m.end() ? ScriptValue() : it->second;
-                    val = binary(op.substr(0, 1), oldv, rhs);
-                }
-                m[prop] = val;
-                return val;
+        ScriptValue v = ternary();
+        if (failed) return v;
+        if (cur().kind != JsTok::Sym) return v;
+        const std::string op = cur().s;
+        static const char *assign_ops[] = {"=",   "+=",   "-=",  "*=",   "/=",  "%=",  "**=", "<<=",
+                                           ">>=", ">>>=", "&=",  "|=",   "^=",  nullptr};
+        bool is_assign = false;
+        for (int k = 0; assign_ops[k]; k++)
+            if (op == assign_ops[k]) {
+                is_assign = true;
+                break;
             }
-            ScriptValue base = get_var(objname);
-            if (base.type == ScriptValue::Obj && base.obj) {
-                /* M3.3h: object member write (reference semantics via shared map). */
-                ScriptValue val = rhs;
-                if (compound) {
-                    auto oit = base.obj->find(prop);
-                    ScriptValue oldv = oit == base.obj->end() ? ScriptValue() : oit->second;
-                    val = binary(op.substr(0, 1), oldv, rhs);
-                }
-                (*base.obj)[prop] = val;
-                return val;
-            }
-            if (base.type == ScriptValue::Arr && (prop == "x" || prop == "y" || prop == "z" || prop == "w")) {
-                /* M3.3b: Vec-like array element assignment (value.x = ... on layer scripts). */
-                const size_t ai = prop == "x" ? 0 : prop == "y" ? 1 : prop == "z" ? 2 : 3;
-                if (base.arr.size() <= ai) base.arr.resize(ai + 1);
-                ScriptValue oldv = base.arr[ai];
-                base.arr[ai] = compound ? binary(op.substr(0, 1), oldv, rhs) : rhs;
-                *slot(objname) = base;
-                return base.arr[ai];
-            }
-            if (compound) {
-                fail("compound assignment on non-shared property");
-                return ScriptValue();
-            }
-            set_builtin_prop(base, prop, rhs);
-            return rhs;
+        if (!is_assign) return v;
+        const LValTrace lv = last_lval;
+        if (!lv.valid) {
+            fail("invalid assignment target");
+            return v;
         }
-        if (cur().kind == JsTok::Id && peek().kind == JsTok::Sym &&
-            (peek().s == "=" || peek().s == "+=" || peek().s == "-=" || peek().s == "*=" || peek().s == "/=" ||
-             peek().s == "%=")) {
-            std::string name = cur().s;
-            std::string op = peek().s;
-            pos += 2;
-            ScriptValue rhs = assignment();
-            if (op == "=") {
-                *slot(name) = rhs;
-                return rhs;
-            }
-            ScriptValue old = get_var(name);
-            ScriptValue out = binary(op.substr(0, 1), old, rhs);
-            *slot(name) = out;
-            return out;
+        pos++;
+        ScriptValue rhs = assignment();
+        if (failed) return rhs;
+        ScriptValue nv;
+        if (op == "=") {
+            nv = rhs;
+        } else {
+            nv = binary(op.substr(0, op.size() - 1), v, rhs);
         }
-        return ternary();
+        ScriptValue out;
+        if (!write_lval(lv, nv, out)) {
+            fail("invalid assignment target");
+            return nv;
+        }
+        last_lval.valid = false;
+        return out;
     }
     ScriptValue expr() { return assignment(); }
 
+    void skip_balanced_parens() {
+        if (!is_sym("(")) return;
+        int par = 0;
+        while (cur().kind != JsTok::End) {
+            if (is_sym("(")) par++;
+            else if (is_sym(")")) {
+                par--;
+                pos++;
+                if (par == 0) return;
+                continue;
+            }
+            pos++;
+        }
+    }
+
     void skip_stmt() {
+        if (cur().kind == JsTok::End) return;
+        if (eat_sym(";")) return;
         if (is_sym("{")) {
             int depth = 0;
             while (cur().kind != JsTok::End) {
@@ -5598,21 +6327,69 @@ struct JsInterp {
             }
             return;
         }
+        if (is_id("if")) {
+            /* M3.29: skip exactly one `if (c) stmt [else stmt]` statement (fixes untaken else-if chains
+             * swallowing the statement after them). */
+            pos++;
+            skip_balanced_parens();
+            skip_stmt();
+            if (is_id("else")) {
+                pos++;
+                skip_stmt();
+            }
+            return;
+        }
+        if (is_id("for") || is_id("while") || is_id("switch")) {
+            pos++;
+            skip_balanced_parens();
+            skip_stmt();
+            return;
+        }
+        if (is_id("do")) {
+            pos++;
+            skip_stmt();
+            if (is_id("while")) {
+                pos++;
+                skip_balanced_parens();
+            }
+            (void)eat_sym(";");
+            return;
+        }
+        if (is_id("try")) {
+            pos++;
+            skip_stmt();
+            if (is_id("catch")) {
+                pos++;
+                skip_balanced_parens();
+                skip_stmt();
+            }
+            if (is_id("finally")) {
+                pos++;
+                skip_stmt();
+            }
+            return;
+        }
+        if (is_id("function") && peek().kind == JsTok::Id) {
+            pos += 2;
+            skip_balanced_parens();
+            skip_stmt();
+            return;
+        }
         int par = 0, br = 0, brc = 0;
         while (cur().kind != JsTok::End) {
             if (cur().kind == JsTok::Sym) {
-                const std::string &s = cur().s;
-                if (s == "(") par++;
-                else if (s == ")") {
+                const std::string &sg = cur().s;
+                if (sg == "(") par++;
+                else if (sg == ")") {
                     if (par == 0) return;
                     par--;
-                } else if (s == "[") br++;
-                else if (s == "]") br--;
-                else if (s == "{") brc++;
-                else if (s == "}") {
+                } else if (sg == "[") br++;
+                else if (sg == "]") br--;
+                else if (sg == "{") brc++;
+                else if (sg == "}") {
                     if (brc == 0 && par == 0) return;
                     brc--;
-                } else if (s == ";" && par == 0 && br == 0 && brc == 0) {
+                } else if (sg == ";" && par == 0 && br == 0 && brc == 0) {
                     pos++;
                     return;
                 }
@@ -5644,14 +6421,31 @@ struct JsInterp {
         }
     }
 
-    enum Flow { FlNormal, FlBreak, FlContinue, FlReturn };
+    enum Flow { FlNormal, FlBreak, FlContinue, FlReturn, FlThrow };
 
     Flow exec_block(ScriptValue &ret, bool &closed) {
         closed = false;
         expect_sym("{");
         while (!failed && !is_sym("}") && cur().kind != JsTok::End) {
             Flow f = exec_stmt(ret);
-            if (f != FlNormal) return f;
+            if (f != FlNormal) {
+                /* M3.29: skip the rest of the block without executing it so pos ends after '}'. */
+                int depth = 1;
+                while (cur().kind != JsTok::End) {
+                    if (is_sym("{")) depth++;
+                    else if (is_sym("}")) {
+                        depth--;
+                        pos++;
+                        if (depth == 0) {
+                            closed = true;
+                            return f;
+                        }
+                        continue;
+                    }
+                    pos++;
+                }
+                return f;
+            }
         }
         if (failed) return FlNormal;
         if (eat_sym("}")) closed = true;
@@ -5672,6 +6466,30 @@ struct JsInterp {
             exec_decl();
             return FlNormal;
         }
+        if (is_id("function") && peek().kind == JsTok::Id) {
+            /* M3.29: local function declaration binds a closure in the current scope. */
+            pos++; /* function */
+            const std::string fname = cur().s;
+            pos++;
+            if (!eat_sym("(")) {
+                fail("expected '(' after function");
+                return FlNormal;
+            }
+            std::vector<std::string> params;
+            while (!failed && !is_sym(")")) {
+                if (cur().kind == JsTok::Id) params.push_back(cur().s);
+                else if (!is_sym(",")) {
+                    fail("bad function parameter");
+                    return FlNormal;
+                }
+                pos++;
+            }
+            expect_sym(")");
+            if (failed) return FlNormal;
+            ScriptValue fn = finish_arrow(std::move(params), true);
+            if (!failed) *slot(fname) = fn;
+            return FlNormal;
+        }
         if (is_id("return")) {
             pos++;
             if (eat_sym(";")) {
@@ -5685,6 +6503,14 @@ struct JsInterp {
             ret = expr();
             (void)eat_sym(";");
             return FlReturn;
+        }
+        if (is_id("throw")) {
+            /* M3.29: throw value (caught by try/catch; uncaught = script runtime error). */
+            pos++;
+            throw_val = expr();
+            (void)eat_sym(";");
+            if (failed) return FlNormal;
+            return FlThrow;
         }
         if (is_id("if")) {
             pos++;
@@ -5723,10 +6549,10 @@ struct JsInterp {
                 }
                 pos = cond_start;
                 ScriptValue c = expr();
-                if (!truthy(c)) break;
+                if (failed || !truthy(c)) break;
                 pos = body_start;
                 Flow f = exec_stmt(ret);
-                if (f == FlReturn) return f;
+                if (f == FlReturn || f == FlThrow) return f;
                 if (f == FlBreak) break;
             }
             if (failed) return FlNormal;
@@ -5734,9 +6560,83 @@ struct JsInterp {
             skip_stmt();
             return FlNormal;
         }
+        if (is_id("do")) {
+            /* M3.29: do { ... } while (cond); */
+            pos++;
+            const size_t body_start = pos;
+            int guard = 0;
+            bool exit = false;
+            while (!failed && !exit) {
+                if (++guard > 100000) {
+                    fail("loop limit");
+                    break;
+                }
+                pos = body_start;
+                Flow f = exec_stmt(ret);
+                if (f == FlReturn || f == FlThrow) return f;
+                if (f == FlBreak || f == FlContinue) {
+                    pos = body_start;
+                    skip_stmt();
+                }
+                if (!is_id("while")) {
+                    fail("expected 'while' after do body");
+                    return FlNormal;
+                }
+                pos++;
+                expect_sym("(");
+                ScriptValue c = expr();
+                expect_sym(")");
+                (void)eat_sym(";");
+                if (failed) break;
+                exit = (f == FlBreak) || !truthy(c);
+            }
+            return FlNormal;
+        }
         if (is_id("for")) {
             pos++;
             expect_sym("(");
+            if (failed) return FlNormal;
+            {
+                /* M3.29: for (let x of iterable) { ... } over arrays and strings. */
+                size_t scan = pos;
+                if (scan < toks->size() && (*toks)[scan].kind == JsTok::Id &&
+                    ((*toks)[scan].s == "let" || (*toks)[scan].s == "const" || (*toks)[scan].s == "var"))
+                    scan++;
+                if (scan + 1 < toks->size() && (*toks)[scan].kind == JsTok::Id &&
+                    (*toks)[scan + 1].kind == JsTok::Id && (*toks)[scan + 1].s == "of") {
+                    const std::string vname = (*toks)[scan].s;
+                    pos = scan + 2;
+                    ScriptValue iterable = expr();
+                    expect_sym(")");
+                    if (failed) return FlNormal;
+                    std::vector<ScriptValue> items;
+                    if (iterable.type == ScriptValue::Arr) {
+                        items = iterable.arr;
+                    } else if (iterable.type == ScriptValue::Str) {
+                        for (char ch : iterable.s) items.push_back(ScriptValue::string(std::string(1, ch)));
+                    } else {
+                        fail("for...of needs an array or string");
+                        return FlNormal;
+                    }
+                    const size_t body_start = pos;
+                    int guard = 0;
+                    for (size_t ii = 0; ii < items.size() && !failed; ii++) {
+                        if (++guard > 100000) {
+                            fail("loop limit");
+                            break;
+                        }
+                        *slot(vname) = items[ii];
+                        pos = body_start;
+                        Flow f = exec_stmt(ret);
+                        if (f == FlReturn || f == FlThrow) return f;
+                        if (f == FlBreak) break;
+                    }
+                    if (failed) return FlNormal;
+                    pos = body_start;
+                    skip_stmt();
+                    return FlNormal;
+                }
+            }
             if (is_sym(";")) {
                 pos++;
             } else if (is_id("let") || is_id("const") || is_id("var")) {
@@ -5779,12 +6679,12 @@ struct JsInterp {
                 if (!empty_cond) {
                     pos = cond_start;
                     ScriptValue c = expr();
-                    ok = truthy(c);
+                    ok = !failed && truthy(c);
                 }
                 if (!ok) break;
                 pos = body_start;
                 Flow f = exec_stmt(ret);
-                if (f == FlReturn) return f;
+                if (f == FlReturn || f == FlThrow) return f;
                 if (f == FlBreak) break;
                 if (has_step) {
                     pos = step_start;
@@ -5795,6 +6695,134 @@ struct JsInterp {
             pos = body_start;
             skip_stmt();
             return FlNormal;
+        }
+        if (is_id("switch")) {
+            /* M3.29: switch (disc) { case label: ... default: ... } with fallthrough and break. */
+            pos++;
+            expect_sym("(");
+            ScriptValue disc = expr();
+            expect_sym(")");
+            if (failed) return FlNormal;
+            if (!expect_sym("{")) return FlNormal;
+            struct Clause {
+                bool is_def = false;
+                ScriptValue label;
+                size_t label_pos = 0;
+                size_t start = 0;
+            };
+            std::vector<Clause> clauses;
+            int depth = 0;
+            while (!failed && cur().kind != JsTok::End) {
+                tick();
+                if (is_sym("}")) {
+                    if (depth == 0) break;
+                    depth--;
+                    pos++;
+                    continue;
+                }
+                if (is_sym("{")) {
+                    depth++;
+                    pos++;
+                    continue;
+                }
+                if (depth == 0 && is_id("case")) {
+                    const size_t lp = pos;
+                    pos++;
+                    ScriptValue lv = expr();
+                    if (failed) return FlNormal;
+                    if (!expect_sym(":")) return FlNormal;
+                    Clause cl;
+                    cl.is_def = false;
+                    cl.label = lv;
+                    cl.label_pos = lp;
+                    cl.start = pos;
+                    clauses.push_back(cl);
+                    continue;
+                }
+                if (depth == 0 && is_id("default") && peek().kind == JsTok::Sym && peek().s == ":") {
+                    const size_t lp = pos;
+                    pos += 2;
+                    Clause cl;
+                    cl.is_def = true;
+                    cl.label_pos = lp;
+                    cl.start = pos;
+                    clauses.push_back(cl);
+                    continue;
+                }
+                pos++;
+            }
+            if (failed) return FlNormal;
+            if (cur().kind == JsTok::End) {
+                fail("unterminated switch");
+                return FlNormal;
+            }
+            const size_t end_pos = pos; /* at the closing '}' */
+            int start = -1;
+            for (int i = 0; i < (int)clauses.size() && start < 0; i++)
+                if (!clauses[i].is_def && truthy(binary("===", disc, clauses[i].label))) start = i;
+            if (start < 0)
+                for (int i = 0; i < (int)clauses.size(); i++)
+                    if (clauses[i].is_def) {
+                        start = i;
+                        break;
+                    }
+            bool brk = false;
+            if (start >= 0) {
+                for (int i = start; i < (int)clauses.size() && !failed && !brk; i++) {
+                    const size_t limit = (i + 1 < (int)clauses.size()) ? clauses[(size_t)i + 1].label_pos : end_pos;
+                    pos = clauses[(size_t)i].start;
+                    while (!failed && pos < limit && cur().kind != JsTok::End) {
+                        Flow f = exec_stmt(ret);
+                        if (f == FlReturn || f == FlThrow || f == FlContinue) return f;
+                        if (f == FlBreak) {
+                            brk = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (failed) return FlNormal;
+            pos = end_pos + 1;
+            return FlNormal;
+        }
+        if (is_id("try")) {
+            /* M3.29: try / catch(e) / finally; catch handles thrown values (throw), not runtime errors. */
+            pos++;
+            bool closed = false;
+            Flow f = exec_block(ret, closed);
+            if (failed) return FlNormal;
+            if (is_id("catch")) {
+                if (f == FlThrow) {
+                    pos++;
+                    std::string pname = "e";
+                    if (eat_sym("(")) {
+                        if (cur().kind != JsTok::Id) {
+                            fail("expected catch variable");
+                            return FlNormal;
+                        }
+                        pname = cur().s;
+                        pos++;
+                        expect_sym(")");
+                    }
+                    *slot(pname) = throw_val;
+                    throw_val = ScriptValue();
+                    bool c2 = false;
+                    f = exec_block(ret, c2);
+                } else {
+                    pos++;
+                    skip_balanced_parens();
+                    skip_stmt();
+                }
+                if (failed) return FlNormal;
+            }
+            if (is_id("finally")) {
+                pos++;
+                bool c3 = false;
+                Flow ff = exec_block(ret, c3);
+                if (failed) return FlNormal;
+                if (ff != FlNormal) return ff;
+            }
+            return f;
         }
         if (is_id("break")) {
             pos++;
@@ -5833,11 +6861,15 @@ static bool fb_js_invoke(const JsClosure &cl, const std::vector<ScriptValue> &ar
         while (!in.failed && in.cur().kind != JsTok::End) {
             flow = in.exec_stmt(ret);
             if (flow == JsInterp::FlReturn) break;
-            if (flow == JsInterp::FlBreak || flow == JsInterp::FlContinue) break;
+            if (flow == JsInterp::FlBreak || flow == JsInterp::FlContinue || flow == JsInterp::FlThrow) break;
         }
     }
     if (in.failed) {
         err = in.err;
+        return false;
+    }
+    if (flow == JsInterp::FlThrow) {
+        err = "uncaught exception: " + in.to_str(in.throw_val);
         return false;
     }
     if (flow == JsInterp::FlBreak || flow == JsInterp::FlContinue) {
@@ -5876,14 +6908,29 @@ static bool fb_js_run_body(const PropScript &ps, const std::vector<JsTok> &toks,
     in.globals = &ps.rt->globals;
     in.module_scope = module_scope;
     in.vars = std::move(seed);
+    /* M3.29: Math.random is deterministic per (scene time, body invocation): every top-level / init /
+     * applyUserProperties / update body restarts the xorshift64* sequence from a fixed seed mixed with
+     * the scene clock, so CPU, GPU and selftests agree at the same time t. Calls inside the body
+     * (callbacks, module functions) keep advancing the same sequence. */
+    {
+        uint64_t bits = 0;
+        std::memcpy(&bits, &now, sizeof(bits));
+        const uint64_t rs = 0x9E3779B97F4A7C15ull ^ (bits * 0xBF58476D1CE4E5B9ull);
+        ps.rt->rng_state = rs ? rs : 0x9E3779B97F4A7C15ull;
+    }
     JsInterp::Flow flow = JsInterp::FlNormal;
     while (!in.failed && in.cur().kind != JsTok::End) {
         flow = in.exec_stmt(ret);
         if (flow == JsInterp::FlReturn) break;
-        if (flow == JsInterp::FlBreak || flow == JsInterp::FlContinue) break;
+        if (flow == JsInterp::FlBreak || flow == JsInterp::FlContinue || flow == JsInterp::FlThrow) break;
     }
     if (in.failed) {
         if (std::getenv("FB_SCRIPT_DEBUG")) std::fprintf(stderr, "script error: %s\n", in.err.c_str());
+        return false;
+    }
+    if (flow == JsInterp::FlThrow) {
+        if (std::getenv("FB_SCRIPT_DEBUG"))
+            std::fprintf(stderr, "script error: uncaught exception: %s\n", in.to_str(in.throw_val).c_str());
         return false;
     }
     if (flow == JsInterp::FlBreak || flow == JsInterp::FlContinue) return false;
@@ -5933,12 +6980,20 @@ static bool fb_module_run(const std::shared_ptr<ScriptModuleInst> &inst, double 
     in.globals = &mrt.globals;
     in.module_scope = true;
     ScriptValue ret;
+    JsInterp::Flow flow = JsInterp::FlNormal;
     while (!in.failed && in.cur().kind != JsTok::End) {
-        JsInterp::Flow flow = in.exec_stmt(ret);
-        if (flow == JsInterp::FlReturn || flow == JsInterp::FlBreak || flow == JsInterp::FlContinue) break;
+        flow = in.exec_stmt(ret);
+        if (flow == JsInterp::FlReturn || flow == JsInterp::FlBreak || flow == JsInterp::FlContinue ||
+            flow == JsInterp::FlThrow)
+            break;
     }
     if (in.failed) {
         if (std::getenv("FB_SCRIPT_DEBUG")) std::fprintf(stderr, "script error: %s\n", in.err.c_str());
+        return false;
+    }
+    if (flow == JsInterp::FlThrow) {
+        if (std::getenv("FB_SCRIPT_DEBUG"))
+            std::fprintf(stderr, "script error: uncaught exception: %s\n", in.to_str(in.throw_val).c_str());
         return false;
     }
     return true;
@@ -22926,6 +23981,70 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -398;
             }
         }
+        /* M3.29 SceneScript ES parity + robustness: else-if skip fix, nested member/index/compound
+         * assignment, ++/-- on members/indices, no-update scripts accepted (init / applyUserProperties),
+         * Array.isArray / Object.keys/values/assign / reduce/find/some/every/includes/unshift/sort/
+         * concat/splice, string repeat/padStart/padEnd/charCodeAt/lastIndexOf/includes, for...of,
+         * do...while, switch/fallthrough, typeof, bitwise/shifts, **, ??, template literal,
+         * throw/try/catch/finally, local function declarations, deterministic Math.random.
+         * Fixture we-es2 (64x36 clear 0.1 0.2 0.3; 4x4 solid layers; world y=9 renders at pixel y=27):
+         *   flow      world (10, 9) -> px (10,27): R255 G191 B255
+         *   stdlib    world (30, 9) -> px (30,27): R255 G199 B191
+         *   strings   world (50, 9) -> px (50,27): R156 G191 B239
+         *   syntax    world (10,18) -> px (10,18): R255 G157 B242
+         *   random    world (30,18) -> px (30,18): t=0 R13 G84 B64, t=1.0 R11 G4 B64 (xorshift64* seeded from t)
+         *   inits     world (10,27) -> px (10, 9): base colour R128 G64 B191 (no update; init sets shared.es2init)
+         *   applyonly world (30,27) -> px (30, 9): base colour R51 G204 B102 (no update; apply sets shared.es2apply)
+         *   initread  world (50,18) -> px (50,18): R153 G102 B51 (reads shared from the two no-update scripts)
+         * Expected values from calc_es2.js (independent node oracle). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-es2";
+            char diag[4096];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "ignored") != nullptr || strstr(diag, "unsupported") != nullptr ||
+                    strstr(diag, "no update()") != nullptr || !fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -402;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                    return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                           std::abs(at(x, y, 0) - B) <= tol;
+                };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -403;
+                }
+                if (!near3(10, 27, 255, 191, 255, 6) || !near3(30, 27, 255, 199, 191, 6) ||
+                    !near3(50, 27, 156, 191, 239, 6) || !near3(10, 18, 255, 157, 242, 6) ||
+                    !near3(30, 18, 13, 84, 64, 6) || !near3(50, 18, 153, 102, 51, 6) ||
+                    !near3(10, 9, 128, 64, 191, 6) || !near3(30, 9, 51, 204, 102, 6) ||
+                    !near3(2, 2, 26, 51, 77, 5)) {
+                    fb_win_scene_close(fx);
+                    return -404;
+                }
+                /* t=1.0: the Math.random sequence is reseeded from the scene clock (R11 G4 B64); the
+                 * other layers are time independent; the clear background stays. */
+                fb_win_scene_set_time(fx, 1.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -405;
+                }
+                if (!near3(30, 18, 11, 4, 64, 6) || !near3(10, 27, 255, 191, 255, 6) ||
+                    !near3(50, 18, 153, 102, 51, 6) || !near3(2, 2, 26, 51, 77, 5)) {
+                    fb_win_scene_close(fx);
+                    return -405;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -402;
+            }
+        }
         return 0;
     }
     return 0;
@@ -28824,6 +29943,84 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(nts);
                 fb_win_scene_close(nts);
+            }
+        }
+        /* M3.29: SceneScript ES parity fixture (we-es2) GPU vs CPU at 256x144 (t=0) + pixel spot checks.
+         * 256x144 = 4x the 64x36 fixture pixels: flow (40,108), stdlib (120,108), strings (200,108),
+         * syntax (40,72), random (120,72), initread (200,72), inits (40,36), applyonly (120,36),
+         * clear bg (8,8). GPU readback is RGBA, CPU compose is BGRA. */
+        if (result == 0) {
+            const char *edir = "tests/fixtures/we-es2";
+            FbScene *es = nullptr;
+            if (fb_win_scene_open((const uint8_t *)edir, strlen(edir), &es, nullptr, 0) != 0 || !es) {
+                result = -226;
+            } else {
+                if (fb_win_scene_gpu_prepare(es, dev, ctx, nullptr, 0) != 0) {
+                    result = -226;
+                } else {
+                    fb_win_scene_set_time(es, 0.0);
+                    if (fb_win_scene_gpu_draw(es, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -227;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mEs = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mEs);
+                        if (FAILED(hr) || !mEs.pData) {
+                            result = -227;
+                        } else {
+                            if (fb_win_scene_compose(es, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -227;
+                            } else {
+                                size_t badEs = 0;
+                                int mdEs = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mEs.pData), mEs.RowPitch,
+                                                    cpu.data(), W, H, &badEs, &mdEs)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-es2: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badEs, W * H, mdEs);
+                                    result = -228;
+                                } else {
+                                    const uint8_t *g = reinterpret_cast<const uint8_t *>(mEs.pData);
+                                    const uint8_t *c = cpu.data();
+                                    auto gp = [&](int x, int y, int ch) {
+                                        return (int)g[(size_t)y * mEs.RowPitch + (size_t)x * 4 + ch];
+                                    };
+                                    auto cp = [&](int x, int y, int ch) { return (int)c[((size_t)y * W + x) * 4 + ch]; };
+                                    auto okp = [&](int x, int y, int R, int G, int B) {
+                                        return std::abs(gp(x, y, 0) - R) <= 7 && std::abs(gp(x, y, 1) - G) <= 7 &&
+                                               std::abs(gp(x, y, 2) - B) <= 7 && std::abs(cp(x, y, 2) - R) <= 7 &&
+                                               std::abs(cp(x, y, 1) - G) <= 7 && std::abs(cp(x, y, 0) - B) <= 7;
+                                    };
+                                    if (!okp(40, 108, 255, 191, 255) || !okp(120, 108, 255, 199, 191) ||
+                                        !okp(200, 108, 156, 191, 239) || !okp(40, 72, 255, 157, 242) ||
+                                        !okp(120, 72, 13, 84, 64) || !okp(200, 72, 153, 102, 51) ||
+                                        !okp(40, 36, 128, 64, 191) || !okp(120, 36, 51, 204, 102) ||
+                                        !okp(8, 8, 26, 51, 77)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest we-es2 pixel: flow=(%d,%d,%d) stdlib=(%d,%d,%d) "
+                                                "strings=(%d,%d,%d) syntax=(%d,%d,%d) random=(%d,%d,%d) "
+                                                "initread=(%d,%d,%d) inits=(%d,%d,%d) applyonly=(%d,%d,%d) "
+                                                "bg=(%d,%d,%d)\n",
+                                                gp(40, 108, 0), gp(40, 108, 1), gp(40, 108, 2),
+                                                gp(120, 108, 0), gp(120, 108, 1), gp(120, 108, 2),
+                                                gp(200, 108, 0), gp(200, 108, 1), gp(200, 108, 2),
+                                                gp(40, 72, 0), gp(40, 72, 1), gp(40, 72, 2),
+                                                gp(120, 72, 0), gp(120, 72, 1), gp(120, 72, 2),
+                                                gp(200, 72, 0), gp(200, 72, 1), gp(200, 72, 2),
+                                                gp(40, 36, 0), gp(40, 36, 1), gp(40, 36, 2),
+                                                gp(120, 36, 0), gp(120, 36, 1), gp(120, 36, 2),
+                                                gp(8, 8, 0), gp(8, 8, 1), gp(8, 8, 2));
+                                        result = -229;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(es);
+                fb_win_scene_close(es);
             }
         }
     } while (0);
