@@ -341,6 +341,10 @@ deferred (`docs/linux-status.md`).
   library scan/search, path open, Apply/Play, toasts, appearance + autostart settings;
   pure helpers in library.blood (VM-tested). UI deps stay out of the root package so VM
   tests keep passing (62/62).
+- **M3.7 real Workshop corpus compat (DONE, 0.69.0)**: embedded FreeImage JPEG/PNG textures
+  via WIC, solid+image precedence, stock WE assets fallback (FRAME_BLOOD_WE_ASSETS override),
+  project.json "file" package resolution; corpus probe 378/378 scenes open+compose; fixture
+  we-embeddedtex (-318..-320) and GPU compare (-134..-137).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

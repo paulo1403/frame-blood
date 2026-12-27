@@ -7,6 +7,7 @@
 #include "win_video.h"
 
 #include <windows.h>
+#include <wincodec.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <audioclient.h>
@@ -468,6 +469,10 @@ struct Vfs {
     std::string root;
     std::vector<uint8_t> pkg;
     std::map<std::string, PkgEntry> entries;
+    /* M3.7: user's Wallpaper Engine assets folder (stock materials/effects/models), empty when absent. */
+    std::string assets_root;
+    /* M3.7: scene descriptor file name from project.json "file" (default scene.json; e.g. gifscene.json). */
+    std::string scene_file = "scene.json";
 };
 
 /*
@@ -555,8 +560,55 @@ static bool fb_parse_pkg(Vfs &v, std::string &err) {
     return true;
 }
 
+/* M3.7: locates the installed Wallpaper Engine assets directory (stock shaders/effects/materials).
+ * Override with FRAME_BLOOD_WE_ASSETS (the assets folder itself); otherwise probes the usual
+ * Steam library locations. Empty when WE is not installed (scenes then only use bundled files). */
+static std::string fb_find_we_assets() {
+    auto is_assets = [](const std::string &cand) {
+        std::error_code ec;
+        return !cand.empty() && std::filesystem::is_directory(fb_u8path(cand), ec) &&
+               (std::filesystem::is_directory(fb_u8path(fb_join_path(cand, "shaders")), ec) ||
+                std::filesystem::is_directory(fb_u8path(fb_join_path(cand, "effects")), ec));
+    };
+    if (const char *env = std::getenv("FRAME_BLOOD_WE_ASSETS")) {
+        std::string e = env;
+        while (e.size() > 1 && (e.back() == '/' || e.back() == '\\')) e.pop_back();
+        if (is_assets(e)) return e;
+    }
+    for (char drive = 'C'; drive <= 'Z'; drive++) {
+        const std::string root = std::string(1, drive) + ":\\";
+        const char *suffixes[] = {
+            "Program Files (x86)\\Steam\\steamapps\\common\\wallpaper_engine\\assets",
+            "Program Files\\Steam\\steamapps\\common\\wallpaper_engine\\assets",
+            "SteamLibrary\\steamapps\\common\\wallpaper_engine\\assets",
+            "Steam\\steamapps\\common\\wallpaper_engine\\assets",
+        };
+        for (const char *suf : suffixes) {
+            const std::string cand = root + suf;
+            if (is_assets(cand)) return cand;
+        }
+    }
+    return "";
+}
+
 static bool fb_vfs_open(const std::string &dir, Vfs &v, Diag &diag, int &err_code) {
     v.root = dir;
+    v.assets_root = fb_find_we_assets();
+    /* M3.7: project.json "file" names the scene descriptor (some projects use gifscene.json etc.). */
+    {
+        std::vector<uint8_t> pj;
+        std::string perr;
+        if (fb_read_file(fb_join_path(dir, "project.json"), pj, 4ull * 1024 * 1024, perr)) {
+            Json root;
+            std::string jerr;
+            if (fb_parse_json(pj.data(), pj.size(), root, jerr) && root.type == Json::Obj) {
+                std::string f;
+                if (root.get("file") && fb_json_str(root.get("file"), f) && f.size() > 5 &&
+                    f.compare(f.size() - 5, 5, ".json") == 0)
+                    v.scene_file = f;
+            }
+        }
+    }
     while (v.root.size() > 1 && (v.root.back() == '/' || v.root.back() == '\\')) v.root.pop_back();
     std::error_code ec;
     if (!std::filesystem::is_directory(fb_u8path(dir), ec) || ec) {
@@ -564,7 +616,20 @@ static bool fb_vfs_open(const std::string &dir, Vfs &v, Diag &diag, int &err_cod
         err_code = -2;
         return false;
     }
+    /* M3.7: package name follows the scene file (scene.json -> scene.pkg, gifscene.json -> gifscene.pkg). */
+    std::string pkg_name = "scene.pkg";
+    if (v.scene_file != "scene.json") {
+        std::string base = v.scene_file;
+        const size_t sl = base.find_last_of("/\\");
+        if (sl != std::string::npos) base = base.substr(sl + 1);
+        if (base.size() > 5 && base.compare(base.size() - 5, 5, ".json") == 0)
+            pkg_name = base.substr(0, base.size() - 5) + ".pkg";
+    }
     std::string pkg_path = fb_join_path(dir, "scene.pkg");
+    if (!fb_path_is_file(fb_u8path(pkg_path)) && pkg_name != "scene.pkg") {
+        std::string alt = fb_join_path(dir, pkg_name);
+        if (fb_path_is_file(fb_u8path(alt))) pkg_path = alt;
+    }
     if (fb_path_is_file(fb_u8path(pkg_path))) {
         std::string rerr;
         if (!fb_read_file(pkg_path, v.pkg, kMaxFileBytes, rerr)) {
@@ -593,27 +658,39 @@ static bool fb_vfs_read(const Vfs &v, const std::string &rel, std::vector<uint8_
     }
     if (v.from_pkg) {
         auto it = v.entries.find(norm);
-        if (it == v.entries.end()) {
-            err = "missing asset '" + norm + "'";
-            return false;
+        if (it != v.entries.end()) {
+            const uint8_t *b = v.pkg.data() + it->second.abs;
+            out.assign(b, b + it->second.length);
+            return true;
         }
-        const uint8_t *b = v.pkg.data() + it->second.abs;
-        out.assign(b, b + it->second.length);
-        return true;
+    } else {
+        std::string full = fb_join_path(v.root, norm);
+        if (fb_path_is_file(fb_u8path(full))) return fb_read_file(full, out, kMaxFileBytes, err);
     }
-    std::string full = fb_join_path(v.root, norm);
-    if (!fb_path_is_file(fb_u8path(full))) {
-        err = "missing asset '" + norm + "'";
-        return false;
+    /* M3.7: fall back to the installed Wallpaper Engine stock assets. */
+    if (!v.assets_root.empty()) {
+        const std::string cand1 = fb_join_path(v.assets_root, norm);
+        if (fb_path_is_file(fb_u8path(cand1))) return fb_read_file(cand1, out, kMaxFileBytes, err);
+        const std::string cand2 = fb_join_path(fb_join_path(v.assets_root, "materials"), norm);
+        if (fb_path_is_file(fb_u8path(cand2))) return fb_read_file(cand2, out, kMaxFileBytes, err);
     }
-    return fb_read_file(full, out, kMaxFileBytes, err);
+    err = "missing asset '" + norm + "'";
+    return false;
 }
 
 static bool fb_vfs_exists(const Vfs &v, const std::string &rel) {
     std::string norm;
     if (!fb_normalize_rel(rel, norm)) return false;
-    if (v.from_pkg) return v.entries.find(norm) != v.entries.end();
-    return fb_path_is_file(fb_u8path(fb_join_path(v.root, norm)));
+    if (v.from_pkg) {
+        if (v.entries.find(norm) != v.entries.end()) return true;
+    } else if (fb_path_is_file(fb_u8path(fb_join_path(v.root, norm)))) {
+        return true;
+    }
+    if (!v.assets_root.empty()) {
+        if (fb_path_is_file(fb_u8path(fb_join_path(v.assets_root, norm)))) return true;
+        if (fb_path_is_file(fb_u8path(fb_join_path(fb_join_path(v.assets_root, "materials"), norm)))) return true;
+    }
+    return false;
 }
 
 /* ---------------- LZ4 raw block decompression ---------------- */
@@ -863,6 +940,71 @@ static bool fb_decode_mip_rgba(uint32_t format, const uint8_t *src, size_t src_l
     return true;
 }
 
+/* M3.7: decodes an embedded FreeImage payload (JPEG/PNG/BMP/GIF/TIFF) with WIC (native Windows
+ * imaging) into straight RGBA8888. Size is validated against the texture limits. */
+static bool fb_decode_embedded_image(const uint8_t *src, size_t len, TexImage &out, std::string &err) {
+    auto fail = [&](const char *m) {
+        err = m;
+        return false;
+    };
+    if (!src || len == 0) return fail("embedded image payload is empty");
+    const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool own_co = SUCCEEDED(co);
+    IWICImagingFactory *fac = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac));
+    if (FAILED(hr) || !fac) {
+        if (own_co) CoUninitialize();
+        return fail("WIC imaging factory unavailable");
+    }
+    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, len);
+    if (!hg) {
+        fac->Release();
+        if (own_co) CoUninitialize();
+        return fail("embedded image allocation failed");
+    }
+    void *dst = GlobalLock(hg);
+    if (dst) memcpy(dst, src, len);
+    GlobalUnlock(hg);
+    IStream *stm = nullptr;
+    hr = CreateStreamOnHGlobal(hg, FALSE, &stm);
+    IWICBitmapDecoder *dec = nullptr;
+    IWICBitmapFrameDecode *frame = nullptr;
+    IWICFormatConverter *conv = nullptr;
+    UINT iw = 0, ih = 0;
+    bool ok = false;
+    if (SUCCEEDED(hr)) hr = fac->CreateDecoderFromStream(stm, nullptr, WICDecodeMetadataCacheOnDemand, &dec);
+    if (SUCCEEDED(hr)) hr = dec->GetFrame(0, &frame);
+    if (SUCCEEDED(hr))
+        hr = fac->CreateFormatConverter(&conv);
+    if (SUCCEEDED(hr))
+        hr = conv->Initialize(frame, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr, 0.0,
+                              WICBitmapPaletteTypeCustom);
+    if (SUCCEEDED(hr)) hr = conv->GetSize(&iw, &ih);
+    if (SUCCEEDED(hr)) {
+        if (iw == 0 || ih == 0 || iw > kMaxDimension || ih > kMaxDimension ||
+            (uint64_t)iw * ih > kMaxPixels) {
+            err = "embedded image too large";
+        } else {
+            out.w = (int)iw;
+            out.h = (int)ih;
+            out.rgba.assign((size_t)iw * (size_t)ih * 4, 0);
+            hr = conv->CopyPixels(nullptr, iw * 4, (UINT)out.rgba.size(), out.rgba.data());
+            ok = SUCCEEDED(hr);
+            if (!ok) err = "embedded image pixel copy failed";
+        }
+    } else {
+        err = "embedded image decode failed";
+    }
+    if (conv) conv->Release();
+    if (frame) frame->Release();
+    if (dec) dec->Release();
+    if (stm) stm->Release();
+    GlobalFree(hg);
+    fac->Release();
+    if (own_co) CoUninitialize();
+    return ok;
+}
+
 static bool fb_decode_tex(const uint8_t *d, size_t n, Texture &out, std::string &err) {
     auto fail = [&](const std::string &m) {
         err = m;
@@ -894,9 +1036,12 @@ static bool fb_decode_tex(const uint8_t *d, size_t n, Texture &out, std::string 
     uint32_t image_count = fb_rd_u32(d + pos);
     pos += 4;
     if (image_count == 0 || image_count > 4096) return fail("invalid image count");
+    /* M3.7: TEXB0003+ embedded FreeImage payloads (JPEG/PNG/...) decode via WIC below;
+     * -1 = raw GPU pixels. */
+    int32_t free_fmt = -1;
     if (ver >= 3) {
         if (pos + 4 > n) return fail("truncated .tex container header");
-        int32_t free_fmt = (int32_t)fb_rd_u32(d + pos);
+        free_fmt = (int32_t)fb_rd_u32(d + pos);
         pos += 4;
         uint32_t is_video = 0;
         if (ver == 4) {
@@ -904,10 +1049,9 @@ static bool fb_decode_tex(const uint8_t *d, size_t n, Texture &out, std::string 
             is_video = fb_rd_u32(d + pos);
             pos += 4;
         }
-        /* -1 (FIF_UNKNOWN) = raw GPU pixels; other ids are embedded FreeImage images. */
-        if (free_fmt != -1) return fail("embedded FreeImage texture is unsupported");
         if (is_video == 1) return fail("embedded MP4 texture is unsupported");
     }
+    const bool embedded = free_fmt != -1;
 
     out.w = 0;
     out.h = 0;
@@ -956,8 +1100,22 @@ static bool fb_decode_tex(const uint8_t *d, size_t n, Texture &out, std::string 
                     src_len = byte_count;
                 }
                 TexImage decoded;
-                if (!fb_decode_mip_rgba(format, src, src_len, w, h, img_w, img_h, decoded, err))
+                if (embedded) {
+                    if (!fb_decode_embedded_image(src, src_len, decoded, err)) return false;
+                    /* crop padded canvases to img_w/img_h like the raw path */
+                    if ((int)img_w < decoded.w || (int)img_h < decoded.h) {
+                        const int cw = std::min((int)img_w, decoded.w), ch = std::min((int)img_h, decoded.h);
+                        std::vector<uint8_t> cropped((size_t)cw * (size_t)ch * 4);
+                        for (int yy = 0; yy < ch; yy++)
+                            memcpy(cropped.data() + (size_t)yy * cw * 4,
+                                   decoded.rgba.data() + (size_t)yy * decoded.w * 4, (size_t)cw * 4);
+                        decoded.rgba = std::move(cropped);
+                        decoded.w = cw;
+                        decoded.h = ch;
+                    }
+                } else if (!fb_decode_mip_rgba(format, src, src_len, w, h, img_w, img_h, decoded, err)) {
                     return false;
+                }
                 image_pw[img] = decoded.w;
                 image_ph[img] = decoded.h;
                 if (img == 0) {
@@ -6221,6 +6379,10 @@ static std::shared_ptr<Texture> fb_load_texture(TexCache &cache, const std::stri
     };
     addc(raw);
     addc(raw + ".tex");
+    /* M3.7: full scene-relative path under materials/ (e.g. "particle/halo" -> "materials/particle/halo.tex"
+     * in the project PKG or the installed WE stock assets). */
+    addc("materials/" + raw);
+    addc("materials/" + raw + ".tex");
     size_t ms = material_path.find_last_of('/');
     if (ms != std::string::npos) addc(material_path.substr(0, ms + 1) + raw);
     std::string base = raw;
@@ -11841,8 +12003,8 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
 
     std::vector<uint8_t> scene_bytes;
     std::string rerr;
-    if (!fb_vfs_read(vfs, "scene.json", scene_bytes, rerr)) {
-        diag.add("scene.json not found in project (%s)", rerr.c_str());
+    if (!fb_vfs_read(vfs, vfs.scene_file, scene_bytes, rerr)) {
+        diag.add("%s not found in project (%s)", vfs.scene_file.c_str(), rerr.c_str());
         return -3;
     }
     Json root;
@@ -12086,7 +12248,9 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             bool added = false;
             double puppet_w = 0.0, puppet_h = 0.0;
             std::shared_ptr<PuppetMesh> puppet_mesh;
-            if (is_solid || (fullscreen && image_path.empty() && material_path.empty())) {
+            /* Real WE objects may carry `solid: true` together with an image/material/model payload
+             * (e.g. fullscreen background images); the payload wins over the solid fill. */
+            if ((is_solid || fullscreen) && image_path.empty() && material_path.empty() && model_path.empty()) {
                 L.kind = LayerKind::Solid;
                 if (has_size && size[0] > 0 && size[1] > 0) {
                     L.w = size[0];
@@ -18081,6 +18245,49 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -315;
             }
         }
+        /* M3.7 embedded FreeImage textures (TEXB0003 JPEG/PNG via WIC) + solid/image precedence. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-embeddedtex";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "skipped") != nullptr || strstr(diag, "not found") != nullptr ||
+                    strstr(diag, "FreeImage") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -318;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                    return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                           std::abs(at(x, y, 0) - B) <= tol;
+                };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -318;
+                }
+                /* embedded JPEG red layer (also has solid:true; image must win over a white fill). */
+                if (!near3(24, 18, 200, 80, 40, 6)) {
+                    fb_win_scene_close(fx);
+                    return -319;
+                }
+                /* embedded PNG green layer. */
+                if (!near3(44, 18, 40, 200, 80, 6)) {
+                    fb_win_scene_close(fx);
+                    return -319;
+                }
+                if (!near3(34, 18, 26, 51, 77, 4)) {
+                    fb_win_scene_close(fx);
+                    return -320;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -318;
+            }
+        }
         return 0;
     }
     return 0;
@@ -21109,6 +21316,69 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(m32s);
                 fb_win_scene_close(m32s);
+            }
+        }
+        /* M3.7: embedded FreeImage textures GPU vs CPU at 256x144. */
+        if (result == 0) {
+            const char *etdir = "tests/fixtures/we-embeddedtex";
+            FbScene *ets = nullptr;
+            if (fb_win_scene_open((const uint8_t *)etdir, strlen(etdir), &ets, nullptr, 0) != 0 || !ets) {
+                result = -134;
+            } else {
+                if (fb_win_scene_gpu_prepare(ets, dev, ctx, nullptr, 0) != 0) {
+                    result = -134;
+                } else {
+                    fb_win_scene_set_time(ets, 0.0);
+                    if (fb_win_scene_gpu_draw(ets, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -135;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mT = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mT);
+                        if (FAILED(hr) || !mT.pData) {
+                            result = -135;
+                        } else {
+                            if (fb_win_scene_compose(ets, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -135;
+                            } else {
+                                size_t badT = 0;
+                                int mdT = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mT.pData), mT.RowPitch,
+                                                    cpu.data(), W, H, &badT, &mdT)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-embeddedtex: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badT, W * H, mdT);
+                                    result = -136;
+                                } else {
+                                    /* layers centered at world (24,18) px(96,72) and (44,18) px(176,72). */
+                                    const uint8_t *gr =
+                                        reinterpret_cast<const uint8_t *>(mT.pData) + (size_t)72 * mT.RowPitch;
+                                    const uint8_t *crr = cpu.data() + (size_t)72 * (size_t)W * 4;
+                                    auto close_to = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                                    if (!close_to(gr[96 * 4 + 0], 200, 9) || !close_to(gr[96 * 4 + 1], 80, 9) ||
+                                        !close_to(gr[96 * 4 + 2], 40, 9) || !close_to(crr[96 * 4 + 2], 200, 9) ||
+                                        !close_to(crr[96 * 4 + 1], 80, 9) || !close_to(crr[96 * 4 + 0], 40, 9) ||
+                                        !close_to(gr[176 * 4 + 0], 40, 9) || !close_to(gr[176 * 4 + 1], 200, 9) ||
+                                        !close_to(gr[176 * 4 + 2], 80, 9) || !close_to(crr[176 * 4 + 2], 40, 9) ||
+                                        !close_to(crr[176 * 4 + 1], 200, 9) || !close_to(crr[176 * 4 + 0], 80, 9) ||
+                                        !close_to(gr[136 * 4 + 0], 26, 6) || !close_to(gr[136 * 4 + 2], 77, 6)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest embeddedtex pixel: red gpu=(%d,%d,%d) cpu=(%d,%d,%d) "
+                                                "green gpu=(%d,%d,%d) cpu=(%d,%d,%d)\n",
+                                                gr[96 * 4 + 0], gr[96 * 4 + 1], gr[96 * 4 + 2], crr[96 * 4 + 2],
+                                                crr[96 * 4 + 1], crr[96 * 4 + 0], gr[176 * 4 + 0], gr[176 * 4 + 1],
+                                                gr[176 * 4 + 2], crr[176 * 4 + 2], crr[176 * 4 + 1], crr[176 * 4 + 0]);
+                                        result = -137;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(ets);
+                fb_win_scene_close(ets);
             }
         }
     } while (0);

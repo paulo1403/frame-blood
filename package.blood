@@ -2,7 +2,7 @@
 /// GPL-3.0. Independent project inspired by frame-rust (not affiliated).
 Package {
     name: "frame_blood"
-    version: "0.68.0"
+    version: "0.69.0"
     entry: "frame_blood.main"
     ffi: Ffi {
         symbols: ["SystemParametersInfoW", "fb_win_*", "fb_linux_*"]
@@ -10,7 +10,7 @@ Package {
             c_sources: ["c/win_desktop.cpp", "c/win_video.cpp", "c/win_scene.cpp"]
             include_dirs: ["c"]
             c_flags: ["-std=c++20", "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
-            libs: ["user32", "gdi32", "d3d11", "dxgi", "d3dcompiler", "dcomp", "dxguid", "ole32", "mfplat", "mfreadwrite", "mfuuid", "shell32", "mmdevapi", "advapi32"]
+            libs: ["user32", "gdi32", "d3d11", "dxgi", "d3dcompiler", "dcomp", "dxguid", "ole32", "windowscodecs", "mfplat", "mfreadwrite", "mfuuid", "shell32", "mmdevapi", "advapi32"]
         }
         linux: Link {
             c_sources: ["c/linux_desktop.cpp"]

@@ -210,6 +210,12 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 70: M3.7 real Workshop corpus compat: embedded FreeImage textures + stock assets fallback (0.69.0)
+
+- [x] Corpus probe over installed Workshop library (378 scene projects); fix top blockers: embedded JPEG/PNG TEXB0003/0004 via WIC, solid+image precedence, WE assets fallback, project.json "file" package resolution.
+- [x] Fixture tools/make_embeddedtex_fixture.ps1 + tests/fixtures/we-embeddedtex selftest -318..-320; GPU-vs-CPU selftest -134..-137.
+- [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test/build (both exes); live smokes fixture + real APEX scene; docs+version 0.69.0; commit+push+CI.
+
 ### Task 69: M3.6 BloodHeroUI control panel (`frame-blood ui`, separate uiapp package) (0.68.0)
 
 - [x] Workspace split: root frame_blood package free of UI deps (VM tests pass 62/62); uiapp/frame_blood_ui package on BloodHeroUI v0.1.4 (ui, ui.app, hero.core/theme/hero) depending on frame_blood via .Path.

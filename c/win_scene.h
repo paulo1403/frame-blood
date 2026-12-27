@@ -127,6 +127,7 @@
  *   - M3.3k SceneScript project modules (import/export, private helpers) + scene-global scripts.
  *   - M3.5a 3D model layers: OBJ mesh, texture, TRS, pinhole perspective camera, flat directional light.
  *   - M3.5b multi-part 3D models: per-part TRS/material/texture, vn per-vertex smooth normals.
+ *   - M3.7 real corpus compat: embedded FreeImage textures (WIC), stock WE assets fallback, project file resolution.
  *
  * Coordinates: Wallpaper Engine ortho scene units with the origin at the bottom-left of
  * the orthogonal projection ([0, width] x [0, height], +X right, +Y up). Objects are boxes
