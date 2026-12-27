@@ -2056,7 +2056,7 @@ struct LayerTween {
  * Built-in stock effect names recognised by path (effects/<kind>/effect.json) or by the
  * project-local effect definition/material text. Parameters are read from every pass's
  * constantshadervalues with the editor's ui_editor_properties_* uniforms. */
-enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26, WaterRipple = 27, WaterFlow = 28, Spin = 29, GodRays = 30, Shine = 31, Clouds = 32 };
+enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26, WaterRipple = 27, WaterFlow = 28, Spin = 29, GodRays = 30, Shine = 31, Clouds = 32, Vhs = 33 };
 
 constexpr double kBlurPxPerScale = 8.0;
 constexpr int kMaxBlurRadiusPx = 64;
@@ -2135,6 +2135,16 @@ struct ColorPost {
     int cloud_blend = 0;
     const Texture *cloud_noise = nullptr;
     const Texture *cloud_mask = nullptr;
+    /* M3.21 stock vhs: multi-tap chromatic/glitch layer sample + noise blend + artifacts */
+    bool vhs_on = false;
+    bool vhs_greyscale = false, vhs_invert_artifacts = true;
+    double vhs_strength = 1.0, vhs_scale = 0.3, vhs_chromatic = 0.3, vhs_artifacts = 1.0;
+    double vhs_distortion_strength = 1.0, vhs_distortion_speed = 1.0, vhs_distortion_width = 1.0;
+    double vhs_tracking = 0.5;
+    double vhs_time = 0.0, vhs_aspect = 1.0;
+    int vhs_blend = 12;
+    const Texture *vhs_noise = nullptr;
+    const Texture *vhs_mask = nullptr;
 };
 
 struct ShaderFx;
@@ -2216,6 +2226,13 @@ struct LayerEffect {
     int cloud_blend = 0;
     bool cloud_shading = true, cloud_writealpha = false, cloud_perspective = false;
     std::shared_ptr<Texture> cloud_noise, cloud_mask;
+    /* M3.21 stock vhs (noise textures[1] default util/noise, mask textures[2]) */
+    double vhs_strength = 1.0, vhs_scale = 0.3, vhs_chromatic = 0.3, vhs_artifacts = 1.0;
+    double vhs_distortion_strength = 1.0, vhs_distortion_speed = 1.0, vhs_distortion_width = 1.0;
+    double vhs_tracking = 0.5;
+    int vhs_blend = 12;
+    bool vhs_greyscale = false, vhs_invert_artifacts = true;
+    std::shared_ptr<Texture> vhs_noise, vhs_mask;
     /* M3.18 stock godrays (half-res downsample/cast/gaussian/combine rays pipeline) */
     bool rays_noise = true;
     double rays_threshold = 0.5, rays_noise_amount = 0.4, rays_noise_smooth = 0.2;
@@ -7207,6 +7224,7 @@ static int fb_effect_kind_token(const std::string &text) {
     if (l.find("shine") != std::string::npos) return (int)EffectKind::Shine;
     if (l.find("spin") != std::string::npos) return (int)EffectKind::Spin;
     if (l.find("clouds") != std::string::npos) return (int)EffectKind::Clouds;
+    if (l.find("vhs") != std::string::npos) return (int)EffectKind::Vhs;
     return -1;
 }
 
@@ -11429,6 +11447,96 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &tex
             }
             break;
         }
+        case EffectKind::Vhs: {
+            /* M3.21 stock vhs: strength (g_NoiseAlpha, default 1), scale (g_NoiseScale, 0.3),
+             * chromatic (0.3), artifacts (g_ArtifactsScale, 1), distortionstrength (1),
+             * distortionspeed (1), distortionwidth (1), tracking (0.5); combos BLENDMODE (12),
+             * GREYSCALE (0), INVERTARTIFACTS (1). Noise is passes[].textures[1] (stock default
+             * util/noise); opacity mask is textures[2] and enables MASK when present (the stock
+             * opacity-mask combo is implicit when the mask texture is assigned). The old preview
+             * shader variant (no chromatic/distortion/tracking) is ignored: the current stock
+             * vhs.vert/vhs.frag is implemented. */
+            auto vnum = [&](std::initializer_list<const char *> keys, double fallback) {
+                for (const char *k : keys) {
+                    double v = 0.0;
+                    if (fb_passes_const_num(inst_passes, k, v)) return v;
+                    if (fb_passes_const_num(def_passes, k, v)) return v;
+                }
+                return fallback;
+            };
+            auto vcombo = [&](const char *name, double fallback) {
+                for (int sel = 0; sel < 2; sel++) {
+                    const Json *ps = sel == 0 ? inst_passes : def_passes;
+                    if (!ps || ps->type != Json::Arr) continue;
+                    for (int pi = (int)ps->a.size() - 1; pi >= 0; pi--) {
+                        const Json &p = ps->a[(size_t)pi];
+                        if (p.type != Json::Obj) continue;
+                        const Json *cb = p.get("combos");
+                        if (!cb || cb->type != Json::Obj) continue;
+                        const Json *cv = cb->get(name);
+                        if (!cv) continue;
+                        const Json *dv = fb_dyn_value(cv);
+                        double v = 0.0;
+                        if (dv && fb_json_num(dv, v)) return v;
+                        bool b = false;
+                        if (dv && fb_json_bool(dv, b)) return b ? 1.0 : 0.0;
+                    }
+                }
+                return fallback;
+            };
+            le.vhs_strength =
+                std::clamp(vnum({"ui_editor_properties_strength", "ui_editor_properties_alpha", "strength",
+                                 "Strength", "alpha", "Alpha"}, 1.0), 0.0, 2.0);
+            le.vhs_scale = std::clamp(vnum({"ui_editor_properties_scale", "scale", "Scale"}, 0.3), 0.0, 20.0);
+            le.vhs_chromatic =
+                std::clamp(vnum({"ui_editor_properties_chromatic", "ui_editor_properties_chromatic_aberration",
+                                 "ui_editor_properties_chromaticaberration", "chromatic", "Chromatic",
+                                 "chromaticaberration", "ChromaticAberration"}, 0.3), 0.0, 1.0);
+            le.vhs_artifacts =
+                std::clamp(vnum({"ui_editor_properties_artifacts", "artifacts", "Artifacts"}, 1.0), 0.0, 5.0);
+            le.vhs_distortion_strength = std::clamp(
+                vnum({"ui_editor_properties_distortion_strength", "ui_editor_properties_distortionstrength",
+                      "distortionstrength", "DistortionStrength"}, 1.0), 0.0, 2.0);
+            le.vhs_distortion_speed = std::clamp(
+                vnum({"ui_editor_properties_distortion_speed", "ui_editor_properties_distortionspeed",
+                      "distortionspeed", "DistortionSpeed"}, 1.0), 0.0, 2.0);
+            le.vhs_distortion_width = std::clamp(
+                vnum({"ui_editor_properties_distortion_width", "ui_editor_properties_distortionwidth",
+                      "distortionwidth", "DistortionWidth"}, 1.0), 0.0, 2.0);
+            le.vhs_tracking = std::clamp(vnum({"ui_editor_properties_tracking", "tracking", "Tracking"}, 0.5), 0.0, 2.0);
+            le.vhs_blend = std::clamp((int)std::llround(vcombo("BLENDMODE", 12.0)), 0, 32);
+            le.vhs_greyscale = vcombo("GREYSCALE", 0.0) != 0.0;
+            le.vhs_invert_artifacts = vcombo("INVERTARTIFACTS", 1.0) != 0.0;
+            auto vpass_tex = [&](int idx) -> std::string {
+                for (int sel = 0; sel < 2; sel++) {
+                    const Json *ps = sel == 0 ? inst_passes : def_passes;
+                    if (!ps || ps->type != Json::Arr) continue;
+                    for (int pi = (int)ps->a.size() - 1; pi >= 0; pi--) {
+                        const Json &p = ps->a[(size_t)pi];
+                        if (p.type != Json::Obj) continue;
+                        const Json *ts = p.get("textures");
+                        if (!ts || ts->type != Json::Arr || idx >= (int)ts->a.size()) continue;
+                        std::string ref;
+                        if (fb_json_str(&ts->a[(size_t)idx], ref) && !ref.empty()) return ref;
+                    }
+                }
+                return std::string();
+            };
+            std::string vnoiseRef = vpass_tex(1);
+            if (vnoiseRef.empty()) vnoiseRef = "util/noise";
+            {
+                std::string terr;
+                auto ntex = fb_load_texture(texcache, vnoiseRef, file, terr);
+                if (ntex && ntex->valid_image(0)) le.vhs_noise = ntex;
+            }
+            const std::string vmaskRef = vpass_tex(2);
+            if (!vmaskRef.empty()) {
+                std::string terr;
+                auto mtex = fb_load_texture(texcache, vmaskRef, file, terr);
+                if (mtex && mtex->valid_image(0)) le.vhs_mask = mtex;
+            }
+            break;
+        }
         case EffectKind::CustomShader: {
             /* M3.4a/c: project-local GLSL-subset post-effect passes chained (passes[].shader;
              * pass N>0 reads pass N-1 output as its primary sampler; passes[].textures maps
@@ -13930,6 +14038,8 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                 ef.rays_noise_speed > 1e-9)
                 fx_playing = true;
             if (ef.kind == EffectKind::Shine && std::fabs(ef.rays_dir_speed) > 1e-12) fx_playing = true;
+            /* M3.21 vhs: noise scroll/distortion/artifacts vary with time while strength or tracking drive the mix. */
+            if (ef.kind == EffectKind::Vhs && (ef.vhs_strength > 1e-9 || ef.vhs_tracking > 1e-9)) fx_playing = true;
             auto animating = [](const Timeline &tl) { return tl.any() && !tl.paused; };
             if (animating(ef.anim_color) || animating(ef.anim_alpha) || animating(ef.anim_brightness) ||
                 animating(ef.anim_speed) || animating(ef.anim_repeat) || animating(ef.anim_blur) ||
@@ -14183,6 +14293,76 @@ static inline double fb_apply_blending(int mode, double A, double B, double opac
     case 32: return mix(A + A * B);
     default: return mix(B);
     }
+}
+
+/* M3.21 stock common_blending.h RGBToHSL / HSLToRGB / HueToRGB (needed by BlendLuminosity). */
+static double fb_hue_to_rgb(double f1, double f2, double hue) {
+    if (hue < 0.0) hue += 1.0;
+    else if (hue > 1.0) hue -= 1.0;
+    if (6.0 * hue < 1.0) return f1 + (f2 - f1) * 6.0 * hue;
+    if (2.0 * hue < 1.0) return f2;
+    if (3.0 * hue < 2.0) return f1 + (f2 - f1) * ((2.0 / 3.0) - hue) * 6.0;
+    return f1;
+}
+static void fb_hsl_to_rgb(const double hsl[3], double out[3]) {
+    if (hsl[1] == 0.0) {
+        out[0] = out[1] = out[2] = hsl[2];
+        return;
+    }
+    const double f2 = hsl[2] < 0.5 ? hsl[2] * (1.0 + hsl[1]) : (hsl[2] + hsl[1]) - (hsl[1] * hsl[2]);
+    const double f1 = 2.0 * hsl[2] - f2;
+    out[0] = fb_hue_to_rgb(f1, f2, hsl[0] + (1.0 / 3.0));
+    out[1] = fb_hue_to_rgb(f1, f2, hsl[0]);
+    out[2] = fb_hue_to_rgb(f1, f2, hsl[0] - (1.0 / 3.0));
+}
+static void fb_rgb_to_hsl(const double c[3], double out[3]) {
+    const double fmin = std::min(c[0], std::min(c[1], c[2]));
+    const double fmax = std::max(c[0], std::max(c[1], c[2]));
+    const double delta = fmax - fmin;
+    out[0] = 0.0;
+    out[1] = 0.0;
+    out[2] = (fmax + fmin) / 2.0;
+    if (delta == 0.0) return;
+    if (out[2] < 0.5) out[1] = delta / (fmax + fmin);
+    else out[1] = delta / (2.0 - fmax - fmin);
+    const double deltaR = (((fmax - c[0]) / 6.0) + (delta / 2.0)) / delta;
+    const double deltaG = (((fmax - c[1]) / 6.0) + (delta / 2.0)) / delta;
+    const double deltaB = (((fmax - c[2]) / 6.0) + (delta / 2.0)) / delta;
+    if (c[0] == fmax) out[0] = deltaB - deltaG;
+    else if (c[1] == fmax) out[0] = (1.0 / 3.0) + deltaR - deltaB;
+    else if (c[2] == fmax) out[0] = (2.0 / 3.0) + deltaG - deltaR;
+    if (out[0] < 0.0) out[0] += 1.0;
+    else if (out[0] > 1.0) out[0] -= 1.0;
+}
+/* M3.21 vector ApplyBlending wrapper: modes 29 (luminosity) and 30 (tint) need all three
+ * channels; all other modes delegate to the per-channel fb_apply_blending switch. */
+static inline void fb_apply_blending3(int mode, const double A[3], const double B[3], double o, double out[3]) {
+    if (mode == 29) {
+        double a[3], b[3], ah[3], bh[3], hsl[3], l[3];
+        for (int k = 0; k < 3; k++) {
+            a[k] = std::clamp(A[k], 0.0, 1.0);
+            b[k] = std::clamp(B[k], 0.0, 1.0);
+        }
+        fb_rgb_to_hsl(a, ah);
+        fb_rgb_to_hsl(b, bh);
+        hsl[0] = ah[0];
+        hsl[1] = ah[1];
+        hsl[2] = bh[2];
+        fb_hsl_to_rgb(hsl, l);
+        for (int k = 0; k < 3; k++) out[k] = a[k] + (l[k] - a[k]) * o;
+        return;
+    }
+    if (mode == 30) {
+        double a[3];
+        for (int k = 0; k < 3; k++) a[k] = std::clamp(A[k], 0.0, 1.0);
+        const double mx = std::max(a[0], std::max(a[1], a[2]));
+        for (int k = 0; k < 3; k++) {
+            const double b = std::clamp(B[k], 0.0, 1.0);
+            out[k] = a[k] + (mx * b - a[k]) * o;
+        }
+        return;
+    }
+    for (int k = 0; k < 3; k++) out[k] = fb_apply_blending(mode, A[k], B[k], o);
 }
 
 /* M3.11: raw (non-premultiplied) RGBA texel sample at normalized (u,v), nearest or bilinear,
@@ -15031,6 +15211,26 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
             const Texture *ct = L.tex.get();
             const int ctw = ct ? ct->image_w(0) : 0, cth = ct ? ct->image_h(0) : 0;
             cp.cloud_aspect = (ctw > 0 && cth > 0) ? (double)ctw / (double)cth : 1.0;
+            break;
+        }
+        case EffectKind::Vhs: {
+            ColorPost &cp = lk.post;
+            cp.vhs_on = ef.vhs_noise != nullptr;
+            cp.vhs_noise = ef.vhs_noise.get();
+            cp.vhs_mask = ef.vhs_mask.get();
+            cp.vhs_strength = ef.vhs_strength;
+            cp.vhs_scale = ef.vhs_scale;
+            cp.vhs_chromatic = ef.vhs_chromatic;
+            cp.vhs_artifacts = ef.vhs_artifacts;
+            cp.vhs_distortion_strength = ef.vhs_distortion_strength;
+            cp.vhs_distortion_speed = ef.vhs_distortion_speed;
+            cp.vhs_distortion_width = ef.vhs_distortion_width;
+            cp.vhs_tracking = ef.vhs_tracking;
+            cp.vhs_blend = ef.vhs_blend;
+            cp.vhs_greyscale = ef.vhs_greyscale;
+            cp.vhs_invert_artifacts = ef.vhs_invert_artifacts;
+            cp.vhs_time = t;
+            cp.vhs_aspect = L.h > 1e-9 ? L.w / L.h : 1.0;
             break;
         }
         case EffectKind::GodRays:
@@ -16113,6 +16313,116 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                         pg += (spg - pg) * smk;
                         pb += (spb - pb) * smk;
                         pa += (spa - pa) * smk;
+                    }
+                    if (look.post.vhs_on && look.post.vhs_noise) {
+                        /* M3.21 stock vhs: time-scrolled RG noise -> artifacts/xOffset/line offset;
+                         * chromatic glitch G/B taps + R/A sample; pal/soft-light noise blend + linear
+                         * dodge; optional artifact inversion; final mix(orig, albedo, strength*mask). */
+                        const ColorPost &vp = look.post;
+                        const Texture *nt = vp.vhs_noise;
+                        const int nw = nt->image_w(0), nh = nt->image_h(0);
+                        const uint8_t *nrgba = nt->image_rgba(0);
+                        if (nrgba && nw > 0 && nh > 0) {
+                            auto sstep = [](double e0, double e1, double x) {
+                                const double span = e1 - e0;
+                                if (std::fabs(span) < 1e-12) return x >= e0 ? 1.0 : 0.0;
+                                double t2 = std::clamp((x - e0) / span, 0.0, 1.0);
+                                return t2 * t2 * (3.0 - 2.0 * t2);
+                            };
+                            auto fracd = [](double x) { return x - std::floor(x); };
+                            const double vt = vp.vhs_time;
+                            const double tf = fracd(vt);
+                            const double vsc = vp.vhs_scale, vasp = vp.vhs_aspect;
+                            const double nn0x = (u + tf) * vsc * vasp;
+                            const double nn0y = (v + tf) * vsc;
+                            const double nn1x = (u - tf * 2.5) * vsc * 0.52 * vasp;
+                            const double nn1y = (v - tf * 2.5) * vsc * 0.52;
+                            const double vn0x = nn0x * 0.1, vn0y = nn0y * 10.0;
+                            const double vn1x = nn1x * 0.01, vn1y = nn1y * 2.0;
+                            const double vch = std::min(vp.vhs_chromatic, 0.1);
+                            const double u1 = 0.5 + 0.25 * std::sin(vt * 22.0);
+                            const double u2 = 0.5 + 0.25 * std::sin(vt * 14.0);
+                            const double u3 = 0.5 + 0.25 * std::sin(vt * 26.0);
+                            const double gox = vch * (u1 * u1 * (3.0 - 2.0 * u1)) * 0.0019;
+                            const double goy = vch * (u2 * u2 * (3.0 - 2.0 * u2)) * 0.0021;
+                            const double goz = vch * (u3 * u3 * (3.0 - 2.0 * u3)) * 0.0017;
+                            double glx = u + gox + 0.005 * vch;
+                            double gly = v + 0.004 * vch + gox;
+                            double glz = u + goy - 0.0005 * vch - goz - 0.006 * vch;
+                            double glw = v - 0.0045 * vch;
+                            double dblend = std::sin(vt);
+                            const double dsgn = dblend > 0.0 ? 1.0 : (dblend < 0.0 ? -1.0 : 0.0);
+                            dblend = dsgn * std::pow(std::fabs(std::max(0.00001, dblend)), 4.0);
+                            const double dspan = 0.01 * vp.vhs_distortion_width;
+                            const double dax = std::fabs(fracd(vt * vp.vhs_distortion_speed) - v);
+                            double dband = std::clamp((dspan - dax) / std::max(dspan, 1e-9), 0.0, 1.0);
+                            dband = dband * dband * (3.0 - 2.0 * dband);
+                            const double distX = dblend * vp.vhs_distortion_strength * 0.02 * dband * vp.vhs_strength;
+                            double r1, g1, b1, a1, r2, g2, b2, a2;
+                            fb_texel_raw(nrgba, nw, nh, nt->nearest, true, vn0x, vn0y, r1, g1, b1, a1);
+                            fb_texel_raw(nrgba, nw, nh, nt->nearest, true, vn1x, vn1y, r2, g2, b2, a2);
+                            const double artLim = std::pow(std::max(vp.vhs_artifacts, 0.0001), 0.2);
+                            const double artStep = (vsc >= 0.001 ? 1.0 : 0.0) *
+                                                   (r1 * artLim >= 0.9 ? 1.0 : 0.0) *
+                                                   (r2 * artLim >= 0.9 ? 1.0 : 0.0);
+                            const double artAlpha = artStep * g1 * g2;
+                            const double artLimC = std::pow(std::max(vp.vhs_chromatic, 0.0001), 0.2);
+                            const double artAlphaC = r1 * r2 * artLimC * g1 * g2;
+                            double lnr = 0.0, lng = 0.0, lnb = 0.0, lna = 0.0;
+                            fb_texel_raw(nrgba, nw, nh, nt->nearest, true, vt, vn1y, lnr, lng, lnb, lna);
+                            const double lineOffset = (lnr >= 0.9 ? 1.0 : 0.0) * 0.005 * vp.vhs_tracking;
+                            const double xOffset = vp.vhs_strength * artAlphaC * vp.vhs_chromatic * 0.1 + lineOffset;
+                            glx += lineOffset;
+                            glz += lineOffset;
+                            double vhsBlend = 1.0;
+                            if (vp.vhs_mask) {
+                                const Texture *mt = vp.vhs_mask;
+                                const int mw = mt->image_w(0), mh = mt->image_h(0);
+                                const uint8_t *mrgba = mt->image_rgba(0);
+                                if (mrgba && mw > 0 && mh > 0) {
+                                    double mr = 0, mg = 0, mb = 0, ma = 0;
+                                    fb_texel_raw(mrgba, mw, mh, mt->nearest, true, u, v, mr, mg, mb, ma);
+                                    vhsBlend = mr;
+                                }
+                            }
+                            double orr, org, orb, ora;
+                            sample_ltex(su + xOffset * vhsBlend + distX * vhsBlend, sv, orr, org, orb, ora,
+                                        look.has_scroll);
+                            double gr_, gg_, gb_, ga_;
+                            sample_ltex(su + ((glx - u) + distX), sv + (gly - v), gr_, gg_, gb_, ga_, look.has_scroll);
+                            double br_, bg_, bb_, ba_;
+                            sample_ltex(su + ((glz - u) + distX), sv + (glw - v), br_, bg_, bb_, ba_, look.has_scroll);
+                            double n1r, n1g, n1b, n1a, n2r, n2g, n2b, n2a;
+                            fb_texel_raw(nrgba, nw, nh, nt->nearest, true, nn0x, nn0y, n1r, n1g, n1b, n1a);
+                            fb_texel_raw(nrgba, nw, nh, nt->nearest, true, nn1x, nn1y, n2r, n2g, n2b, n2a);
+                            double noise1[3] = {n1r, n1g, n1b};
+                            double noise2[3] = {n2g, n2b, n2r}; /* .gbr */
+                            if (vp.vhs_greyscale) {
+                                const double l1 = 0.11 * noise1[0] + 0.59 * noise1[1] + 0.3 * noise1[2];
+                                const double l2 = 0.11 * noise2[0] + 0.59 * noise2[1] + 0.3 * noise2[2];
+                                for (int k = 0; k < 3; k++) {
+                                    noise1[k] = l1;
+                                    noise2[k] = l2;
+                                }
+                            }
+                            double nz[3];
+                            for (int k = 0; k < 3; k++) nz[k] = std::clamp(noise1[k] * noise2[k], 0.0, 1.0);
+                            const double albedo[3] = {orr, gg_, bb_};
+                            double res[3];
+                            fb_apply_blending3(vp.vhs_blend, albedo, nz, 0.1, res);
+                            for (int k = 0; k < 3; k++) {
+                                const double sm = sstep(0.7, 1.0, nz[k]);
+                                const double dodge = std::min(res[k] + sm, 1.0);
+                                res[k] = res[k] + (dodge - res[k]) * 0.1;
+                                if (vp.vhs_invert_artifacts) res[k] = res[k] + ((1.0 - res[k]) - res[k]) * artAlpha;
+                                else res[k] += artAlpha;
+                            }
+                            const double mixw = vp.vhs_strength * vhsBlend;
+                            pr = std::clamp(orr + (res[0] - orr) * mixw, 0.0, 1.0);
+                            pg = std::clamp(org + (res[1] - org) * mixw, 0.0, 1.0);
+                            pb = std::clamp(orb + (res[2] - orb) * mixw, 0.0, 1.0);
+                            pa = std::clamp(ora, 0.0, 1.0);
+                        }
                     }
                     sr = pr * cr * la;
                     sg = pg * cg * la;
@@ -21193,6 +21503,75 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -366;
             }
         }
+
+        /* M3.21 stock vhs: noise/blend/artifacts + chromatic glitch layer taps, MASK from
+         * textures[2] (enabled by texture presence), BLENDMODE=12 soft light, INVERTARTIFACTS=1.
+         * Fixture: 64x36 clear 0.1 0.2 0.3, 24x24 ramp at (32,18), 16x16 noise, mask r=x*17,
+         * strength 1, scale 0.5, chromatic 0.6, artifacts 3, distortionstrength 2,
+         * distortionspeed 0.5625, distortionwidth 2, tracking 1.5. Expected values derived with
+         * calc_vhs.js (independent node reference of the stock shader; plain layer (42,14) is
+         * B62 G88 R247 and (30,19) is B187 G145 R111). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-vhs";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "unsupported") != nullptr || strstr(diag, "ignored") != nullptr ||
+                    !fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -370;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto inr = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                /* t=0: artifacts invert on (42,14) B92 G105 R192 and (30,19) B186 G142 R109;
+                 * weak-mask edge (22,10) B62 G42 R20; clear bg (8,8) B77 G51 R26. */
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -371;
+                }
+                if (!inr(at(42, 14, 0), 92, 9) || !inr(at(42, 14, 1), 105, 9) || !inr(at(42, 14, 2), 192, 9) ||
+                    !inr(at(30, 19, 0), 186, 9) || !inr(at(30, 19, 1), 142, 9) || !inr(at(30, 19, 2), 109, 9) ||
+                    !inr(at(22, 10, 0), 62, 9) || !inr(at(22, 10, 1), 42, 9) || !inr(at(22, 10, 2), 20, 9) ||
+                    !inr(at(8, 8, 0), 77, 4) || !inr(at(8, 8, 1), 51, 4) || !inr(at(8, 8, 2), 26, 4)) {
+                    fb_win_scene_close(fx);
+                    return -372;
+                }
+                /* t=0.5: noise scrolled => artifacts off, (42,14) B58 G84 R247, (30,19) B185 G143 R110,
+                 * (42,19) B114 G146 R247. t=1.0: noise period repeats, distortion band on row 19
+                 * shifts the sample: (42,19) B121 G141 R252, (30,19) B160 G142 R111 (ramp wrap);
+                 * (42,14) back to B92 G105 R192; bg unchanged. */
+                fb_win_scene_set_time(fx, 0.5);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -373;
+                }
+                if (!inr(at(42, 14, 0), 58, 9) || !inr(at(42, 14, 1), 84, 9) || !inr(at(42, 14, 2), 247, 9) ||
+                    !inr(at(30, 19, 0), 185, 9) || !inr(at(30, 19, 1), 143, 9) || !inr(at(30, 19, 2), 110, 9) ||
+                    !inr(at(42, 19, 0), 114, 9) || !inr(at(42, 19, 1), 146, 9) || !inr(at(42, 19, 2), 247, 9)) {
+                    fb_win_scene_close(fx);
+                    return -373;
+                }
+                fb_win_scene_set_time(fx, 1.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -373;
+                }
+                if (!inr(at(42, 19, 0), 121, 9) || !inr(at(42, 19, 1), 141, 9) || !inr(at(42, 19, 2), 252, 9) ||
+                    !inr(at(30, 19, 0), 160, 9) || !inr(at(30, 19, 1), 142, 9) || !inr(at(30, 19, 2), 111, 9) ||
+                    !inr(at(42, 14, 0), 92, 9) || !inr(at(42, 14, 1), 105, 9) || !inr(at(42, 14, 2), 192, 9) ||
+                    !inr(at(8, 8, 0), 77, 4) || !inr(at(8, 8, 1), 51, 4) || !inr(at(8, 8, 2), 26, 4)) {
+                    fb_win_scene_close(fx);
+                    return -373;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -370;
+            }
+        }
         return 0;
     }
     return 0;
@@ -21271,7 +21650,7 @@ const char kFbGpuVS[] =
     "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.pos, 0.0, 1.0); o.uv = i.uv; o.col = i.col; return o; }\n";
 
 const char kFbGpuPS[] =
-    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; float4 rrow0; float4 rrow1; float4 rrow2; float4 wflow0; float4 wflow1; float4 wflow2; float4 spin0; float4 spin1; float4 spin2; float4 crow0; float4 crow1; float4 crow2; float4 crow3; float4 crow4; float4 crow5; float4 crow6; float4 crow7; float4 crow8; float4 crow9; };\n"
+    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; float4 rrow0; float4 rrow1; float4 rrow2; float4 wflow0; float4 wflow1; float4 wflow2; float4 spin0; float4 spin1; float4 spin2; float4 crow0; float4 crow1; float4 crow2; float4 crow3; float4 crow4; float4 crow5; float4 crow6; float4 crow7; float4 crow8; float4 crow9; float4 vhs0; float4 vhs1; float4 vhs2; float4 vhs3; };\n"
     "Texture2D tex0 : register(t0);\n"
     "Texture2D tex1 : register(t1);\n"
     "Texture2D tex2 : register(t2);\n"
@@ -21283,6 +21662,8 @@ const char kFbGpuPS[] =
     "Texture2D tex8 : register(t8);\n"
     "Texture2D tex9 : register(t9);\n"
     "Texture2D tex10 : register(t10);\n"
+    "Texture2D tex11 : register(t11);\n"
+    "Texture2D tex12 : register(t12);\n"
     "SamplerState smp0 : register(s0);\n"
     "SamplerState smp1 : register(s1);\n"
     "SamplerState smp2 : register(s2);\n"
@@ -21294,10 +21675,42 @@ const char kFbGpuPS[] =
     "SamplerState smp8 : register(s8);\n"
     "SamplerState smp9 : register(s9);\n"
     "SamplerState smp10 : register(s10);\n"
+    "SamplerState smp11 : register(s11);\n"
+    "SamplerState smp12 : register(s12);\n"
     "float3 fb_sl(float3 a, float3 b) { float3 lo = 2.0 * a * b + a * a * (1.0 - 2.0 * b); float3 hi = sqrt(a) * (2.0 * b - 1.0) + 2.0 * a * (1.0 - b); return lerp(lo, hi, step(0.5, b)); }\n"
     "float3 fb_cburn(float3 a, float3 b) { float3 bb = max(b, 1e-6); float3 r = max(1.0 - (1.0 - a) / bb, 0.0); return r * step(1e-6, b); }\n"
     "float3 fb_cdodge(float3 a, float3 b) { float3 d = max(1.0 - b, 1e-6); float3 r = min(a / d, 1.0); return lerp(r, float3(1.0, 1.0, 1.0), step(1.0 - 1e-6, b)); }\n"
     "float3 fb_vlight(float3 a, float3 b) { float3 lo = fb_cburn(a, 2.0 * b); float3 hi = fb_cdodge(a, 2.0 * b - 1.0); return lerp(lo, hi, step(0.5, b)); }\n"
+    "float fb_hue2rgb(float f1, float f2, float hue) {\n"
+    "    if (hue < 0.0) hue += 1.0; else if (hue > 1.0) hue -= 1.0;\n"
+    "    if (6.0 * hue < 1.0) return f1 + (f2 - f1) * 6.0 * hue;\n"
+    "    if (2.0 * hue < 1.0) return f2;\n"
+    "    if (3.0 * hue < 2.0) return f1 + (f2 - f1) * ((2.0 / 3.0) - hue) * 6.0;\n"
+    "    return f1;\n"
+    "}\n"
+    "float3 fb_hsl2rgb(float3 hsl) {\n"
+    "    if (hsl.y == 0.0) return hsl.zzz;\n"
+    "    float f2 = hsl.z < 0.5 ? hsl.z * (1.0 + hsl.y) : (hsl.z + hsl.y) - (hsl.y * hsl.z);\n"
+    "    float f1 = 2.0 * hsl.z - f2;\n"
+    "    return float3(fb_hue2rgb(f1, f2, hsl.x + (1.0 / 3.0)), fb_hue2rgb(f1, f2, hsl.x), fb_hue2rgb(f1, f2, hsl.x - (1.0 / 3.0)));\n"
+    "}\n"
+    "float3 fb_rgb2hsl(float3 c) {\n"
+    "    float fmin = min(min(c.r, c.g), c.b);\n"
+    "    float fmax = max(max(c.r, c.g), c.b);\n"
+    "    float delta = fmax - fmin;\n"
+    "    float3 hsl = float3(0.0, 0.0, (fmax + fmin) / 2.0);\n"
+    "    if (delta != 0.0) {\n"
+    "        if (hsl.z < 0.5) hsl.y = delta / (fmax + fmin); else hsl.y = delta / (2.0 - fmax - fmin);\n"
+    "        float deltaR = (((fmax - c.r) / 6.0) + (delta / 2.0)) / delta;\n"
+    "        float deltaG = (((fmax - c.g) / 6.0) + (delta / 2.0)) / delta;\n"
+    "        float deltaB = (((fmax - c.b) / 6.0) + (delta / 2.0)) / delta;\n"
+    "        if (c.r == fmax) hsl.x = deltaB - deltaG;\n"
+    "        else if (c.g == fmax) hsl.x = (1.0 / 3.0) + deltaR - deltaB;\n"
+    "        else if (c.b == fmax) hsl.x = (2.0 / 3.0) + deltaG - deltaR;\n"
+    "        if (hsl.x < 0.0) hsl.x += 1.0; else if (hsl.x > 1.0) hsl.x -= 1.0;\n"
+    "    }\n"
+    "    return hsl;\n"
+    "}\n"
     "float3 fb_ab(int mode, float3 a, float3 b, float o) {\n"
     "    float3 r = lerp(a, b, o);\n"
     "    if (mode == 12) r = lerp(a, fb_sl(a, b), o);\n"
@@ -21322,6 +21735,8 @@ const char kFbGpuPS[] =
     "    else if (mode == 24) r = lerp(a, (a + b) * 0.5, o);\n"
     "    else if (mode == 31) r = a + b * o;\n"
     "    else if (mode == 32) r = lerp(a, a + a * b, o);\n"
+    "    else if (mode == 30) { float3 aa = saturate(a); r = lerp(aa, max(aa.r, max(aa.g, aa.b)) * saturate(b), o); }\n"
+    "    else if (mode == 29) { float3 aa = saturate(a); float3 ah = fb_rgb2hsl(aa); float3 bh = fb_rgb2hsl(saturate(b)); r = lerp(aa, fb_hsl2rgb(float3(ah.x, ah.y, bh.z)), o); }\n"
     "    return r;\n"
     "}\n"
     "struct PSIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 col : COLOR0; };\n"
@@ -21410,7 +21825,67 @@ const char kFbGpuPS[] =
     "        if (spin0.w > 0.5) smk *= tex8.Sample(smp8, i.uv).r;\n"
     "        fbase = lerp(fbase, spx, smk);\n"
     "    }\n"
-    "    float4 o = fbase * i.col;\n"
+        "    if (vhs0.x > 0.5) {\n"
+    "        float vtime = vhs2.y;\n"
+    "        float vtf = frac(vtime);\n"
+    "        float vsc = vhs0.z, vasp = vhs2.z;\n"
+    "        float vn0x = (i.uv.x + vtf) * vsc * vasp;\n"
+    "        float vn0y = (i.uv.y + vtf) * vsc;\n"
+    "        float vn1x = (i.uv.x - vtf * 2.5) * vsc * 0.52 * vasp;\n"
+    "        float vn1y = (i.uv.y - vtf * 2.5) * vsc * 0.52;\n"
+    "        float vvx = vn0x * 0.1, vvy = vn0y * 10.0;\n"
+    "        float vvz = vn1x * 0.01, vvw = vn1y * 2.0;\n"
+    "        float vch = min(vhs0.w, 0.1);\n"
+    "        float vg1 = 0.5 + 0.25 * sin(vtime * 22.0);\n"
+    "        float vg2 = 0.5 + 0.25 * sin(vtime * 14.0);\n"
+    "        float vg3 = 0.5 + 0.25 * sin(vtime * 26.0);\n"
+    "        float vgx = vch * (vg1 * vg1 * (3.0 - 2.0 * vg1)) * 0.0019;\n"
+    "        float vgy = vch * (vg2 * vg2 * (3.0 - 2.0 * vg2)) * 0.0021;\n"
+    "        float vgz = vch * (vg3 * vg3 * (3.0 - 2.0 * vg3)) * 0.0017;\n"
+    "        float vglx = i.uv.x + vgx + 0.005 * vch;\n"
+    "        float vgly = i.uv.y + 0.004 * vch + vgx;\n"
+    "        float vglz = i.uv.x + vgy - 0.0005 * vch - vgz - 0.006 * vch;\n"
+    "        float vglw = i.uv.y - 0.0045 * vch;\n"
+    "        float vdb = sin(vtime);\n"
+    "        float vdsgn = vdb > 0.0 ? 1.0 : (vdb < 0.0 ? -1.0 : 0.0);\n"
+    "        vdb = vdsgn * pow(abs(max(0.00001, vdb)), 4.0);\n"
+    "        float vdspan = 0.01 * vhs1.w;\n"
+    "        float vdax = abs(frac(vtime * vhs1.z) - i.uv.y);\n"
+    "        float vdb2 = saturate((vdspan - vdax) / max(vdspan, 1e-9));\n"
+    "        vdb2 = vdb2 * vdb2 * (3.0 - 2.0 * vdb2);\n"
+    "        float vdx = vdb * vhs1.y * 0.02 * vdb2 * vhs0.y;\n"
+    "        float2 vs1 = tex11.Sample(smp11, float2(vvx, vvy)).rg;\n"
+    "        float2 vs2 = tex11.Sample(smp11, float2(vvz, vvw)).rg;\n"
+    "        float valim = pow(max(vhs1.x, 0.0001), 0.2);\n"
+    "        float varta = (vsc >= 0.001 ? 1.0 : 0.0) * (vs1.x * valim >= 0.9 ? 1.0 : 0.0) * (vs2.x * valim >= 0.9 ? 1.0 : 0.0) * vs1.y * vs2.y;\n"
+    "        float valimc = pow(max(vhs0.w, 0.0001), 0.2);\n"
+    "        float vartac = vs1.x * vs2.x * valimc * vs1.y * vs2.y;\n"
+    "        float vln = tex11.Sample(smp11, float2(vtime, vvw)).r;\n"
+    "        float vlo = (vln >= 0.9 ? 1.0 : 0.0) * 0.005 * vhs2.x;\n"
+    "        float vxo = vhs0.y * vartac * vhs0.w * 0.1 + vlo;\n"
+    "        vglx += vlo;\n"
+    "        vglz += vlo;\n"
+    "        float vblend = vhs3.z > 0.5 ? tex12.Sample(smp12, i.uv).r : 1.0;\n"
+    "        float4 vorig = tex0.Sample(smp0, wwuv + float2((vxo + vdx) * vblend, 0.0));\n"
+    "        float vgch = tex0.Sample(smp0, wwuv + float2((vglx - i.uv.x) + vdx, vgly - i.uv.y)).g;\n"
+    "        float vbch = tex0.Sample(smp0, wwuv + float2((vglz - i.uv.x) + vdx, vglw - i.uv.y)).b;\n"
+    "        float3 vn1 = tex11.Sample(smp11, float2(vn0x, vn0y)).rgb;\n"
+    "        float3 vn2 = tex11.Sample(smp11, float2(vn1x, vn1y)).gbr;\n"
+    "        if (vhs3.x > 0.5) {\n"
+    "            vn1 = dot(vn1, float3(0.11, 0.59, 0.3)).xxx;\n"
+    "            vn2 = dot(vn2, float3(0.11, 0.59, 0.3)).xxx;\n"
+    "        }\n"
+    "        float3 vnz = saturate(vn1 * vn2);\n"
+    "        float3 valb = float3(vorig.r, vgch, vbch);\n"
+    "        valb = fb_ab((int)(vhs2.w + 0.5), valb, vnz, 0.1);\n"
+    "        float3 vdodge = min(valb + smoothstep(0.7, 1.0, vnz), 1.0);\n"
+    "        valb = lerp(valb, vdodge, 0.1);\n"
+    "        if (vhs3.y > 0.5) valb = lerp(valb, 1.0 - valb, varta);\n"
+    "        else valb += varta;\n"
+    "        float vw = vhs0.y * vblend;\n"
+    "        fbase = saturate(float4(lerp(vorig.rgb, valb, vw), vorig.a));\n"
+    "    }\n"
+"    float4 o = fbase * i.col;\n"
     "    float3 rgb = o.a > 1e-6 ? o.rgb / o.a : float3(0.0, 0.0, 0.0);\n"
     "    rgb = float3(dot(row0, float4(rgb, 1.0)), dot(row1, float4(rgb, 1.0)), dot(row2, float4(rgb, 1.0)));\n"
     "    float vib = cpad.x;\n"
@@ -22284,7 +22759,7 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
         }
         {
             D3D11_BUFFER_DESC cbd = {};
-            cbd.ByteWidth = 544; /* + clouds rows (M3.20) */
+            cbd.ByteWidth = 608; /* + vhs rows (M3.21) */
             cbd.Usage = D3D11_USAGE_DYNAMIC;
             cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -22483,7 +22958,8 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
                     !upload_aux(ef.ripple_mask.get()) || !upload_aux(ef.flow_mask.get()) ||
                     !upload_aux(ef.flow_phase.get()) || !upload_aux(ef.spin_mask.get()) ||
                     !upload_aux(ef.rays_mask.get()) || !upload_aux(ef.rays_noise_tex.get()) ||
-                    !upload_aux(ef.cloud_noise.get()) || !upload_aux(ef.cloud_mask.get()))
+                    !upload_aux(ef.cloud_noise.get()) || !upload_aux(ef.cloud_mask.get()) ||
+                    !upload_aux(ef.vhs_noise.get()) || !upload_aux(ef.vhs_mask.get()))
                     return fail(-4);
             }
             if (!t) continue;
@@ -22640,6 +23116,8 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         ID3D11ShaderResourceView *aux8_srv = nullptr; /* M3.16 spin opacity mask bound at t8/s8 */
         ID3D11ShaderResourceView *aux9_srv = nullptr; /* M3.20 clouds noise texture bound at t9/s9 */
         ID3D11ShaderResourceView *aux10_srv = nullptr; /* M3.20 clouds opacity mask bound at t10/s10 */
+        ID3D11ShaderResourceView *aux11_srv = nullptr; /* M3.21 vhs noise texture bound at t11/s11 */
+        ID3D11ShaderResourceView *aux12_srv = nullptr; /* M3.21 vhs opacity mask bound at t12/s12 */
         std::vector<RaysLook> rays; /* M3.18 godrays chain (uses the shared fullscreen comp quad) */
     };
     try {
@@ -23143,6 +23621,14 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                     if (cmt != g->srvs.end()) items.back().aux10_srv = cmt->second;
                 }
             }
+            if (look.post.vhs_on && look.post.vhs_noise) {
+                auto vit = g->srvs.find(std::make_pair(look.post.vhs_noise, 0));
+                if (vit != g->srvs.end()) items.back().aux11_srv = vit->second;
+                if (look.post.vhs_mask) {
+                    auto vmt = g->srvs.find(std::make_pair(look.post.vhs_mask, 0));
+                    if (vmt != g->srvs.end()) items.back().aux12_srv = vmt->second;
+                }
+            }
             if (!look.rays.empty()) {
                 items.back().blur = true; /* render offscreen, then run the rays chain */
                 items.back().rays = look.rays;
@@ -23205,7 +23691,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         auto set_color_cb = [&](const ColorXf &xf, const ColorPost &post) {
             D3D11_MAPPED_SUBRESOURCE cm = {};
             if (SUCCEEDED(ctx->Map(g->cb_color, 0, D3D11_MAP_WRITE_DISCARD, 0, &cm)) && cm.pData) {
-                const float rows[136] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
+                const float rows[152] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
                                         (float)xf.m[1][0], (float)xf.m[1][1], (float)xf.m[1][2], (float)xf.m[1][3],
                                         (float)xf.m[2][0], (float)xf.m[2][1], (float)xf.m[2][2], (float)xf.m[2][3],
                                         (float)post.vibrance, (float)post.posterize, (float)post.threshold,
@@ -23262,7 +23748,16 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                                         (float)post.cloud_inv[3], (float)post.cloud_inv[4], (float)post.cloud_inv[5],
                                         0.0f,
                                         (float)post.cloud_inv[6], (float)post.cloud_inv[7], (float)post.cloud_inv[8],
-                                        0.0f};
+                                        0.0f,
+                                        post.vhs_on ? 1.0f : 0.0f, (float)post.vhs_strength, (float)post.vhs_scale,
+                                        (float)post.vhs_chromatic,
+                                        (float)post.vhs_artifacts, (float)post.vhs_distortion_strength,
+                                        (float)post.vhs_distortion_speed, (float)post.vhs_distortion_width,
+                                        (float)post.vhs_tracking, (float)post.vhs_time, (float)post.vhs_aspect,
+                                        (float)post.vhs_blend,
+                                        post.vhs_greyscale ? 1.0f : 0.0f,
+                                        post.vhs_invert_artifacts ? 1.0f : 0.0f,
+                                        post.vhs_mask ? 1.0f : 0.0f, 0.0f};
                 memcpy(cm.pData, rows, sizeof(rows));
                 ctx->Unmap(g->cb_color, 0);
             }
@@ -23422,6 +23917,8 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 ID3D11ShaderResourceView *aux8 = it.aux8_srv ? it.aux8_srv : g->white_srv;
                 ID3D11ShaderResourceView *aux9 = it.aux9_srv ? it.aux9_srv : g->white_srv;
                 ID3D11ShaderResourceView *aux10 = it.aux10_srv ? it.aux10_srv : g->white_srv;
+                ID3D11ShaderResourceView *aux11 = it.aux11_srv ? it.aux11_srv : g->white_srv;
+                ID3D11ShaderResourceView *aux12 = it.aux12_srv ? it.aux12_srv : g->white_srv;
                 ID3D11SamplerState *asmp = g->sampler_linear_wrap;
                 ctx->PSSetShaderResources(1, 1, &aux);
                 ctx->PSSetShaderResources(2, 1, &aux2);
@@ -23433,6 +23930,8 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 ctx->PSSetShaderResources(8, 1, &aux8);
                 ctx->PSSetShaderResources(9, 1, &aux9);
                 ctx->PSSetShaderResources(10, 1, &aux10);
+                ctx->PSSetShaderResources(11, 1, &aux11);
+                ctx->PSSetShaderResources(12, 1, &aux12);
                 ctx->PSSetSamplers(1, 1, &asmp);
                 ctx->PSSetSamplers(2, 1, &asmp);
                 ctx->PSSetSamplers(3, 1, &asmp);
@@ -23443,6 +23942,8 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 ctx->PSSetSamplers(8, 1, &asmp);
                 ctx->PSSetSamplers(9, 1, &asmp);
                 ctx->PSSetSamplers(10, 1, &asmp);
+                ctx->PSSetSamplers(11, 1, &asmp);
+                ctx->PSSetSamplers(12, 1, &asmp);
             }
             if (it.snapshot) {
                 /* M3.8: capture everything drawn so far, then redraw the snapshot through this quad. */
@@ -26135,6 +26636,76 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(cls);
                 fb_win_scene_close(cls);
+            }
+        }
+
+        /* M3.21: stock vhs effect GPU vs CPU at 256x144 (t=0), plus pixel spot checks. */
+        if (result == 0) {
+            const char *vdir = "tests/fixtures/we-vhs";
+            FbScene *vhs = nullptr;
+            if (fb_win_scene_open((const uint8_t *)vdir, strlen(vdir), &vhs, nullptr, 0) != 0 || !vhs) {
+                result = -194;
+            } else {
+                if (fb_win_scene_gpu_prepare(vhs, dev, ctx, nullptr, 0) != 0) {
+                    result = -194;
+                } else {
+                    fb_win_scene_set_time(vhs, 0.0);
+                    if (fb_win_scene_gpu_draw(vhs, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -195;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mVh = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mVh);
+                        if (FAILED(hr) || !mVh.pData) {
+                            result = -195;
+                        } else {
+                            if (fb_win_scene_compose(vhs, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -195;
+                            } else {
+                                size_t badVh = 0;
+                                int mdVh = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mVh.pData), mVh.RowPitch,
+                                                    cpu.data(), W, H, &badVh, &mdVh)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-vhs: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badVh, W * H, mdVh);
+                                    result = -196;
+                                } else {
+                                    const uint8_t *vrA =
+                                        reinterpret_cast<const uint8_t *>(mVh.pData) + (size_t)65 * mVh.RowPitch;
+                                    const uint8_t *vrB =
+                                        reinterpret_cast<const uint8_t *>(mVh.pData) + (size_t)96 * mVh.RowPitch;
+                                    const uint8_t *vrBg =
+                                        reinterpret_cast<const uint8_t *>(mVh.pData) + (size_t)16 * mVh.RowPitch;
+                                    const uint8_t *crA = cpu.data() + (size_t)65 * (size_t)W * 4;
+                                    const uint8_t *crB = cpu.data() + (size_t)96 * (size_t)W * 4;
+                                    auto close_to = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                                    /* GPU readback is RGBA, CPU compose is BGRA: (171,65) R201 G114 B103,
+                                     * (171,96) R209 G171 B158, bg (16,16) R26 G51 B77. */
+                                    if (!close_to(vrA[171 * 4 + 0], 201, 9) || !close_to(vrA[171 * 4 + 1], 114, 9) ||
+                                        !close_to(vrA[171 * 4 + 2], 103, 9) || !close_to(crA[171 * 4 + 2], 201, 9) ||
+                                        !close_to(vrB[171 * 4 + 0], 209, 9) || !close_to(vrB[171 * 4 + 1], 171, 9) ||
+                                        !close_to(vrB[171 * 4 + 2], 158, 9) || !close_to(crB[171 * 4 + 0], 158, 9) ||
+                                        !close_to(vrBg[16 * 4 + 0], 26, 5) || !close_to(vrBg[16 * 4 + 1], 51, 5) ||
+                                        !close_to(vrBg[16 * 4 + 2], 77, 5)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest vhs pixel: gpu=(%d,%d,%d)/(%d,%d,%d) "
+                                                "cpu=%d/%d bg=(%d,%d,%d)\n",
+                                                vrA[171 * 4 + 0], vrA[171 * 4 + 1], vrA[171 * 4 + 2],
+                                                vrB[171 * 4 + 0], vrB[171 * 4 + 1], vrB[171 * 4 + 2],
+                                                crA[171 * 4 + 2], crB[171 * 4 + 0], vrBg[16 * 4 + 0],
+                                                vrBg[16 * 4 + 1], vrBg[16 * 4 + 2]);
+                                        result = -197;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(vhs);
+                fb_win_scene_close(vhs);
             }
         }
     } while (0);

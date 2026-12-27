@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "sky", "image": "models/ramp.json", "origin": "32 18 0", "size": "24 24", "color": "1 1 1", "alpha": 1.0, "visible": true,
+      "effects": [ { "file": "effects/vhs/effect.json", "passes": [ {
+        "combos": { "BLENDMODE": 12, "GREYSCALE": 0, "INVERTARTIFACTS": 1 },
+        "constantshadervalues": {
+          "strength": 1.0,
+          "scale": 0.5,
+          "chromatic": 0.6,
+          "artifacts": 3.0,
+          "distortionstrength": 2.0,
+          "distortionspeed": 0.5625,
+          "distortionwidth": 2.0,
+          "tracking": 1.5
+        }, "textures": [null, "materials/noise.tex", "materials/mask.tex"] } ] } ] }
+  ]
+}

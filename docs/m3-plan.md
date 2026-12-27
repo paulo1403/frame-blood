@@ -424,6 +424,17 @@ deferred (`docs/linux-status.md`).
   gain modes 3/8/14/17; CPU fb_cloud_apply in fb_xf_apply_d + fb_xf_premul WRITEALPHA; GPU aux t9/t10
   (cloud noise/mask), crow0..crow9 cbuffer 544 B, same PS block; fx_playing when speed != 0; fixture
   we-clouds (-366..-369, GPU -190..-193); corpus 309/309, unsupported-effect scenes 128 -> 118.
+- **M3.21 stock `vhs` effect (DONE, 0.83.0)**: EffectKind::Vhs (33) + parsing (strength, scale,
+  chromatic, artifacts, distortionstrength/speed/width, tracking; BLENDMODE default 12, GREYSCALE,
+  INVERTARTIFACTS default 1; noise textures[1] default util/noise, mask textures[2] enables MASK);
+  vhs.vert/frag: frac-time noise UVs + VHS-noise UVs, chromatic glitch G/B taps + glint offsets,
+  distortion band, artifact threshold taps, tracking line offset, xOffset; mask-scaled orig sample +
+  glitch stages, noise product (optional greyscale) -> ApplyBlending(0.1) + linear-dodge opacity,
+  artifact invert/add, final mix(orig, albedo, strength*mask). CPU raster_layer after spin
+  (sample_ltex multi-tap); GPU aux11 noise/aux12 mask (t11/t12 s11/s12), vhs0..3 cbuffer 608 B, PS
+  block after spin; fb_apply_blending3/fb_ab add 29/30 (luminosity/tint); fx_playing when strength
+  or tracking > 0; old previewvhs ignored. Fixtures tools/make_vhs_fixture.ps1/we-vhs (-370..-373,
+  GPU -194..-197); corpus 309/309, unsupported-effect scenes 118 -> 105.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

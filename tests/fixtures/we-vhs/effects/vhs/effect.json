@@ -1,0 +1,1 @@
+{ "name": "vhs", "passes": [ { "material": "materials/effects/vhs.json" } ] }
