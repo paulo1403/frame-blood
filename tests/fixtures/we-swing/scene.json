@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "page", "image": "models/ramp.json", "origin": "32 18 0", "size": "24 24", "color": "1 1 1", "alpha": 1.0, "visible": true,
+      "effects": [ { "file": "effects/swing/effect.json", "passes": [ {
+        "combos": { "DOUBLESIDED": 0, "NOISE": 0, "MASK": 1 },
+        "constantshadervalues": {
+          "point0": "0.25 0.5",
+          "point1": "0.75 0.5",
+          "size": 0.4,
+          "center": 0.5,
+          "feather": 0.05,
+          "amount": 0.5,
+          "speed": 2.0,
+          "phase": 0.0
+        }, "textures": [null, "materials/mask.tex"] } ] } ] }
+  ]
+}

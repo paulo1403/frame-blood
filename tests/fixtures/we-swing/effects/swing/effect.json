@@ -1,0 +1,1 @@
+{ "name": "swing", "passes": [ { "material": "materials/effects/swing.json" } ] }
