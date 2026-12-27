@@ -50,6 +50,9 @@ jobs:
             Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files\LLVM\bin"
           }
 
+      - name: Fetch packages
+        run: blood pkg fetch
+
       - name: Build
         run: blood build frame_blood.main -o ${{ matrix.binary }}
 
