@@ -2056,7 +2056,7 @@ struct LayerTween {
  * Built-in stock effect names recognised by path (effects/<kind>/effect.json) or by the
  * project-local effect definition/material text. Parameters are read from every pass's
  * constantshadervalues with the editor's ui_editor_properties_* uniforms. */
-enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26, WaterRipple = 27, WaterFlow = 28, Spin = 29, GodRays = 30, Shine = 31, Clouds = 32, Vhs = 33, Iris = 34 };
+enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26, WaterRipple = 27, WaterFlow = 28, Spin = 29, GodRays = 30, Shine = 31, Clouds = 32, Vhs = 33, Iris = 34, Perspective = 35 };
 
 constexpr double kBlurPxPerScale = 8.0;
 constexpr int kMaxBlurRadiusPx = 64;
@@ -2150,6 +2150,9 @@ struct ColorPost {
     double iris_dx = 0.0, iris_dy = 0.0;
     double iris_eye[3] = {1.0, 1.0, 1.0};
     const Texture *iris_mask = nullptr;
+    /* M3.23 stock perspective: inverse(squareToQuad(point0..3)) UV warp + z/inside mask */
+    bool persp_on = false, persp_repeat = false;
+    double persp_inv[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
 };
 
 struct ShaderFx;
@@ -2244,6 +2247,9 @@ struct LayerEffect {
     double iris_eye[3] = {1.0, 1.0, 1.0};
     bool iris_mask_combo = false, iris_background = false;
     std::shared_ptr<Texture> iris_mask;
+    /* M3.23 stock perspective: point0..3 homography + REPEAT combo */
+    double persp_inv[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    bool persp_repeat = false;
     /* M3.18 stock godrays (half-res downsample/cast/gaussian/combine rays pipeline) */
     bool rays_noise = true;
     double rays_threshold = 0.5, rays_noise_amount = 0.4, rays_noise_smooth = 0.2;
@@ -7237,6 +7243,7 @@ static int fb_effect_kind_token(const std::string &text) {
     if (l.find("clouds") != std::string::npos) return (int)EffectKind::Clouds;
     if (l.find("vhs") != std::string::npos) return (int)EffectKind::Vhs;
     if (l.find("iris") != std::string::npos) return (int)EffectKind::Iris;
+    if (l.find("perspective") != std::string::npos) return (int)EffectKind::Perspective;
     return -1;
 }
 
@@ -11630,6 +11637,55 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &tex
             }
             break;
         }
+        case EffectKind::Perspective: {
+            /* M3.23 stock perspective: g_Point0..3 (vec2 corners, defaults 0 0 / 1 0 / 1 1 / 0 1)
+             * + combo REPEAT (default 0). xform = inverse(squareToQuad(p0..p3)) maps the layer
+             * quad UV to the source texture UV. Legacy preview-only combos/constants (MODE,
+             * Top/Bottom/Left/Right from assets/effects/perspective/preview) are not part of the
+             * stock perspective shader and are ignored (identity points -> no-op). */
+            auto pcvec = [&](std::initializer_list<const char *> keys, double *out, int n) {
+                for (const char *k : keys) {
+                    if (fb_passes_const_vec(inst_passes, k, out, n)) return true;
+                    if (fb_passes_const_vec(def_passes, k, out, n)) return true;
+                }
+                return false;
+            };
+            auto pcombo = [&](const char *name, double fallback) {
+                for (int sel = 0; sel < 2; sel++) {
+                    const Json *ps = sel == 0 ? inst_passes : def_passes;
+                    if (!ps || ps->type != Json::Arr) continue;
+                    for (int pi = (int)ps->a.size() - 1; pi >= 0; pi--) {
+                        const Json &p = ps->a[(size_t)pi];
+                        if (p.type != Json::Obj) continue;
+                        const Json *cb = p.get("combos");
+                        if (!cb || cb->type != Json::Obj) continue;
+                        const Json *cv = cb->get(name);
+                        if (!cv) continue;
+                        const Json *dv = fb_dyn_value(cv);
+                        double v = 0.0;
+                        if (dv && fb_json_num(dv, v)) return v;
+                        bool b = false;
+                        if (dv && fb_json_bool(dv, b)) return b ? 1.0 : 0.0;
+                    }
+                }
+                return fallback;
+            };
+            double pts[4][2] = {{0.0, 0.0}, {1.0, 0.0}, {1.0, 1.0}, {0.0, 1.0}};
+            const char *pkeys[4][3] = {{"point0", "Point0", "ui_editor_properties_point0"},
+                                        {"point1", "Point1", "ui_editor_properties_point1"},
+                                        {"point2", "Point2", "ui_editor_properties_point2"},
+                                        {"point3", "Point3", "ui_editor_properties_point3"}};
+            for (int pi = 0; pi < 4; pi++) {
+                double pv[2] = {pts[pi][0], pts[pi][1]};
+                if (pcvec({pkeys[pi][0], pkeys[pi][1], pkeys[pi][2]}, pv, 2)) {
+                    if (std::isfinite(pv[0])) pts[pi][0] = pv[0];
+                    if (std::isfinite(pv[1])) pts[pi][1] = pv[1];
+                }
+            }
+            fb_cloud_inv_quad(pts, le.persp_inv);
+            le.persp_repeat = pcombo("REPEAT", 0.0) != 0.0;
+            break;
+        }
         case EffectKind::CustomShader: {
             /* M3.4a/c: project-local GLSL-subset post-effect passes chained (passes[].shader;
              * pass N>0 reads pass N-1 output as its primary sampler; passes[].textures maps
@@ -15365,6 +15421,13 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
             cp.iris_dy = day * ef.iris_scale[1] * 0.001;
             break;
         }
+        case EffectKind::Perspective: {
+            ColorPost &cp = lk.post;
+            cp.persp_on = true;
+            cp.persp_repeat = ef.persp_repeat;
+            for (int k = 0; k < 9; k++) cp.persp_inv[k] = ef.persp_inv[k];
+            break;
+        }
         case EffectKind::GodRays:
         case EffectKind::Shine: {
             RaysLook rl;
@@ -16295,6 +16358,42 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                             }
                         }
                     }
+                    double persp_mask = 1.0;
+                    if (look.post.persp_on) {
+                        /* M3.23 stock perspective (perspective.vert/frag): row-vector homography
+                         * (u,v,1) * xform (fb_cloud_inv_quad = inverse(squareToQuad(p0..p3))),
+                         * texCoord = xy / z, mask = step(0,z) times inside-[0,1]^2 unless REPEAT
+                         * (then frac). The texCoord replaces the layer sample UV (sprite-frame
+                         * mapped, then scroll affine when scroll is also present). The quad UVs
+                         * (u,v) feed the homography, matching stock a_TexCoord. */
+                        const double *m = look.post.persp_inv;
+                        const double pz = u * m[2] + v * m[5] + m[8];
+                        double ptx = 0.0, pty = 0.0;
+                        persp_mask = 0.0;
+                        if (std::fabs(pz) >= 1e-9) {
+                            const double px = u * m[0] + v * m[3] + m[6];
+                            const double py = u * m[1] + v * m[4] + m[7];
+                            if (std::isfinite(px) && std::isfinite(py)) {
+                                ptx = px / pz;
+                                pty = py / pz;
+                                persp_mask = pz >= 0.0 ? 1.0 : 0.0;
+                                if (look.post.persp_repeat) {
+                                    ptx -= std::floor(ptx);
+                                    pty -= std::floor(pty);
+                                } else if (!(ptx >= 0.0 && ptx <= 1.0 && pty >= 0.0 && pty <= 1.0)) {
+                                    persp_mask = 0.0;
+                                }
+                            }
+                        }
+                        su = sp_u0 + sp_ax * ptx + sp_bx * pty;
+                        sv = sp_v0 + sp_ay * ptx + sp_by * pty;
+                        if (look.has_scroll) {
+                            su = su * look.u_scale + look.u_add;
+                            sv = sv * look.v_scale + look.v_add;
+                            su -= std::floor(su);
+                            sv -= std::floor(sv);
+                        }
+                    }
                     double iris_m = 1.0;
                     if (look.post.iris_on) {
                         /* M3.22 stock iris: mask = mask_tex(uv).r (1 without a mask); layer is sampled
@@ -16364,6 +16463,12 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                     };
                     double pr, pg, pb, pa;
                     sample_ltex(su, sv, pr, pg, pb, pa, look.has_scroll);
+                    /* M3.23 perspective: mask multiplies the premultiplied sample (rgb + a), like
+                     * the GPU fbase *= pmask and stock gl_FragColor.a *= mask on straight alpha. */
+                    pr *= persp_mask;
+                    pg *= persp_mask;
+                    pb *= persp_mask;
+                    pa *= persp_mask;
                     if (look.post.iris_on && look.post.iris_mask_on && look.post.iris_background) {
                         /* M3.22 stock iris BACKGROUND: irisMask = mask_tex(uv + da*mask).r;
                          * straight mix(eye, iris, irisMask) on the premultiplied sample is
@@ -21812,6 +21917,57 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -374;
             }
         }
+
+        /* M3.23 stock perspective: xform = inverse(squareToQuad(point0..3)), v = (u,v,1)*xform,
+         * texCoord = v.xy/v.z, mask = step(0,v.z) * (inside [0,1]^2 unless REPEAT frac), layer
+         * sample * mask. Fixture: 64x36 clear 0.1 0.2 0.3, two 24x24 non-linear pattern layers at
+         * (32,18) REPEAT=0 and (48,18) REPEAT=1 with non-affine points 0 0 / 1 0 / 1.35 0.25 /
+         * 0.1 0.2. Expected values derived with an independent node reference of perspective.vert/
+         * frag + CPU bilinear clamp sampling (calc_perspective.js). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-perspective";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "unsupported") != nullptr || strstr(diag, "ignored") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -378;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto inr = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -379;
+                }
+                /* REPEAT=0 warped layer: (31,8) B79 G43 R188, (33,9) B189 G195 R46, (22,7)
+                 * B198 G36 R14; REPEAT=1 wrapped layer: (36,23) B234 G72 R141, (47,16) B26 G29
+                 * R226, (37,29) B243 G52 R68 (wrapped visible where REPEAT=0 masks out). */
+                if (!inr(at(31, 8, 0), 79, 9) || !inr(at(31, 8, 1), 43, 9) || !inr(at(31, 8, 2), 188, 9) ||
+                    !inr(at(33, 9, 0), 189, 9) || !inr(at(33, 9, 1), 195, 9) || !inr(at(33, 9, 2), 46, 9) ||
+                    !inr(at(22, 7, 0), 198, 9) || !inr(at(22, 7, 1), 36, 9) || !inr(at(22, 7, 2), 14, 9) ||
+                    !inr(at(36, 23, 0), 234, 9) || !inr(at(36, 23, 1), 72, 9) || !inr(at(36, 23, 2), 141, 9) ||
+                    !inr(at(47, 16, 0), 26, 9) || !inr(at(47, 16, 1), 29, 9) || !inr(at(47, 16, 2), 226, 9) ||
+                    !inr(at(37, 29, 0), 243, 9) || !inr(at(37, 29, 1), 52, 9) || !inr(at(37, 29, 2), 68, 9)) {
+                    fb_win_scene_close(fx);
+                    return -380;
+                }
+                /* masked-out layer pixels (texcoord outside [0,1]^2, REPEAT=0) and clear bg show
+                 * the 0.1 0.2 0.3 clear colour (B77 G51 R26). */
+                if (!inr(at(30, 25, 0), 77, 4) || !inr(at(30, 25, 1), 51, 4) || !inr(at(30, 25, 2), 26, 4) ||
+                    !inr(at(35, 20, 0), 77, 4) || !inr(at(35, 20, 1), 51, 4) || !inr(at(35, 20, 2), 26, 4) ||
+                    !inr(at(8, 8, 0), 77, 4) || !inr(at(8, 8, 1), 51, 4) || !inr(at(8, 8, 2), 26, 4)) {
+                    fb_win_scene_close(fx);
+                    return -381;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -378;
+            }
+        }
         return 0;
     }
     return 0;
@@ -21890,7 +22046,7 @@ const char kFbGpuVS[] =
     "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.pos, 0.0, 1.0); o.uv = i.uv; o.col = i.col; return o; }\n";
 
 const char kFbGpuPS[] =
-    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; float4 rrow0; float4 rrow1; float4 rrow2; float4 wflow0; float4 wflow1; float4 wflow2; float4 spin0; float4 spin1; float4 spin2; float4 crow0; float4 crow1; float4 crow2; float4 crow3; float4 crow4; float4 crow5; float4 crow6; float4 crow7; float4 crow8; float4 crow9; float4 vhs0; float4 vhs1; float4 vhs2; float4 vhs3; float4 irow0; float4 irow1; };\n"
+    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; float4 rrow0; float4 rrow1; float4 rrow2; float4 wflow0; float4 wflow1; float4 wflow2; float4 spin0; float4 spin1; float4 spin2; float4 crow0; float4 crow1; float4 crow2; float4 crow3; float4 crow4; float4 crow5; float4 crow6; float4 crow7; float4 crow8; float4 crow9; float4 vhs0; float4 vhs1; float4 vhs2; float4 vhs3; float4 irow0; float4 irow1; float4 pxrow0; float4 pxrow1; float4 pxrow2; };\n"
     "Texture2D tex0 : register(t0);\n"
     "Texture2D tex1 : register(t1);\n"
     "Texture2D tex2 : register(t2);\n"
@@ -22024,13 +22180,28 @@ const char kFbGpuPS[] =
     "        if (rrow2.y > 0.5) rmask = tex5.Sample(smp5, i.uv).r;\n"
     "        wwuv += rn.xy * (rrow0.y * rrow0.y * rmask);\n"
     "    }\n"
-"    float2 idisp = float2(0.0, 0.0);\n"
+"    float pmask = 1.0;\n"
+    "    if (pxrow0.w > 0.5) {\n"
+    "        float3 pq = float3(i.uv.x * pxrow0.x + i.uv.y * pxrow1.x + pxrow2.x, i.uv.x * pxrow0.y + i.uv.y * pxrow1.y + pxrow2.y, i.uv.x * pxrow0.z + i.uv.y * pxrow1.z + pxrow2.z);\n"
+    "        float pz = pq.z;\n"
+    "        pmask = pz >= 0.0 ? 1.0 : 0.0;\n"
+    "        float pzd = abs(pz) < 1e-9 ? 1.0 : pz;\n"
+    "        float2 puv = pq.xy / pzd;\n"
+    "        if (pxrow1.w > 0.5) puv = frac(puv);\n"
+    "        else {\n"
+    "            pmask *= step(abs(puv.x - 0.5), 0.5);\n"
+    "            pmask *= step(abs(puv.y - 0.5), 0.5);\n"
+    "        }\n"
+    "        wwuv = puv;\n"
+    "    }\n"
+    "    float2 idisp = float2(0.0, 0.0);\n"
     "    if (irow0.x > 0.5) {\n"
     "        float im0 = irow0.w > 0.5 ? tex13.Sample(smp13, i.uv).r : 1.0;\n"
     "        idisp = float2(irow0.y, irow0.z) * im0;\n"
     "        wwuv += idisp;\n"
     "    }\n"
     "    float4 fbase = tex0.Sample(smp0, wwuv);\n"
+    "    fbase *= pmask;\n"
     "    if (irow0.x > 0.5 && irow0.w > 0.5 && irow1.x > 0.5) {\n"
     "        float im1 = tex13.Sample(smp13, i.uv + idisp).r;\n"
     "        fbase.rgb = lerp(irow1.yzw * fbase.a, fbase.rgb, im1);\n"
@@ -23011,7 +23182,7 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
         }
         {
             D3D11_BUFFER_DESC cbd = {};
-            cbd.ByteWidth = 640; /* + iris rows (M3.22) */
+            cbd.ByteWidth = 688; /* + iris rows (M3.22) + perspective rows (M3.23) */
             cbd.Usage = D3D11_USAGE_DYNAMIC;
             cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -23949,7 +24120,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         auto set_color_cb = [&](const ColorXf &xf, const ColorPost &post) {
             D3D11_MAPPED_SUBRESOURCE cm = {};
             if (SUCCEEDED(ctx->Map(g->cb_color, 0, D3D11_MAP_WRITE_DISCARD, 0, &cm)) && cm.pData) {
-                const float rows[160] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
+                const float rows[172] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
                                         (float)xf.m[1][0], (float)xf.m[1][1], (float)xf.m[1][2], (float)xf.m[1][3],
                                         (float)xf.m[2][0], (float)xf.m[2][1], (float)xf.m[2][2], (float)xf.m[2][3],
                                         (float)post.vibrance, (float)post.posterize, (float)post.threshold,
@@ -24019,7 +24190,13 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                                         post.iris_on ? 1.0f : 0.0f, (float)post.iris_dx, (float)post.iris_dy,
                                         post.iris_mask_on ? 1.0f : 0.0f,
                                         post.iris_background ? 1.0f : 0.0f, (float)post.iris_eye[0],
-                                        (float)post.iris_eye[1], (float)post.iris_eye[2]};
+                                        (float)post.iris_eye[1], (float)post.iris_eye[2],
+                                        (float)post.persp_inv[0], (float)post.persp_inv[1], (float)post.persp_inv[2],
+                                        post.persp_on ? 1.0f : 0.0f,
+                                        (float)post.persp_inv[3], (float)post.persp_inv[4], (float)post.persp_inv[5],
+                                        post.persp_repeat ? 1.0f : 0.0f,
+                                        (float)post.persp_inv[6], (float)post.persp_inv[7], (float)post.persp_inv[8],
+                                        0.0f};
                 memcpy(cm.pData, rows, sizeof(rows));
                 ctx->Unmap(g->cb_color, 0);
             }
@@ -27045,6 +27222,91 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(irs);
                 fb_win_scene_close(irs);
+            }
+        }
+
+        /* M3.23: stock perspective effect GPU vs CPU at 256x144 (t=0), plus pixel spot checks. */
+        if (result == 0) {
+            const char *pdir = "tests/fixtures/we-perspective";
+            FbScene *prs = nullptr;
+            if (fb_win_scene_open((const uint8_t *)pdir, strlen(pdir), &prs, nullptr, 0) != 0 || !prs) {
+                result = -202;
+            } else {
+                if (fb_win_scene_gpu_prepare(prs, dev, ctx, nullptr, 0) != 0) {
+                    result = -202;
+                } else {
+                    fb_win_scene_set_time(prs, 0.0);
+                    if (fb_win_scene_gpu_draw(prs, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -203;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mPe = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mPe);
+                        if (FAILED(hr) || !mPe.pData) {
+                            result = -203;
+                        } else {
+                            if (fb_win_scene_compose(prs, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -203;
+                            } else {
+                                size_t badPe = 0;
+                                int mdPe = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mPe.pData), mPe.RowPitch,
+                                                    cpu.data(), W, H, &badPe, &mdPe)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-perspective: %zu/%d pixels exceed "
+                                            "tolerance (max diff %d)\n",
+                                            badPe, W * H, mdPe);
+                                    result = -204;
+                                } else {
+                                    const uint8_t *ia =
+                                        reinterpret_cast<const uint8_t *>(mPe.pData) + (size_t)33 * mPe.RowPitch;
+                                    const uint8_t *ib =
+                                        reinterpret_cast<const uint8_t *>(mPe.pData) + (size_t)30 * mPe.RowPitch;
+                                    const uint8_t *ic =
+                                        reinterpret_cast<const uint8_t *>(mPe.pData) + (size_t)102 * mPe.RowPitch;
+                                    const uint8_t *id =
+                                        reinterpret_cast<const uint8_t *>(mPe.pData) + (size_t)93 * mPe.RowPitch;
+                                    const uint8_t *ie =
+                                        reinterpret_cast<const uint8_t *>(mPe.pData) + (size_t)65 * mPe.RowPitch;
+                                    const uint8_t *ibg =
+                                        reinterpret_cast<const uint8_t *>(mPe.pData) + (size_t)32 * mPe.RowPitch;
+                                    const uint8_t *ca = cpu.data() + (size_t)33 * (size_t)W * 4;
+                                    const uint8_t *cb = cpu.data() + (size_t)65 * (size_t)W * 4;
+                                    auto close_to = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                                    /* GPU readback is RGBA, CPU compose is BGRA: REPEAT=0 warped
+                                     * (126,33) R161 G62 B79, (89,30) R34 G106 B158; masked (122,102)
+                                     * bg R26 G51 B77; REPEAT=1 wrapped (145,93) R151 G88 B230,
+                                     * (189,65) R223 G54 B39; clear bg (32,32) R26 G51 B77. */
+                                    if (!close_to(ia[126 * 4 + 0], 161, 9) || !close_to(ia[126 * 4 + 1], 62, 9) ||
+                                        !close_to(ia[126 * 4 + 2], 79, 9) || !close_to(ca[126 * 4 + 2], 161, 9) ||
+                                        !close_to(ib[89 * 4 + 0], 34, 9) || !close_to(ib[89 * 4 + 1], 106, 9) ||
+                                        !close_to(ib[89 * 4 + 2], 158, 9) || !close_to(ic[122 * 4 + 0], 26, 5) ||
+                                        !close_to(ic[122 * 4 + 1], 51, 5) || !close_to(ic[122 * 4 + 2], 77, 5) ||
+                                        !close_to(id[145 * 4 + 0], 151, 9) || !close_to(id[145 * 4 + 1], 88, 9) ||
+                                        !close_to(id[145 * 4 + 2], 230, 9) || !close_to(ie[189 * 4 + 0], 223, 9) ||
+                                        !close_to(ie[189 * 4 + 1], 54, 9) || !close_to(ie[189 * 4 + 2], 39, 9) ||
+                                        !close_to(cb[189 * 4 + 0], 39, 9) || !close_to(ibg[32 * 4 + 0], 26, 5) ||
+                                        !close_to(ibg[32 * 4 + 1], 51, 5) || !close_to(ibg[32 * 4 + 2], 77, 5)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest perspective pixel: gpu=(%d,%d,%d)/(%d,%d,%d)/"
+                                                "mask=(%d,%d,%d)/(%d,%d,%d)/(%d,%d,%d) cpu=%d/%d bg=(%d,%d,%d)\n",
+                                                ia[126 * 4 + 0], ia[126 * 4 + 1], ia[126 * 4 + 2],
+                                                ib[89 * 4 + 0], ib[89 * 4 + 1], ib[89 * 4 + 2],
+                                                ic[122 * 4 + 0], ic[122 * 4 + 1], ic[122 * 4 + 2],
+                                                id[145 * 4 + 0], id[145 * 4 + 1], id[145 * 4 + 2],
+                                                ie[189 * 4 + 0], ie[189 * 4 + 1], ie[189 * 4 + 2],
+                                                ca[126 * 4 + 2], cb[189 * 4 + 0],
+                                                ibg[32 * 4 + 0], ibg[32 * 4 + 1], ibg[32 * 4 + 2]);
+                                        result = -205;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(prs);
+                fb_win_scene_close(prs);
             }
         }
     } while (0);

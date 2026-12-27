@@ -452,6 +452,19 @@ deferred (`docs/linux-status.md`).
   sample. Mask UV resolution scaling ignored (quad uv sampled). Fixtures
   tools/make_iris_fixture.ps1/we-iris (-374..-377, GPU -198..-201); corpus 309/309,
   unsupported-effect scenes 105 -> 97.
+- **M3.23 stock `perspective` effect (DONE, 0.85.0)**: EffectKind::Perspective (35) + token
+  "perspective"; parse point0..3 vec2 (defaults 0 0/1 0/1 1/0 1; lowercase/PointN/ui_editor_properties_pointN)
+  + combo REPEAT default 0. Legacy preview-shader MODE/Top/Bottom/Left/Right ignored (stock
+  perspective.vert/frag only use point0..3 + REPEAT; identity -> no-op). perspective.vert:
+  xform=inverse(squareToQuad(p0..p3)) (fb_cloud_inv_quad reuse), v=(uv,1)*xform row-vector.
+  perspective.frag: texCoord=v.xy/v.z, mask=step(0,v.z); REPEAT frac(texCoord) else mask *=
+  step(abs(texCoord.x-.5),.5)*step(abs(texCoord.y-.5),.5); out=layer(texCoord)*mask (premul rgb+a).
+  CPU ColorPost persp_on/persp_repeat/persp_inv[9] from fb_layer_look; raster_layer before iris
+  recomputes quad (u,v) homography, replaces su/sv (frame mapped, scroll affine if present), mask
+  multiplies sample after sample_ltex. GPU pxrow0=(m00,m01,m02,on), pxrow1=(m10,m11,m12,repeat),
+  pxrow2=(m20,m21,m22,0), cbuffer 688 B, PS block before iris replaces wwuv + fbase*=pmask after
+  sample. Static (no fx_playing). Fixtures tools/make_perspective_fixture.ps1/we-perspective
+  (-378..-381, GPU -202..-205); corpus 309/309, unsupported-effect scenes 97 -> 94.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);
