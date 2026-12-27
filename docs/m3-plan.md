@@ -396,6 +396,16 @@ deferred (`docs/linux-status.md`).
   a/k)(1 - e^(-kt))/k + (a/k)t; drag 0 -> rot + w0 t + 0.5 a t^2; no-op path unchanged); particle
   layers mark scene animated/dynamic for live stepping; fixture we-angmov (-355..-357, GPU
   -178..-181); corpus 309/309, angularmovement unsupported 204 -> 0, unsupported-effect scenes 174.
+- **M3.18 stock `godrays` effect (DONE, 0.80.0)**: EffectKind::GodRays + parsing
+  (threshold/noiseamount/noisesmoothness/noisespeed/noisescale/raylength/rayintensity/color/
+  center/direction/blurscale; NOISE, MASK, CASTER, SAMPLES, KERNEL, BLENDMODE, COPYBG combos;
+  mask/noise textures only from passes[0]); half-res RGBA8 pass chain (downsample+threshold+
+  noise smoothstep, cast radial/directional 30/50 taps, gaussian blur13a/7a/3a H/V, combine with
+  ApplyBlending + optional COPYBG) emulated on CPU (RaysLook vector, fb_rays_eval + down/cast/
+  blur/combine/chain, per-pass 8-bit clamp/round, rt_snapshot + multi-effect chains) and GPU
+  (rays_a/b half targets, 4 PS shaders, cb_rays 176 B, DrawItem.rays, prepare quad count/aux,
+  snapshot/chain draw path); fb_apply_blending/fb_ab add blend modes 21/22/25; fixture
+  we-godrays (-358..-361, GPU -182..-185); corpus 309/309, unsupported-effect scenes 174 -> 153.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

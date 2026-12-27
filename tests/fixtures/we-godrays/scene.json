@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "shafts", "image": "models/ramp.json", "origin": "32 18 0", "size": "32 18", "color": "1 1 1", "alpha": 1.0, "visible": true,
+      "effects": [ { "file": "effects/godrays/effect.json", "passes": [
+        { "combos": { "NOISE": 1 },
+          "constantshadervalues": { "ui_editor_properties_ray_threshold": 0.4 },
+          "textures": [null, null, "materials/noise.tex"] },
+        { "constantshadervalues": {
+          "ui_editor_properties_ray_length": 0.5, "ui_editor_properties_ray_intensity": 0.6,
+          "ui_editor_properties_color": "1 0.5 0.5", "ui_editor_properties_center": "0.5 0.5" } },
+        { "constantshadervalues": {
+          "ui_editor_properties_noise_amount": 0.4, "ui_editor_properties_noise_smoothness": 0.2,
+          "ui_editor_properties_noise_speed": 0.15, "ui_editor_properties_noise_scale": 3,
+          "ui_editor_properties_blur_scale": "1 1" } },
+        {},
+        {}
+      ] } ] }
+  ]
+}

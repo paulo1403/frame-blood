@@ -2,7 +2,7 @@
 /// GPL-3.0. Independent project inspired by frame-rust (not affiliated).
 Package {
     name: "frame_blood"
-    version: "0.79.0"
+    version: "0.80.0"
     entry: "frame_blood.main"
     ffi: Ffi {
         symbols: ["SystemParametersInfoW", "fb_win_*", "fb_linux_*"]

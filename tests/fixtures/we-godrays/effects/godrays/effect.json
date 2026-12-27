@@ -1,0 +1,1 @@
+{ "name": "godrays", "passes": [ { "material": "materials/effects/godrays.json" } ] }

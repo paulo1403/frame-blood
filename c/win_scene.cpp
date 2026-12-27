@@ -2056,7 +2056,7 @@ struct LayerTween {
  * Built-in stock effect names recognised by path (effects/<kind>/effect.json) or by the
  * project-local effect definition/material text. Parameters are read from every pass's
  * constantshadervalues with the editor's ui_editor_properties_* uniforms. */
-enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26, WaterRipple = 27, WaterFlow = 28, Spin = 29 };
+enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26, WaterRipple = 27, WaterFlow = 28, Spin = 29, GodRays = 30 };
 
 constexpr double kBlurPxPerScale = 8.0;
 constexpr int kMaxBlurRadiusPx = 64;
@@ -2194,6 +2194,21 @@ struct LayerEffect {
     double spin_size = 0.1, spin_feather = 0.002, spin_cx = 0.5, spin_cy = 0.5;
     bool spin_repeat = true, spin_elliptical = true;
     std::shared_ptr<Texture> spin_mask;
+    /* M3.18 stock godrays (half-res downsample/cast/gaussian/combine rays pipeline) */
+    bool rays_noise = true;
+    double rays_threshold = 0.5, rays_noise_amount = 0.4, rays_noise_smooth = 0.2;
+    double rays_noise_speed = 0.15, rays_noise_scale = 3.0;
+    bool rays_mask_on = false;
+    double rays_length = 0.5, rays_intensity = 1.0;
+    double rays_color[3] = {1.0, 1.0, 1.0};
+    double rays_cx = 0.5, rays_cy = 0.5, rays_direction = 3.14159265358979323846;
+    int rays_caster = 0;  /* CASTER: 0 radial, 1 directional */
+    int rays_samples = 0; /* SAMPLES: 0 = 30 taps, 1 = 50 taps */
+    double rays_blur_x = 1.0, rays_blur_y = 1.0;
+    int rays_kernel = 1; /* KERNEL: 0 13x13, 1 7x7, 2 3x3 */
+    int rays_blend = 9;  /* combine BLENDMODE (0 = rays only) */
+    bool rays_copybg = false;
+    std::shared_ptr<Texture> rays_mask, rays_noise_tex;
     /* M3.9 pulse (stock pulse.frag approximation; noise texture term ignored in v1) */
     double pulse_amount = 1.0, pulse_speed = 3.0, pulse_phase = 0.0, pulse_power = 1.0;
     double pulse_bounds[2] = {0.0, 1.0};
@@ -2958,6 +2973,9 @@ struct FbScene {
     std::vector<float> canvas; /* reusable scratch buffer (npix * 4 floats) */
     std::vector<float> blur_a, blur_b; /* M3.1c blur-layer scratch (allocated only for blur scenes) */
     std::vector<float> rt_snap;        /* M3.8 _rt_FullFrameBuffer snapshot scratch */
+    /* M3.18 godrays half-res ping-pong scratch (lazily allocated only when a rays effect runs;
+     * ~2x half-res RGBA float = ~29 MB at 2560x1440) + full-res COPYBG background copy. */
+    std::vector<float> rays_a, rays_b, rays_bg;
     double smooth_x = 0.0, smooth_y = 0.0;
     bool have_smooth = false;
     double last_ms = 0.0;
@@ -7161,6 +7179,7 @@ static int fb_effect_kind_token(const std::string &text) {
         return (int)EffectKind::FoliageSway;
     if (l.find("waterripple") != std::string::npos) return (int)EffectKind::WaterRipple;
     if (l.find("waterflow") != std::string::npos) return (int)EffectKind::WaterFlow;
+    if (l.find("godray") != std::string::npos) return (int)EffectKind::GodRays;
     if (l.find("spin") != std::string::npos) return (int)EffectKind::Spin;
     return -1;
 }
@@ -11039,6 +11058,127 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &tex
             }
             break;
         }
+        case EffectKind::GodRays: {
+            /* M3.18 stock godrays (5-pass half-res rays pipeline): pass0 downsample/cast
+             * threshold+noise, pass1 cast (radial/directional, 30/50 taps), passes2-3 gaussian
+             * (KERNEL), pass4 combine (BLENDMODE/COPYBG). Textures are read only from passes[0]
+             * (mask slot 1, noise slot 2 default util/clouds_256). */
+            auto rnum = [&](std::initializer_list<const char *> keys, double fallback) {
+                for (const char *k : keys) {
+                    double v = 0.0;
+                    if (fb_passes_const_num(inst_passes, k, v)) return v;
+                    if (fb_passes_const_num(def_passes, k, v)) return v;
+                }
+                return fallback;
+            };
+            auto rvec = [&](std::initializer_list<const char *> keys, double *out, int n) {
+                for (const char *k : keys) {
+                    if (fb_passes_const_vec(inst_passes, k, out, n)) return true;
+                    if (fb_passes_const_vec(def_passes, k, out, n)) return true;
+                }
+                return false;
+            };
+            auto rcombo = [&](const char *name, double fallback) {
+                for (int sel = 0; sel < 2; sel++) {
+                    const Json *ps = sel == 0 ? inst_passes : def_passes;
+                    if (!ps || ps->type != Json::Arr) continue;
+                    for (int pi = (int)ps->a.size() - 1; pi >= 0; pi--) {
+                        const Json &p = ps->a[(size_t)pi];
+                        if (p.type != Json::Obj) continue;
+                        const Json *cb = p.get("combos");
+                        if (!cb || cb->type != Json::Obj) continue;
+                        const Json *cv = cb->get(name);
+                        if (!cv) continue;
+                        const Json *dv = fb_dyn_value(cv);
+                        double v = 0.0;
+                        if (dv && fb_json_num(dv, v)) return v;
+                        bool b = false;
+                        if (dv && fb_json_bool(dv, b)) return b ? 1.0 : 0.0;
+                    }
+                }
+                return fallback;
+            };
+            le.rays_threshold =
+                std::clamp(rnum({"ui_editor_properties_ray_threshold", "raythreshold", "Raythreshold"}, 0.5), 0.0, 1.0);
+            le.rays_noise_amount =
+                std::clamp(rnum({"ui_editor_properties_noise_amount", "noiseamount", "Noiseamount"}, 0.4), 0.01, 1.0);
+            le.rays_noise_smooth = std::clamp(
+                rnum({"ui_editor_properties_noise_smoothness", "noisesmoothness", "Noisesmoothness"}, 0.2), 0.001, 0.5);
+            le.rays_noise_speed =
+                std::clamp(rnum({"ui_editor_properties_noise_speed", "noisespeed", "Noisespeed"}, 0.15), 0.0, 1.0);
+            le.rays_noise_scale =
+                std::clamp(rnum({"ui_editor_properties_noise_scale", "noisescale", "Noisescale"}, 3.0), 0.01, 10.0);
+            le.rays_length =
+                std::clamp(rnum({"ui_editor_properties_ray_length", "raylength", "Raylength"}, 0.5), 0.01, 1.0);
+            le.rays_intensity =
+                std::clamp(rnum({"ui_editor_properties_ray_intensity", "rayintensity", "Rayintensity"}, 1.0), 0.01, 2.0);
+            {
+                double c[3] = {1.0, 1.0, 1.0};
+                if (rvec({"ui_editor_properties_color", "color", "Color"}, c, 3)) {
+                    for (int k = 0; k < 3; k++)
+                        le.rays_color[k] = std::isfinite(c[k]) ? std::clamp(c[k], 0.0, 4.0) : 1.0;
+                }
+                double ctr[2] = {0.5, 0.5};
+                if (rvec({"ui_editor_properties_center", "center", "Center"}, ctr, 2)) {
+                    le.rays_cx = std::isfinite(ctr[0]) ? ctr[0] : 0.5;
+                    le.rays_cy = std::isfinite(ctr[1]) ? ctr[1] : 0.5;
+                }
+                double bs[2] = {1.0, 1.0};
+                if (rvec({"ui_editor_properties_blur_scale", "blurscale", "Blurscale", "ui_editor_properties_scale",
+                          "scale", "Scale"},
+                         bs, 2)) {
+                    le.rays_blur_x = std::isfinite(bs[0]) ? std::clamp(bs[0], 0.01, 2.0) : 1.0;
+                    le.rays_blur_y = std::isfinite(bs[1]) ? std::clamp(bs[1], 0.01, 2.0) : 1.0;
+                }
+            }
+            {
+                const double dir =
+                    rnum({"ui_editor_properties_direction", "direction", "Direction"}, 3.14159265358979323846);
+                le.rays_direction = std::isfinite(dir) ? dir : 3.14159265358979323846;
+            }
+            le.rays_noise = rcombo("NOISE", 1.0) != 0.0;
+            le.rays_caster = rcombo("CASTER", 0.0) != 0.0 ? 1 : 0;
+            le.rays_samples = (int)std::llround(rcombo("SAMPLES", 0.0)) == 1 ? 1 : 0;
+            {
+                const int k = (int)std::llround(rcombo("KERNEL", 1.0));
+                le.rays_kernel = (k >= 0 && k <= 2) ? k : 1;
+            }
+            {
+                const int b = (int)std::llround(rcombo("BLENDMODE", 9.0));
+                le.rays_blend = (b >= 0 && b <= 32) ? b : 9;
+            }
+            le.rays_copybg = rcombo("COPYBG", 0.0) != 0.0;
+            auto rpass0_tex = [&](int idx) -> std::string {
+                for (int sel = 0; sel < 2; sel++) {
+                    const Json *ps = sel == 0 ? inst_passes : def_passes;
+                    if (!ps || ps->type != Json::Arr || ps->a.empty()) continue;
+                    const Json &p0 = ps->a[0];
+                    if (p0.type != Json::Obj) continue;
+                    const Json *ts = p0.get("textures");
+                    if (!ts || ts->type != Json::Arr) continue;
+                    if (idx >= (int)ts->a.size()) return std::string();
+                    std::string ref;
+                    if (fb_json_str(&ts->a[(size_t)idx], ref)) return ref;
+                    return std::string();
+                }
+                return std::string();
+            };
+            const std::string maskRef = rpass0_tex(1);
+            le.rays_mask_on = rcombo("MASK", 0.0) != 0.0 || !maskRef.empty();
+            if (!maskRef.empty()) {
+                std::string terr;
+                auto mtex = fb_load_texture(texcache, maskRef, file, terr);
+                if (mtex && mtex->valid_image(0)) le.rays_mask = mtex;
+            }
+            if (le.rays_noise) {
+                std::string noiseRef = rpass0_tex(2);
+                if (noiseRef.empty()) noiseRef = "util/clouds_256";
+                std::string terr;
+                auto ntex = fb_load_texture(texcache, noiseRef, file, terr);
+                if (ntex && ntex->valid_image(0)) le.rays_noise_tex = ntex;
+            }
+            break;
+        }
         case EffectKind::CustomShader: {
             /* M3.4a/c: project-local GLSL-subset post-effect passes chained (passes[].shader;
              * pass N>0 reads pass N-1 output as its primary sampler; passes[].textures maps
@@ -13439,6 +13579,9 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
     sc.ev_wx = sc.ev_wy = sc.ev_lx = sc.ev_ly = 0.0;
     sc.blur_a.clear();
     sc.blur_b.clear();
+    sc.rays_a.clear();
+    sc.rays_b.clear();
+    sc.rays_bg.clear();
     /* M3.3k: scene-global scripts (top-level "scripts"): entries may be { "script": source },
      * { "file": "scripts/x.js" } or a plain string (a ".js" path or inline source). They run
      * each build before any layer scripting and share `shared` with layer scripts. */
@@ -13529,6 +13672,7 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             if (ef.kind == EffectKind::WaterFlow && ef.flow_mask && ef.flow_strength > 1e-9 && ef.flow_speed > 0.0)
                 fx_playing = true;
             if (ef.kind == EffectKind::Spin && std::fabs(ef.spin_speed) > 1e-12) fx_playing = true;
+            if (ef.kind == EffectKind::GodRays && ef.rays_noise && ef.rays_noise_speed > 1e-9) fx_playing = true;
             auto animating = [](const Timeline &tl) { return tl.any() && !tl.paused; };
             if (animating(ef.anim_color) || animating(ef.anim_alpha) || animating(ef.anim_brightness) ||
                 animating(ef.anim_speed) || animating(ef.anim_repeat) || animating(ef.anim_blur) ||
@@ -13756,7 +13900,16 @@ static inline double fb_apply_blending(int mode, double A, double B, double opac
     case 16: return mix(B < 0.5 ? std::min(A, 2.0 * B) : std::max(A, 2.0 * (B - 0.5)));
     case 18: return mix(std::fabs(A - B));
     case 19: return mix(A + B - 2.0 * A * B);
+    case 21: {
+        const double r = B >= 1.0 ? B : std::min(A * A / std::max(1.0 - B, 1e-12), 1.0);
+        return mix(r);
+    }
+    case 22: {
+        const double g = A >= 1.0 ? A : std::min(B * B / std::max(1.0 - A, 1e-12), 1.0);
+        return mix(g);
+    }
     case 24: return mix((A + B) * 0.5);
+    case 25: return mix(1.0 - std::fabs(1.0 - A - B));
     case 31: return A + B * o;
     case 32: return mix(A + A * B);
     default: return mix(B);
@@ -13929,6 +14082,28 @@ struct ShaderPassLook {
     std::vector<ShaderUniform> uniforms;    /* M3.4b evaluated per-pass uniform values */
     std::vector<ShaderUniform> vs_uniforms; /* M3.4l vertex-stage uniform values (static constants) */
 };
+/* M3.18 godrays evaluated look (one entry per rays effect; vector order = effect chain order). */
+struct RaysLook {
+    bool noise = true, mask_on = false;
+    const Texture *mask = nullptr;
+    const Texture *noise_tex = nullptr;
+    double threshold = 0.5, noise_amount = 0.4, noise_smooth = 0.2;
+    double noise_speed = 0.15, noise_scale = 3.0;
+    double length = 0.5, intensity = 1.0;
+    double color[3] = {1.0, 1.0, 1.0};
+    double cx = 0.5, cy = 0.5, direction = 3.14159265358979323846;
+    int caster = 0;  /* 0 radial, 1 directional */
+    int samples = 0; /* 0: 30 taps, 1: 50 taps */
+    double blur_x = 1.0, blur_y = 1.0;
+    int kernel = 1; /* 0: 13-tap, 1: 7-tap, 2: 3-tap */
+    int blend = 9;
+    bool copybg = false;
+    float time = 0.0f; /* scene time truncated to float (matches GPU cbuffer) */
+    /* filled by fb_rays_eval (shared CPU/GPU precomputed values) */
+    float caster_dir[2] = {0.0f, 0.0f};
+    int sample_count = 30;
+    double sample_intensity = 0.1, sample_drop = 29.0;
+};
 struct LayerLook {
     double tint_r = 1.0, tint_g = 1.0, tint_b = 1.0;
     double alpha_mul = 1.0;
@@ -13956,6 +14131,8 @@ struct LayerLook {
     /* M3.4a/c custom shader pass chain */
     bool shader = false;
     std::vector<ShaderPassLook> shader_passes;
+    /* M3.18 godrays chain (applied after the layer's other spatial stages) */
+    std::vector<RaysLook> rays;
 };
 
 static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook &lk) {
@@ -14482,6 +14659,36 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
             lk.post.spin_rot = ef.spin_speed * t + ef.spin_phase * 6.28318530718;
             break;
         }
+        case EffectKind::GodRays: {
+            RaysLook rl;
+            rl.noise = ef.rays_noise;
+            rl.mask_on = ef.rays_mask_on;
+            rl.mask = ef.rays_mask.get();
+            rl.noise_tex = ef.rays_noise_tex.get();
+            rl.threshold = ef.rays_threshold;
+            rl.noise_amount = ef.rays_noise_amount;
+            rl.noise_smooth = ef.rays_noise_smooth;
+            rl.noise_speed = ef.rays_noise_speed;
+            rl.noise_scale = ef.rays_noise_scale;
+            rl.length = ef.rays_length;
+            rl.intensity = ef.rays_intensity;
+            rl.color[0] = ef.rays_color[0];
+            rl.color[1] = ef.rays_color[1];
+            rl.color[2] = ef.rays_color[2];
+            rl.cx = ef.rays_cx;
+            rl.cy = ef.rays_cy;
+            rl.direction = ef.rays_direction;
+            rl.caster = ef.rays_caster;
+            rl.samples = ef.rays_samples;
+            rl.blur_x = ef.rays_blur_x;
+            rl.blur_y = ef.rays_blur_y;
+            rl.kernel = ef.rays_kernel;
+            rl.blend = ef.rays_blend;
+            rl.copybg = ef.rays_copybg;
+            rl.time = (float)t;
+            lk.rays.push_back(rl);
+            break;
+        }
         case EffectKind::CustomShader: {
             for (const auto &fx : ef.shader_passes) {
                 if (!fx || !fx->valid) continue;
@@ -14646,6 +14853,237 @@ static void fb_chroma(const float *src, float *dst, int w, int h, double strengt
             d[3] = (float)std::max(sr[3], std::max(sg[3], sb[3]));
         }
     }
+}
+
+/* ---- M3.18 stock godrays CPU reference pipeline (half-res downsample/cast/gaussian/combine) ----
+ * Matches the four GPU pixel shaders (ps_rays_down/cast/blur/combine) and their RGBA8 intermediate
+ * targets: every pass clamps and rounds its output to 8-bit precision. */
+static void fb_rays_half_size(int w, int h, int &hw, int &hh) {
+    hw = std::max(1, (w + 1) / 2);
+    hh = std::max(1, (h + 1) / 2);
+}
+static void fb_rays_eval(RaysLook &r, int ow, int oh) {
+    (void)ow;
+    (void)oh;
+    r.sample_count = r.samples == 1 ? 50 : 30;
+    r.sample_intensity = r.samples == 1 ? 0.1 * (30.0 / 50.0) : 0.1;
+    r.sample_drop = (double)(r.sample_count - 1);
+    const double ang = r.direction - 3.14159265358979323846;
+    const double cs = std::cos(ang), sn = std::sin(ang);
+    /* rotateVec2((0,-0.5), direction - pi) precomputed as float for CPU/GPU parity. */
+    r.caster_dir[0] = (float)(0.5 * sn);
+    r.caster_dir[1] = (float)(-0.5 * cs);
+}
+static inline float fb_rays_q8(double v) {
+    if (!(v > 0.0)) return 0.0f;
+    if (v >= 1.0) return 1.0f;
+    return (float)(std::floor(v * 255.0 + 0.5) / 255.0);
+}
+static inline double fb_rays_sstep(double e0, double e1, double x) {
+    if (!(e1 > e0)) return x >= e0 ? 1.0 : 0.0;
+    const double t = std::clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+/* Bilinear clamp sample of a float RGBA buffer at normalized (u,v) (GPU linear clamp sampler). */
+static inline void fb_rays_sample_buf(const float *buf, int w, int h, double u, double v, double out[4]) {
+    const double fx = u * (double)w - 0.5, fy = v * (double)h - 0.5;
+    const double flx = std::floor(fx), fly = std::floor(fy);
+    const double wx = fx - flx, wy = fy - fly;
+    int ix0 = (int)flx, iy0 = (int)fly, ix1 = ix0 + 1, iy1 = iy0 + 1;
+    ix0 = std::clamp(ix0, 0, w - 1);
+    ix1 = std::clamp(ix1, 0, w - 1);
+    iy0 = std::clamp(iy0, 0, h - 1);
+    iy1 = std::clamp(iy1, 0, h - 1);
+    const float *p00 = buf + ((size_t)iy0 * (size_t)w + (size_t)ix0) * 4;
+    const float *p10 = buf + ((size_t)iy0 * (size_t)w + (size_t)ix1) * 4;
+    const float *p01 = buf + ((size_t)iy1 * (size_t)w + (size_t)ix0) * 4;
+    const float *p11 = buf + ((size_t)iy1 * (size_t)w + (size_t)ix1) * 4;
+    const double w00 = (1.0 - wx) * (1.0 - wy), w10 = wx * (1.0 - wy);
+    const double w01 = (1.0 - wx) * wy, w11 = wx * wy;
+    for (int c = 0; c < 4; c++)
+        out[c] = p00[c] * w00 + p10[c] * w10 + p01[c] * w01 + p11[c] * w11;
+}
+/* Bilinear wrap sample of a texture's premultiplied-upload red channel (GPU s1/s2 wrap linear). */
+static inline double fb_rays_sample_r(const Texture *t, double u, double v) {
+    if (!t) return 1.0;
+    const int tw = t->image_w(0), th = t->image_h(0);
+    const uint8_t *rgba = t->image_rgba(0);
+    if (!rgba || tw <= 0 || th <= 0) return 1.0;
+    u -= std::floor(u);
+    v -= std::floor(v);
+    const double fx = u * (double)tw - 0.5, fy = v * (double)th - 0.5;
+    const double flx = std::floor(fx), fly = std::floor(fy);
+    const double wx = fx - flx, wy = fy - fly;
+    int ix0 = (int)flx, iy0 = (int)fly, ix1 = ix0 + 1, iy1 = iy0 + 1;
+    ix0 = ((ix0 % tw) + tw) % tw;
+    ix1 = ((ix1 % tw) + tw) % tw;
+    iy0 = ((iy0 % th) + th) % th;
+    iy1 = ((iy1 % th) + th) % th;
+    auto pr = [&](int x, int y) {
+        const uint8_t *p = rgba + ((size_t)y * (size_t)tw + (size_t)x) * 4;
+        return (double)((p[0] * p[3] + 127) / 255) / 255.0;
+    };
+    return pr(ix0, iy0) * (1.0 - wx) * (1.0 - wy) + pr(ix1, iy0) * wx * (1.0 - wy) +
+           pr(ix0, iy1) * (1.0 - wx) * wy + pr(ix1, iy1) * wx * wy;
+}
+static void fb_rays_down_cpu(const float *prev, int ow, int oh, float *dst, int hw, int hh, const RaysLook &r) {
+    for (int y = 0; y < hh; y++) {
+        for (int x = 0; x < hw; x++) {
+            const double uvx = ((double)x + 0.5) / (double)hw;
+            const double uvy = ((double)y + 0.5) / (double)hh;
+            double p[4];
+            fb_rays_sample_buf(prev, ow, oh, uvx, uvy, p);
+            double mask = 1.0;
+            if (r.mask_on) mask = fb_rays_sample_r(r.mask, uvx, uvy);
+            double nsamp = p[3];
+            if (r.noise) {
+                const double t = (double)r.time, sp = r.noise_speed, sc = r.noise_scale;
+                const double n1 = fb_rays_sample_r(r.noise_tex, (uvx + t * sp) * sc, (uvy + t * sp) * sc);
+                const double n2 = fb_rays_sample_r(r.noise_tex, (-uvx * 0.633 + 0.5 * t * sp) * sc,
+                                                   (uvy * 0.633 - 0.5 * t * sp) * sc);
+                const double nz = n1 * n2;
+                nsamp = p[3] * (1.0 - r.noise_amount + r.noise_amount * nz);
+            }
+            const double luma = 0.11 * p[0] + 0.59 * p[1] + 0.3 * p[2];
+            const double step = luma >= r.threshold ? 1.0 : 0.0;
+            const double m = mask * step;
+            double o[4] = {p[0] * m, p[1] * m, p[2] * m, m};
+            if (r.noise) o[3] *= fb_rays_sstep(0.5 - r.noise_smooth, 0.5 + r.noise_smooth, nsamp);
+            float *d = dst + ((size_t)y * (size_t)hw + (size_t)x) * 4;
+            for (int c = 0; c < 4; c++) d[c] = fb_rays_q8(o[c]);
+        }
+    }
+}
+static void fb_rays_cast_cpu(const float *src, int hw, int hh, float *dst, const RaysLook &r) {
+    const double drop = r.sample_drop, si = r.sample_intensity, inten = r.intensity, len = r.length;
+    const double sc = inten * si;
+    for (int y = 0; y < hh; y++) {
+        for (int x = 0; x < hw; x++) {
+            const double uvx = ((double)x + 0.5) / (double)hw;
+            const double uvy = ((double)y + 0.5) / (double)hh;
+            double dx, dy;
+            if (r.caster == 1) {
+                dx = (double)r.caster_dir[0];
+                dy = (double)r.caster_dir[1];
+            } else {
+                dx = r.cx - uvx;
+                dy = r.cy - uvy;
+            }
+            double dist = std::sqrt(dx * dx + dy * dy);
+            if (dist > 1e-9) {
+                dx /= dist;
+                dy /= dist;
+            } else {
+                dx = 0.0;
+                dy = 0.0;
+            }
+            dist *= len;
+            double tcx = uvx + dx * dist, tcy = uvy + dy * dist;
+            const double stx = dx * dist / drop, sty = dy * dist / drop;
+            double acc[4] = {0.0, 0.0, 0.0, 0.0};
+            for (int i = 0; i < r.sample_count; i++) {
+                double s[4];
+                fb_rays_sample_buf(src, hw, hh, tcx, tcy, s);
+                const double w = (double)i / drop;
+                for (int c = 0; c < 4; c++) acc[c] += s[c] * w;
+                tcx -= stx;
+                tcy -= sty;
+            }
+            double o[4] = {sc * acc[0] * r.color[0], sc * acc[1] * r.color[1], sc * acc[2] * r.color[2],
+                           std::clamp(sc * acc[3], 0.0, 1.0)};
+            float *d = dst + ((size_t)y * (size_t)hw + (size_t)x) * 4;
+            for (int c = 0; c < 4; c++) d[c] = fb_rays_q8(o[c]);
+        }
+    }
+}
+static void fb_rays_blur_cpu(const float *src, int hw, int hh, float *dst, const RaysLook &r, bool horizontal) {
+    const double dx = horizontal ? r.blur_x / (double)hw : 0.0;
+    const double dy = horizontal ? 0.0 : r.blur_y / (double)hh;
+    for (int y = 0; y < hh; y++) {
+        for (int x = 0; x < hw; x++) {
+            const double uvx = ((double)x + 0.5) / (double)hw;
+            const double uvy = ((double)y + 0.5) / (double)hh;
+            double acc[4] = {0.0, 0.0, 0.0, 0.0};
+            auto tap = [&](double off, double w) {
+                double s[4];
+                fb_rays_sample_buf(src, hw, hh, uvx + dx * off, uvy + dy * off, s);
+                for (int c = 0; c < 4; c++) acc[c] += s[c] * w;
+            };
+            if (r.kernel == 0) {
+                tap(0.0, 0.1976406528809576);
+                tap(1.4091998770852122, 0.2959855056006557);
+                tap(-1.4091998770852122, 0.2959855056006557);
+                tap(3.2979348079914822, 0.0935333619980593);
+                tap(-3.2979348079914822, 0.0935333619980593);
+                tap(5.2062900776825969, 0.0116608059608062);
+                tap(-5.2062900776825969, 0.0116608059608062);
+            } else if (r.kernel == 1) {
+                tap(2.3515644035337887, 0.2028175528299753);
+                tap(0.469433779698372, 0.4044856614512112);
+                tap(-1.4091998770852121, 0.3213933537319605);
+                tap(-3.0, 0.0713034319868530);
+            } else {
+                tap(1.0, 0.25);
+                tap(0.0, 0.5);
+                tap(-1.0, 0.25);
+            }
+            float *d = dst + ((size_t)y * (size_t)hw + (size_t)x) * 4;
+            for (int c = 0; c < 4; c++) d[c] = fb_rays_q8(acc[c]);
+        }
+    }
+}
+static void fb_rays_combine_cpu(const float *rays, int hw, int hh, const float *prev, float *out, int ow, int oh,
+                                const RaysLook &r, const float *bg) {
+    for (int y = 0; y < oh; y++) {
+        for (int x = 0; x < ow; x++) {
+            const double uvx = ((double)x + 0.5) / (double)ow;
+            const double uvy = ((double)y + 0.5) / (double)oh;
+            double ry[4];
+            fb_rays_sample_buf(rays, hw, hh, uvx, uvy, ry);
+            const size_t pi = ((size_t)y * (size_t)ow + (size_t)x) * 4;
+            double alb[4] = {prev[pi + 0], prev[pi + 1], prev[pi + 2], prev[pi + 3]};
+            if (r.copybg && bg) {
+                const float *bp = bg + pi;
+                const double ia = 1.0 - alb[3];
+                alb[0] = (double)bp[0] * ia + alb[0];
+                alb[1] = (double)bp[1] * ia + alb[1];
+                alb[2] = (double)bp[2] * ia + alb[2];
+            }
+            double o[4];
+            if (r.blend == 0) {
+                for (int c = 0; c < 4; c++) o[c] = ry[c];
+            } else {
+                for (int c = 0; c < 3; c++) o[c] = fb_apply_blending(r.blend, alb[c], ry[c], ry[3]);
+                o[3] = std::clamp(alb[3] + ry[3], 0.0, 1.0);
+            }
+            float *d = out + pi;
+            for (int c = 0; c < 4; c++) d[c] = fb_rays_q8(o[c]);
+        }
+    }
+}
+/* Runs the full half-res chain for a layer (supports multiple godrays effects in order).
+ * prev/out are full-res RGBA float scratch buffers; returns the buffer holding the final result
+ * (may be prev for an even number of effects). */
+static float *fb_rays_chain_cpu(FbScene &sc, float *prev, float *out, int ow, int oh,
+                                const std::vector<RaysLook> &rays, const float *bg) {
+    int hw = 1, hh = 1;
+    fb_rays_half_size(ow, oh, hw, hh);
+    const size_t nfull = (size_t)ow * (size_t)oh * 4, nhalf = (size_t)hw * (size_t)hh * 4;
+    if (sc.rays_a.size() != nhalf) sc.rays_a.assign(nhalf, 0.0f);
+    if (sc.rays_b.size() != nhalf) sc.rays_b.assign(nhalf, 0.0f);
+    for (size_t i = 0; i < nfull; i++) prev[i] = fb_rays_q8(prev[i]);
+    float *cur = prev, *nxt = out;
+    for (size_t k = 0; k < rays.size(); k++) {
+        RaysLook rl = rays[k];
+        fb_rays_eval(rl, ow, oh);
+        fb_rays_down_cpu(cur, ow, oh, sc.rays_a.data(), hw, hh, rl);
+        fb_rays_cast_cpu(sc.rays_a.data(), hw, hh, sc.rays_b.data(), rl);
+        fb_rays_blur_cpu(sc.rays_b.data(), hw, hh, sc.rays_a.data(), rl, true);
+        fb_rays_blur_cpu(sc.rays_a.data(), hw, hh, sc.rays_b.data(), rl, false);
+        fb_rays_combine_cpu(sc.rays_b.data(), hw, hh, cur, nxt, ow, oh, rl, bg);
+        std::swap(cur, nxt);
+    }
+    return cur;
 }
 
 /* Premultiplied RGBA texel sample at normalized (u,v) (nearest or bilinear, clamp-to-edge). */
@@ -15530,6 +15968,7 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
         if (L.w <= 0 || L.h <= 0) continue;
         LayerLook look;
         fb_layer_look(sc, L, sc.anim_time, look);
+        const bool do_rays = !look.rays.empty();
         if (L.kind == LayerKind::Particle) {
             if (L.particle) raster_particles(L, *L.particle, look);
             continue;
@@ -15554,6 +15993,73 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
         if (L.rt_snapshot) {
             /* M3.8: snapshot the canvas accumulated so far, then redraw it through this layer's
              * quad/tint (screen-space identity sample at each output pixel, like WE's composelayer). */
+            if (do_rays) {
+                /* M3.18: redraw the snapshot layer into cleared full-res scratch, run the rays
+                 * chain (COPYBG uses the canvas snapshot), then composite the result over canvas. */
+                if (sc.blur_a.size() != npix * 4) sc.blur_a.assign(npix * 4, 0.0f);
+                if (sc.blur_b.size() != npix * 4) sc.blur_b.assign(npix * 4, 0.0f);
+                std::fill(sc.blur_a.begin(), sc.blur_a.end(), 0.0f);
+                std::fill(sc.blur_b.begin(), sc.blur_b.end(), 0.0f);
+                sc.rt_snap = canvas;
+                const double sbr = std::clamp(L.brightness, 0.0, 1.0);
+                const double sla = std::clamp(std::clamp(L.alpha, 0.0, 1.0) * look.alpha_mul, 0.0, 1.0);
+                const float smul_r = (float)(std::clamp(L.cr * sbr * look.tint_r, 0.0, 1.0) * sla);
+                const float smul_g = (float)(std::clamp(L.cg * sbr * look.tint_g, 0.0, 1.0) * sla);
+                const float smul_b = (float)(std::clamp(L.cb * sbr * look.tint_b, 0.0, 1.0) * sla);
+                const Mat2 &Ws = L.world;
+                const double dets = Ws.a * Ws.d - Ws.b * Ws.c;
+                if (std::isfinite(dets) && std::fabs(dets) > 1e-12) {
+                    const double hw = L.w * 0.5, hh = L.h * 0.5;
+                    const double cdx[4] = {-hw, hw, hw, -hw};
+                    const double cdy[4] = {-hh, -hh, hh, hh};
+                    double minx = 1e30, miny = 1e30, maxx = -1e30, maxy = -1e30;
+                    for (int k = 0; k < 4; k++) {
+                        const double sx = Ws.a * cdx[k] + Ws.b * cdy[k] + Ws.tx;
+                        const double sy = Ws.c * cdx[k] + Ws.d * cdy[k] + Ws.ty;
+                        const double px = (sx - scene_left) * cover;
+                        const double py = (scene_top - sy) * cover;
+                        minx = std::min(minx, px);
+                        miny = std::min(miny, py);
+                        maxx = std::max(maxx, px);
+                        maxy = std::max(maxy, py);
+                    }
+                    const int ix0 = std::max(0, (int)std::floor(minx));
+                    const int iy0 = std::max(0, (int)std::floor(miny));
+                    const int ix1 = std::min(ow - 1, (int)std::ceil(maxx));
+                    const int iy1 = std::min(oh - 1, (int)std::ceil(maxy));
+                    for (int py = iy0; py <= iy1; py++) {
+                        const double wy = scene_top - ((double)py + 0.5) / cover;
+                        for (int px = ix0; px <= ix1; px++) {
+                            const double wx = scene_left + ((double)px + 0.5) / cover;
+                            const double dx = wx - Ws.tx, dy = wy - Ws.ty;
+                            const double lx = (Ws.d * dx - Ws.b * dy) / dets;
+                            const double ly = (-Ws.c * dx + Ws.a * dy) / dets;
+                            if (std::fabs(lx) > hw || std::fabs(ly) > hh) continue;
+                            const float *sp = &sc.rt_snap[((size_t)py * (size_t)ow + (size_t)px) * 4];
+                            double fr = sp[0] * smul_r, fg = sp[1] * smul_g, fb = sp[2] * smul_b;
+                            double fa = sp[3] * sla;
+                            fb_xf_premul(look.xf, look.post, fr, fg, fb, fa);
+                            float *dst = &sc.blur_a[((size_t)py * (size_t)ow + (size_t)px) * 4];
+                            dst[0] = (float)fr;
+                            dst[1] = (float)fg;
+                            dst[2] = (float)fb;
+                            dst[3] = (float)fa;
+                        }
+                    }
+                }
+                float *final = fb_rays_chain_cpu(sc, sc.blur_a.data(), sc.blur_b.data(), ow, oh, look.rays,
+                                                 sc.rt_snap.data());
+                for (size_t i = 0; i < npix; i++) {
+                    const float *s = final + i * 4;
+                    float *d = canvas.data() + i * 4;
+                    const float inv = 1.0f - s[3];
+                    d[0] = s[0] + d[0] * inv;
+                    d[1] = s[1] + d[1] * inv;
+                    d[2] = s[2] + d[2] * inv;
+                    d[3] = s[3] + d[3] * inv;
+                }
+                continue;
+            }
             sc.rt_snap = canvas;
             const double sbr = std::clamp(L.brightness, 0.0, 1.0);
             const double sla = std::clamp(std::clamp(L.alpha, 0.0, 1.0) * look.alpha_mul, 0.0, 1.0);
@@ -15619,7 +16125,7 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
         const bool do_px = look.pixelate && (look.pixel_bx > 1 || look.pixel_by > 1);
         const bool do_chroma = look.chroma && look.chroma_strength > 0.0;
         const bool do_shader = look.shader && !look.shader_passes.empty();
-        if (brx == 0 && bry == 0 && bdir == 0 && !look.glow && !do_px && !do_chroma && !do_shader) {
+        if (brx == 0 && bry == 0 && bdir == 0 && !look.glow && !do_px && !do_chroma && !do_shader && !do_rays) {
             raster_layer(L, canvas.data(), look);
             continue;
         }
@@ -15629,6 +16135,13 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
         if (sc.blur_a.size() != npix * 4) sc.blur_a.assign(npix * 4, 0.0f);
         if (sc.blur_b.size() != npix * 4) sc.blur_b.assign(npix * 4, 0.0f);
         std::fill(sc.blur_a.begin(), sc.blur_a.end(), 0.0f);
+        bool rays_bg_needed = false;
+        for (const RaysLook &rl : look.rays)
+            if (rl.copybg) rays_bg_needed = true;
+        if (do_rays && rays_bg_needed) {
+            if (sc.rays_bg.size() != npix * 4) sc.rays_bg.resize(npix * 4);
+            memcpy(sc.rays_bg.data(), canvas.data(), npix * 4 * sizeof(float));
+        }
         LayerLook blur_look = look;
         if (look.glow && look.glow_bright_pass) {
             blur_look.post.bright_pass = true;
@@ -15662,7 +16175,8 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
         }
         if (look.glow) {
             /* M3.2x glow: add the blurred copy (scaled by intensity) over the canvas, then draw
-             * the sharp layer on top. */
+             * the sharp layer on top. M3.18 order with rays: glow additive -> rays chain ->
+             * composite (the rays chain runs over the sharp layer). */
             const double gi = std::clamp(look.glow_intensity, 0.0, 8.0);
             for (size_t i = 0; i < npix; i++) {
                 const float *s = result + i * 4;
@@ -15671,7 +16185,39 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                 d[1] += (float)(s[1] * gi);
                 d[2] += (float)(s[2] * gi);
             }
-            raster_layer(L, canvas.data(), look);
+            if (do_rays) {
+                std::fill(sc.blur_a.begin(), sc.blur_a.end(), 0.0f);
+                raster_layer(L, sc.blur_a.data(), look);
+                float *final = fb_rays_chain_cpu(sc, sc.blur_a.data(), sc.blur_b.data(), ow, oh, look.rays,
+                                                 rays_bg_needed ? sc.rays_bg.data() : nullptr);
+                for (size_t i = 0; i < npix; i++) {
+                    const float *s = final + i * 4;
+                    float *d = canvas.data() + i * 4;
+                    const float inv = 1.0f - s[3];
+                    d[0] = s[0] + d[0] * inv;
+                    d[1] = s[1] + d[1] * inv;
+                    d[2] = s[2] + d[2] * inv;
+                    d[3] = s[3] + d[3] * inv;
+                }
+            } else {
+                raster_layer(L, canvas.data(), look);
+            }
+            continue;
+        }
+        if (do_rays) {
+            float *prev = const_cast<float *>(result);
+            float *out = (prev == sc.blur_a.data()) ? sc.blur_b.data() : sc.blur_a.data();
+            float *final = fb_rays_chain_cpu(sc, prev, out, ow, oh, look.rays,
+                                             rays_bg_needed ? sc.rays_bg.data() : nullptr);
+            for (size_t i = 0; i < npix; i++) {
+                const float *s = final + i * 4;
+                float *d = canvas.data() + i * 4;
+                const float inv = 1.0f - s[3];
+                d[0] = s[0] + d[0] * inv;
+                d[1] = s[1] + d[1] * inv;
+                d[2] = s[2] + d[2] * inv;
+                d[3] = s[3] + d[3] * inv;
+            }
             continue;
         }
         for (size_t i = 0; i < npix; i++) {
@@ -20011,6 +20557,67 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -355;
             }
         }
+        /* M3.18 stock godrays: half-res downsample/cast/gaussian/combine pipeline.
+         * Fixture: 64x36, clear 0.1 0.2 0.3, 32x18 layer at (32,18) ramp bright/dark halves,
+         * noise.tex 16x16, threshold 0.4, length 0.5, intensity 0.6, color 1 0.5 0.5,
+         * noise amount 0.4 smooth 0.2 speed 0.15 scale 3, KERNEL=1 (7-tap), 30 taps,
+         * BLENDMODE=9 (add). Pass formulas: downsample bg*step(luma) * smoothstep noise alpha;
+         * cast sum_i tex(tc - i*step)*i/(N-1) * inten*0.1*color; gaussian blur7a H/V;
+         * combine add rays with opacity rays.a. Expected values derived with calc_godrays.js. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-godrays";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "unsupported") != nullptr || strstr(diag, "ignored") != nullptr ||
+                    !fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -358;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto inr = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                /* t=0: (14,18) R95 G55 B50, (12,18) R61 G47 B53, (8,18) R29 G45 B65,
+                 * (20,8) R67 G48 B52, (20,7) R51 G46 B55, (32,18) R117 G80 B48,
+                 * (40,18) dark layer R20 G20 B20, (55,18) clear background R26 G51 B77. */
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -359;
+                }
+                /* img is BGRA: channel 0 = B, 1 = G, 2 = R. */
+                if (!inr(at(14, 18, 2), 95, 9) || !inr(at(14, 18, 1), 55, 9) || !inr(at(14, 18, 0), 50, 9) ||
+                    !inr(at(12, 18, 2), 61, 9) || !inr(at(12, 18, 1), 47, 9) || !inr(at(12, 18, 0), 53, 9) ||
+                    !inr(at(8, 18, 2), 29, 9) || !inr(at(8, 18, 1), 45, 9) || !inr(at(8, 18, 0), 65, 9) ||
+                    !inr(at(20, 8, 2), 67, 9) || !inr(at(20, 8, 1), 48, 9) || !inr(at(20, 8, 0), 52, 9) ||
+                    !inr(at(20, 7, 2), 51, 9) || !inr(at(20, 7, 1), 46, 9) || !inr(at(20, 7, 0), 55, 9) ||
+                    !inr(at(32, 18, 2), 117, 9) || !inr(at(32, 18, 1), 80, 9) || !inr(at(32, 18, 0), 48, 9) ||
+                    !inr(at(40, 18, 2), 20, 9) || !inr(at(40, 18, 1), 20, 9) || !inr(at(40, 18, 0), 20, 9) ||
+                    !inr(at(55, 18, 2), 26, 4) || !inr(at(55, 18, 1), 51, 4) || !inr(at(55, 18, 0), 77, 4)) {
+                    fb_win_scene_close(fx);
+                    return -360;
+                }
+                /* t=1.0: animated noise shifts (20,8) to R66 G48 B53 and (20,7) to R50 G46 B56;
+                 * (14,18) stays R95 G55 B50; background (55,18) remains R26 G51 B77. */
+                fb_win_scene_set_time(fx, 1.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -361;
+                }
+                if (!inr(at(14, 18, 2), 95, 9) || !inr(at(14, 18, 1), 55, 9) || !inr(at(14, 18, 0), 50, 9) ||
+                    !inr(at(20, 8, 2), 66, 9) || !inr(at(20, 8, 1), 48, 9) || !inr(at(20, 8, 0), 53, 9) ||
+                    !inr(at(20, 7, 2), 50, 9) || !inr(at(20, 7, 1), 46, 9) || !inr(at(20, 7, 0), 56, 9) ||
+                    !inr(at(55, 18, 2), 26, 4) || !inr(at(55, 18, 1), 51, 4) || !inr(at(55, 18, 0), 77, 4)) {
+                    fb_win_scene_close(fx);
+                    return -361;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -358;
+            }
+        }
         return 0;
     }
     return 0;
@@ -20030,6 +20637,10 @@ struct FbGpu {
     ID3D11PixelShader *ps_blur = nullptr; /* M3.2d separable box blur (one direction per pass) */
     ID3D11PixelShader *ps_pixelate = nullptr; /* M3.2z pixelate block snap pass */
     ID3D11PixelShader *ps_chroma = nullptr;   /* M3.3a radial RGB channel split pass */
+    ID3D11PixelShader *ps_rays_down = nullptr;    /* M3.18 godrays pass 0 downsample/cast */
+    ID3D11PixelShader *ps_rays_cast = nullptr;    /* M3.18 godrays pass 1 radial/directional cast */
+    ID3D11PixelShader *ps_rays_blur = nullptr;    /* M3.18 godrays pass 2/3 gaussian */
+    ID3D11PixelShader *ps_rays_combine = nullptr; /* M3.18 godrays pass 4 combine */
     ID3D11InputLayout *layout = nullptr;
     ID3D11BlendState *blend = nullptr;
     ID3D11BlendState *blend_add = nullptr; /* additive particle blending (ONE, ONE) */
@@ -20038,6 +20649,7 @@ struct FbGpu {
     ID3D11Buffer *cb_color = nullptr;       /* M3.2t 3x4 color transform rows + pulse rows (112 bytes) */
     ID3D11Buffer *cb_shader = nullptr;      /* M3.4a custom shader uniforms (16 float4 slots = 256 bytes) */
     ID3D11Buffer *cb_shader_vs = nullptr;   /* M3.4l custom vertex shader uniforms (16 float4 slots) */
+    ID3D11Buffer *cb_rays = nullptr;        /* M3.18 godrays pass constants (11 float4 rows = 176 bytes) */
     std::map<const ShaderFx *, ID3D11PixelShader *> custom_ps; /* M3.4a compiled custom shaders */
     std::map<const ShaderFx *, ID3D11VertexShader *> custom_vs; /* M3.4l compiled custom vertex shaders */
     /* Lazily created full-size ping-pong targets for blur layers (recreated on size change). */
@@ -20045,6 +20657,11 @@ struct FbGpu {
     ID3D11RenderTargetView *blur_rtv_a = nullptr, *blur_rtv_b = nullptr;
     ID3D11ShaderResourceView *blur_srv_a = nullptr, *blur_srv_b = nullptr;
     int blur_w = 0, blur_h = 0;
+    /* M3.18 half-size ping-pong targets for the godrays pipeline (recreated on size change). */
+    ID3D11Texture2D *rays_a = nullptr, *rays_b = nullptr;
+    ID3D11RenderTargetView *rays_rtv_a = nullptr, *rays_rtv_b = nullptr;
+    ID3D11ShaderResourceView *rays_srv_a = nullptr, *rays_srv_b = nullptr;
+    int rays_w = 0, rays_h = 0;
     /* M3.8: _rt_FullFrameBuffer snapshot texture (recreated on size/format change). */
     ID3D11Texture2D *rt_snap = nullptr;
     ID3D11ShaderResourceView *rt_snap_srv = nullptr;
@@ -20311,6 +20928,147 @@ const char kFbGpuChromaPS[] =
     "    return float4(r.r, g.g, b.b, max(r.a, max(g.a, b.a)));\n"
     "}\n";
 
+/* ---- M3.18 godrays shaders (stock godrays passes: downsample/cast/gaussian/combine) ----
+ * cbuffer RaysParams (b0, 11 float4 rows):
+ *   r0=(threshold,noise_on,noise_amount,noise_smooth)
+ *   r1=(noise_speed,noise_scale,time,alpha_mode)
+ *   r2=(mask_on,caster,dir.x,dir.y)   caster 0 radial/1 directional; dir precomputed rotateVec2((0,-.5),dir-pi)
+ *   r3=(length,intensity,color.r,color.g)   r4=(color.b,center.x,center.y,0)
+ *   r5=(sample_intensity,sample_count,sample_drop,kernel)
+ *   r6..r8 = shine dirs/edges + r8.w combine blendmode (reserved for the shine slice)
+ *   r9=(blur_x,blur_y,1/hw,1/hh)   r10=(copybg,horizontal,0,0)
+ * t0=primary, t1=mask, t2=noise/bg; s0=linear clamp, s1/s2=linear wrap. */
+const char kFbGpuRaysDownPS[] =
+    "cbuffer RaysParams : register(b0) { float4 r0; float4 r1; float4 r2; float4 r3; float4 r4; float4 r5; float4 r6; float4 r7; float4 r8; float4 r9; float4 r10; };\n"
+    "Texture2D tex0 : register(t0);\n"
+    "Texture2D tex1 : register(t1);\n"
+    "Texture2D tex2 : register(t2);\n"
+    "SamplerState smp0 : register(s0);\n"
+    "SamplerState smp1 : register(s1);\n"
+    "SamplerState smp2 : register(s2);\n"
+    "struct PSIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 col : COLOR0; };\n"
+    "float4 main(PSIn i) : SV_Target {\n"
+    "    float mask = r2.x > 0.5 ? tex1.Sample(smp1, i.uv).r : 1.0;\n"
+    "    float4 s = tex0.Sample(smp0, i.uv);\n"
+    "    float nsamp = s.a;\n"
+    "    if (r0.y > 0.5) {\n"
+    "        float t = r1.z, sp = r1.x, sc = r1.y;\n"
+    "        float n1 = tex2.Sample(smp2, float2((i.uv.x + t * sp) * sc, (i.uv.y + t * sp) * sc)).r;\n"
+    "        float n2 = tex2.Sample(smp2, float2((-i.uv.x * 0.633 + 0.5 * t * sp) * sc, (i.uv.y * 0.633 - 0.5 * t * sp) * sc)).r;\n"
+    "        nsamp = s.a * (1.0 - r0.z + r0.z * n1 * n2);\n"
+    "    }\n"
+    "    float luma = dot(float3(0.11, 0.59, 0.3), s.rgb);\n"
+    "    float m = mask * (luma >= r0.x ? 1.0 : 0.0);\n"
+    "    float4 o = float4(s.rgb * m, m);\n"
+    "    if (r0.y > 0.5) o.a *= smoothstep(0.5 - r0.w, 0.5 + r0.w, nsamp);\n"
+    "    return o;\n"
+    "}\n";
+const char kFbGpuRaysCastPS[] =
+    "cbuffer RaysParams : register(b0) { float4 r0; float4 r1; float4 r2; float4 r3; float4 r4; float4 r5; float4 r6; float4 r7; float4 r8; float4 r9; float4 r10; };\n"
+    "Texture2D tex0 : register(t0);\n"
+    "SamplerState smp0 : register(s0);\n"
+    "struct PSIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 col : COLOR0; };\n"
+    "float4 main(PSIn i) : SV_Target {\n"
+    "    float2 uv = i.uv;\n"
+    "    float2 d = r2.y > 0.5 ? float2(r2.z, r2.w) : (float2(r4.y, r4.z) - uv);\n"
+    "    float dist = length(d);\n"
+    "    if (dist > 1e-9) d /= dist; else d = float2(0.0, 0.0);\n"
+    "    dist *= r3.x;\n"
+    "    float2 tc = uv + d * dist;\n"
+    "    int count = min((int)(r5.y + 0.5), 50);\n"
+    "    float drop = r5.z;\n"
+    "    float2 stp = d * dist / drop;\n"
+    "    float4 acc = float4(0.0, 0.0, 0.0, 0.0);\n"
+    "    for (int i = 0; i < 50; i++) {\n"
+    "        if (i >= count) break;\n"
+    "        acc += tex0.Sample(smp0, tc) * ((float)i / drop);\n"
+    "        tc -= stp;\n"
+    "    }\n"
+    "    float sc = r3.y * r5.x;\n"
+    "    float3 rgb = sc * acc.rgb * float3(r3.z, r3.w, r4.x);\n"
+    "    float a = saturate(sc * acc.a);\n"
+    "    return float4(rgb, a);\n"
+    "}\n";
+const char kFbGpuRaysBlurPS[] =
+    "cbuffer RaysParams : register(b0) { float4 r0; float4 r1; float4 r2; float4 r3; float4 r4; float4 r5; float4 r6; float4 r7; float4 r8; float4 r9; float4 r10; };\n"
+    "Texture2D tex0 : register(t0);\n"
+    "SamplerState smp0 : register(s0);\n"
+    "struct PSIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 col : COLOR0; };\n"
+    "float4 main(PSIn i) : SV_Target {\n"
+    "    float2 d = r10.y > 0.5 ? float2(r9.x * r9.z, 0.0) : float2(0.0, r9.y * r9.w);\n"
+    "    float2 u = i.uv;\n"
+    "    int k = (int)(r5.w + 0.5);\n"
+    "    if (k == 0) {\n"
+    "        float2 o1 = 1.4091998770852122 * d;\n"
+    "        float2 o2 = 3.2979348079914822 * d;\n"
+    "        float2 o3 = 5.2062900776825969 * d;\n"
+    "        return tex0.Sample(smp0, u) * 0.1976406528809576\n"
+    "            + tex0.Sample(smp0, u + o1) * 0.2959855056006557\n"
+    "            + tex0.Sample(smp0, u - o1) * 0.2959855056006557\n"
+    "            + tex0.Sample(smp0, u + o2) * 0.0935333619980593\n"
+    "            + tex0.Sample(smp0, u - o2) * 0.0935333619980593\n"
+    "            + tex0.Sample(smp0, u + o3) * 0.0116608059608062\n"
+    "            + tex0.Sample(smp0, u - o3) * 0.0116608059608062;\n"
+    "    } else if (k == 1) {\n"
+    "        float2 o1 = 2.3515644035337887 * d;\n"
+    "        float2 o2 = 0.469433779698372 * d;\n"
+    "        float2 o3 = 1.4091998770852121 * d;\n"
+    "        float2 o4 = 3.0 * d;\n"
+    "        return tex0.Sample(smp0, u + o1) * 0.2028175528299753\n"
+    "            + tex0.Sample(smp0, u + o2) * 0.4044856614512112\n"
+    "            + tex0.Sample(smp0, u - o3) * 0.3213933537319605\n"
+    "            + tex0.Sample(smp0, u - o4) * 0.0713034319868530;\n"
+    "    }\n"
+    "    return tex0.Sample(smp0, u + d) * 0.25 + tex0.Sample(smp0, u) * 0.5 + tex0.Sample(smp0, u - d) * 0.25;\n"
+    "}\n";
+const char kFbGpuRaysCombinePS[] =
+    "cbuffer RaysParams : register(b0) { float4 r0; float4 r1; float4 r2; float4 r3; float4 r4; float4 r5; float4 r6; float4 r7; float4 r8; float4 r9; float4 r10; };\n"
+    "Texture2D tex0 : register(t0);\n"
+    "Texture2D tex1 : register(t1);\n"
+    "Texture2D tex2 : register(t2);\n"
+    "SamplerState smp0 : register(s0);\n"
+    "struct PSIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 col : COLOR0; };\n"
+    "float3 fb_sl(float3 a, float3 b) { float3 lo = 2.0 * a * b + a * a * (1.0 - 2.0 * b); float3 hi = sqrt(a) * (2.0 * b - 1.0) + 2.0 * a * (1.0 - b); return lerp(lo, hi, step(0.5, b)); }\n"
+    "float3 fb_refl(float3 a, float3 b) { float3 dd = max(1.0 - b, 0.0); return lerp(min(a * a / max(dd, 1e-6), 1.0), float3(1.0, 1.0, 1.0), step(1.0, b)); }\n"
+    "float3 fb_ab(int mode, float3 a, float3 b, float o) {\n"
+    "    float3 r = lerp(a, b, o);\n"
+    "    if (mode == 12) r = lerp(a, fb_sl(a, b), o);\n"
+    "    else if (mode == 11) r = lerp(a, lerp(2.0 * a * b, 1.0 - 2.0 * (1.0 - a) * (1.0 - b), step(0.5, a)), o);\n"
+    "    else if (mode == 13) r = lerp(a, lerp(2.0 * a * b, 1.0 - 2.0 * (1.0 - a) * (1.0 - b), step(0.5, b)), o);\n"
+    "    else if (mode == 2) r = lerp(a, a * b, o);\n"
+    "    else if (mode == 4 || mode == 20) r = lerp(a, max(a + b - 1.0, 0.0), o);\n"
+    "    else if (mode == 9) r = lerp(a, min(a + b, 1.0), o);\n"
+    "    else if (mode == 7) r = lerp(a, 1.0 - (1.0 - a) * (1.0 - b), o);\n"
+    "    else if (mode == 1) r = lerp(a, min(a, b), o);\n"
+    "    else if (mode == 6) r = lerp(a, max(a, b), o);\n"
+    "    else if (mode == 5) r = min(a, b);\n"
+    "    else if (mode == 10) r = max(a, b);\n"
+    "    else if (mode == 15) r = lerp(a, lerp(max(a + 2.0 * b - 1.0, 0.0), min(a + 2.0 * (b - 0.5), 1.0), step(0.5, b)), o);\n"
+    "    else if (mode == 16) r = lerp(a, lerp(min(a, 2.0 * b), max(a, 2.0 * b - 1.0), step(0.5, b)), o);\n"
+    "    else if (mode == 18) r = lerp(a, abs(a - b), o);\n"
+    "    else if (mode == 19) r = lerp(a, a + b - 2.0 * a * b, o);\n"
+    "    else if (mode == 21) r = lerp(a, fb_refl(a, b), o);\n"
+    "    else if (mode == 22) r = lerp(a, fb_refl(b, a), o);\n"
+    "    else if (mode == 24) r = lerp(a, (a + b) * 0.5, o);\n"
+    "    else if (mode == 25) r = lerp(a, 1.0 - abs(1.0 - a - b), o);\n"
+    "    else if (mode == 31) r = a + b * o;\n"
+    "    else if (mode == 32) r = lerp(a, a + a * b, o);\n"
+    "    return r;\n"
+    "}\n"
+    "float4 main(PSIn i) : SV_Target {\n"
+    "    float4 rays = tex0.Sample(smp0, i.uv);\n"
+    "    float4 albedo = tex1.Sample(smp0, i.uv);\n"
+    "    if (r10.x > 0.5) {\n"
+    "        float4 bg = tex2.Sample(smp0, i.uv);\n"
+    "        albedo.rgb = bg.rgb * (1.0 - albedo.a) + albedo.rgb;\n"
+    "    }\n"
+    "    int mode = (int)(r8.w + 0.5);\n"
+    "    if (mode == 0) return rays;\n"
+    "    float3 rgb = fb_ab(mode, albedo.rgb, rays.rgb, rays.a);\n"
+    "    float a = saturate(albedo.a + rays.a);\n"
+    "    return float4(rgb, a);\n"
+    "}\n";
+
 static void fb_gpu_blur_release(FbGpu *g) {
     if (!g) return;
     if (g->blur_srv_a) g->blur_srv_a->Release();
@@ -20326,9 +21084,25 @@ static void fb_gpu_blur_release(FbGpu *g) {
     g->blur_h = 0;
 }
 
+static void fb_gpu_rays_release(FbGpu *g) {
+    if (!g) return;
+    if (g->rays_srv_a) g->rays_srv_a->Release();
+    if (g->rays_srv_b) g->rays_srv_b->Release();
+    if (g->rays_rtv_a) g->rays_rtv_a->Release();
+    if (g->rays_rtv_b) g->rays_rtv_b->Release();
+    if (g->rays_a) g->rays_a->Release();
+    if (g->rays_b) g->rays_b->Release();
+    g->rays_srv_a = g->rays_srv_b = nullptr;
+    g->rays_rtv_a = g->rays_rtv_b = nullptr;
+    g->rays_a = g->rays_b = nullptr;
+    g->rays_w = 0;
+    g->rays_h = 0;
+}
+
 static void fb_gpu_destroy(FbGpu *g) {
     if (!g) return;
     fb_gpu_blur_release(g);
+    fb_gpu_rays_release(g);
     if (g->rt_snap_srv) g->rt_snap_srv->Release();
     if (g->rt_snap) g->rt_snap->Release();
     g->rt_snap_srv = nullptr;
@@ -20339,6 +21113,7 @@ static void fb_gpu_destroy(FbGpu *g) {
     if (g->cb_color) g->cb_color->Release();
     if (g->cb_shader) g->cb_shader->Release();
     if (g->cb_shader_vs) g->cb_shader_vs->Release();
+    if (g->cb_rays) g->cb_rays->Release();
     for (auto &kv : g->custom_ps)
         if (kv.second) kv.second->Release();
     g->custom_ps.clear();
@@ -20348,6 +21123,10 @@ static void fb_gpu_destroy(FbGpu *g) {
     if (g->ps_blur) g->ps_blur->Release();
     if (g->ps_pixelate) g->ps_pixelate->Release();
     if (g->ps_chroma) g->ps_chroma->Release();
+    if (g->ps_rays_down) g->ps_rays_down->Release();
+    if (g->ps_rays_cast) g->ps_rays_cast->Release();
+    if (g->ps_rays_blur) g->ps_rays_blur->Release();
+    if (g->ps_rays_combine) g->ps_rays_combine->Release();
     if (g->blend_none) g->blend_none->Release();
     if (g->vb) g->vb->Release();
     for (auto &kv : g->srvs)
@@ -20524,6 +21303,55 @@ static bool fb_gpu_blur_ensure(FbGpu *g, int w, int h) {
     return true;
 }
 
+/* M3.18: creates/resizes the half-res rays ping-pong targets (RGBA8 RT+SRV). */
+static bool fb_gpu_rays_ensure(FbGpu *g, int w, int h) {
+    if (!g || !g->device || w <= 0 || h <= 0) return false;
+    if (g->rays_w == w && g->rays_h == h && g->rays_rtv_a && g->rays_rtv_b) return true;
+    fb_gpu_rays_release(g);
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = (UINT)w;
+    td.Height = (UINT)h;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    HRESULT hr = g->device->CreateTexture2D(&td, nullptr, &g->rays_a);
+    if (FAILED(hr) || !g->rays_a) {
+        fb_gpu_rays_release(g);
+        return false;
+    }
+    hr = g->device->CreateTexture2D(&td, nullptr, &g->rays_b);
+    if (FAILED(hr) || !g->rays_b) {
+        fb_gpu_rays_release(g);
+        return false;
+    }
+    hr = g->device->CreateRenderTargetView(g->rays_a, nullptr, &g->rays_rtv_a);
+    if (FAILED(hr) || !g->rays_rtv_a) {
+        fb_gpu_rays_release(g);
+        return false;
+    }
+    hr = g->device->CreateRenderTargetView(g->rays_b, nullptr, &g->rays_rtv_b);
+    if (FAILED(hr) || !g->rays_rtv_b) {
+        fb_gpu_rays_release(g);
+        return false;
+    }
+    hr = g->device->CreateShaderResourceView(g->rays_a, nullptr, &g->rays_srv_a);
+    if (FAILED(hr) || !g->rays_srv_a) {
+        fb_gpu_rays_release(g);
+        return false;
+    }
+    hr = g->device->CreateShaderResourceView(g->rays_b, nullptr, &g->rays_srv_b);
+    if (FAILED(hr) || !g->rays_srv_b) {
+        fb_gpu_rays_release(g);
+        return false;
+    }
+    g->rays_w = w;
+    g->rays_h = h;
+    return true;
+}
+
 static bool fb_gpu_compare(const uint8_t *gpu_rgba, UINT pitch, const uint8_t *cpu_bgra, int w, int h,
                            size_t *out_bad, int *out_max_diff) {
     const size_t total = (size_t)w * (size_t)h;
@@ -20693,6 +21521,37 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
             d.add("CreatePixelShader (chroma) failed (0x%08lx)", (unsigned long)hr);
             return fail(-3);
         }
+        /* M3.18 godrays pixel shaders (downsample, cast, gaussian blur, combine). */
+        {
+            auto compile_ray_ps = [&](const char *src, size_t len, const char *name, ID3D11PixelShader **dst) -> bool {
+                ID3DBlob *rb = nullptr, *re = nullptr;
+                HRESULT cr = D3DCompile(src, len, name, nullptr, nullptr, "main", "ps_4_0", 0, 0, &rb, &re);
+                if (FAILED(cr) || !rb) {
+                    const char *msg = re ? reinterpret_cast<const char *>(re->GetBufferPointer()) : "unknown error";
+                    d.add("%s compile failed (0x%08lx): %.300s", name, (unsigned long)cr, msg);
+                    if (re) re->Release();
+                    if (rb) rb->Release();
+                    return false;
+                }
+                if (re) re->Release();
+                cr = dev->CreatePixelShader(rb->GetBufferPointer(), rb->GetBufferSize(), nullptr, dst);
+                rb->Release();
+                if (FAILED(cr) || !*dst) {
+                    d.add("CreatePixelShader (%s) failed (0x%08lx)", name, (unsigned long)cr);
+                    return false;
+                }
+                return true;
+            };
+            if (!compile_ray_ps(kFbGpuRaysDownPS, sizeof(kFbGpuRaysDownPS) - 1, "fb_scene_rays_down_ps",
+                                &g->ps_rays_down) ||
+                !compile_ray_ps(kFbGpuRaysCastPS, sizeof(kFbGpuRaysCastPS) - 1, "fb_scene_rays_cast_ps",
+                                &g->ps_rays_cast) ||
+                !compile_ray_ps(kFbGpuRaysBlurPS, sizeof(kFbGpuRaysBlurPS) - 1, "fb_scene_rays_blur_ps",
+                                &g->ps_rays_blur) ||
+                !compile_ray_ps(kFbGpuRaysCombinePS, sizeof(kFbGpuRaysCombinePS) - 1, "fb_scene_rays_combine_ps",
+                                &g->ps_rays_combine))
+                return fail(-3);
+        }
 
         D3D11_BLEND_DESC bd = {};
         bd.AlphaToCoverageEnable = FALSE;
@@ -20763,6 +21622,18 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
             hr = dev->CreateBuffer(&cbd, nullptr, &g->cb_color);
             if (FAILED(hr) || !g->cb_color) {
                 d.add("CreateBuffer (color constants) failed (0x%08lx)", (unsigned long)hr);
+                return fail(-3);
+            }
+        }
+        {
+            D3D11_BUFFER_DESC cbd = {};
+            cbd.ByteWidth = 176; /* M3.18 rays rows: 11 float4 */
+            cbd.Usage = D3D11_USAGE_DYNAMIC;
+            cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+            cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            hr = dev->CreateBuffer(&cbd, nullptr, &g->cb_rays);
+            if (FAILED(hr) || !g->cb_rays) {
+                d.add("CreateBuffer (rays constants) failed (0x%08lx)", (unsigned long)hr);
                 return fail(-3);
             }
         }
@@ -20853,6 +21724,10 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
                         }
                         continue;
                     }
+                    if (ef.kind == EffectKind::GodRays) {
+                        blur_quads++;
+                        break;
+                    }
                     if (ef.kind != EffectKind::Blur) continue;
                     int brx = std::clamp((int)std::llround(ef.blur_x * kBlurPxPerScale), 0, kMaxBlurRadiusPx);
                     int bry = std::clamp((int)std::llround(ef.blur_y * kBlurPxPerScale), 0, kMaxBlurRadiusPx);
@@ -20937,7 +21812,8 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
                 if (!upload_aux(ef.shake_mask.get()) || !upload_aux(ef.grain_noise.get()) ||
                     !upload_aux(ef.foliage_noise.get()) || !upload_aux(ef.ripple_normal.get()) ||
                     !upload_aux(ef.ripple_mask.get()) || !upload_aux(ef.flow_mask.get()) ||
-                    !upload_aux(ef.flow_phase.get()) || !upload_aux(ef.spin_mask.get()))
+                    !upload_aux(ef.flow_phase.get()) || !upload_aux(ef.spin_mask.get()) ||
+                    !upload_aux(ef.rays_mask.get()) || !upload_aux(ef.rays_noise_tex.get()))
                     return fail(-4);
             }
             if (!t) continue;
@@ -21092,6 +21968,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         ID3D11ShaderResourceView *aux6_srv = nullptr; /* M3.15 waterflow mask bound at t6/s6 */
         ID3D11ShaderResourceView *aux7_srv = nullptr; /* M3.15 waterflow phase map bound at t7/s7 */
         ID3D11ShaderResourceView *aux8_srv = nullptr; /* M3.16 spin opacity mask bound at t8/s8 */
+        std::vector<RaysLook> rays; /* M3.18 godrays chain (uses the shared fullscreen comp quad) */
     };
     try {
         fb_scene_set_view(*scene, (double)out_w, (double)out_h);
@@ -21153,6 +22030,11 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 si.snapshot = true;
                 si.xf = sl2.xf;
                 si.post = sl2.post;
+                if (!sl2.rays.empty()) {
+                    si.blur = true; /* allocates the fullscreen comp quad */
+                    si.rays = sl2.rays;
+                    for (RaysLook &rl : si.rays) fb_rays_eval(rl, out_w, out_h);
+                }
                 items.push_back(si);
                 cursor += 6;
                 continue;
@@ -21581,6 +22463,11 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 auto spm = g->srvs.find(std::make_pair(look.post.spin_mask, 0));
                 if (spm != g->srvs.end()) items.back().aux8_srv = spm->second;
             }
+            if (!look.rays.empty()) {
+                items.back().blur = true; /* render offscreen, then run the rays chain */
+                items.back().rays = look.rays;
+                for (RaysLook &rl : items.back().rays) fb_rays_eval(rl, out_w, out_h);
+            }
             cursor += 6;
         }
         /* M3.2d: one fullscreen composite quad per blur layer (white, UV 0..1 top-left). */
@@ -21683,7 +22570,147 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
             ID3D11Buffer *cbs[1] = {g->cb_color};
             ctx->PSSetConstantBuffers(1, 1, cbs);
         };
+        /* M3.18: upload the per-pass godrays constants into cb_rays (b0). */
+        auto upload_rays_cb = [&](const RaysLook &rl, bool horizontal, int hw, int hh) -> bool {
+            D3D11_MAPPED_SUBRESOURCE rm = {};
+            if (FAILED(ctx->Map(g->cb_rays, 0, D3D11_MAP_WRITE_DISCARD, 0, &rm)) || !rm.pData) return false;
+            const float rows[44] = {
+                (float)rl.threshold, rl.noise ? 1.0f : 0.0f, (float)rl.noise_amount, (float)rl.noise_smooth,
+                (float)rl.noise_speed, (float)rl.noise_scale, rl.time, 0.0f,
+                rl.mask_on ? 1.0f : 0.0f, (float)rl.caster, rl.caster_dir[0], rl.caster_dir[1],
+                (float)rl.length, (float)rl.intensity, (float)rl.color[0], (float)rl.color[1],
+                (float)rl.color[2], (float)rl.cx, (float)rl.cy, 0.0f,
+                (float)rl.sample_intensity, (float)rl.sample_count, (float)rl.sample_drop, (float)rl.kernel,
+                0.0f, 0.0f, 0.0f, 0.0f,
+                0.0f, 0.0f, 0.0f, 0.0f,
+                0.0f, 0.0f, 0.0f, (float)rl.blend,
+                (float)rl.blur_x, (float)rl.blur_y, 1.0f / (float)hw, 1.0f / (float)hh,
+                rl.copybg ? 1.0f : 0.0f, horizontal ? 1.0f : 0.0f, 0.0f, 0.0f};
+            memcpy(rm.pData, rows, sizeof(rows));
+            ctx->Unmap(g->cb_rays, 0);
+            ID3D11Buffer *rcb[1] = {g->cb_rays};
+            ctx->PSSetConstantBuffers(0, 1, rcb);
+            return true;
+        };
+        /* Runs one or more godrays effects over the full-res source in blur_rtv_{a,b}.
+         * Passes 0-3 run at half resolution on rays_a/rays_b; the combine pass runs full-res and
+         * either composites onto the main target (last effect) or ping-pongs into the other
+         * full-res scratch buffer (chains). */
+        auto run_rays = [&](const DrawItem &it, bool prev_is_a) -> bool {
+            int hw = 1, hh = 1;
+            fb_rays_half_size(out_w, out_h, hw, hh);
+            if (!fb_gpu_rays_ensure(g, hw, hh)) return false;
+            ID3D11SamplerState *rsmp[3] = {g->sampler_linear, g->sampler_linear_wrap, g->sampler_linear_wrap};
+            ctx->PSSetSamplers(0, 3, rsmp);
+            D3D11_VIEWPORT vph = {};
+            vph.Width = (FLOAT)hw;
+            vph.Height = (FLOAT)hh;
+            vph.MinDepth = 0.0f;
+            vph.MaxDepth = 1.0f;
+            ID3D11ShaderResourceView *null3[3] = {nullptr, nullptr, nullptr};
+            bool prevA = prev_is_a;
+            for (size_t ri = 0; ri < it.rays.size(); ri++) {
+                const RaysLook &rl = it.rays[ri];
+                const bool last = ri + 1 == it.rays.size();
+                ID3D11ShaderResourceView *prev_srv = prevA ? g->blur_srv_a : g->blur_srv_b;
+                ID3D11ShaderResourceView *mask_srv = g->white_srv;
+                if (rl.mask_on && rl.mask) {
+                    auto mit = g->srvs.find(std::make_pair(rl.mask, 0));
+                    if (mit != g->srvs.end()) mask_srv = mit->second;
+                }
+                ID3D11ShaderResourceView *noise_srv = g->white_srv;
+                if (rl.noise && rl.noise_tex) {
+                    auto nit = g->srvs.find(std::make_pair(rl.noise_tex, 0));
+                    if (nit != g->srvs.end()) noise_srv = nit->second;
+                }
+                ctx->RSSetViewports(1, &vph);
+                ctx->OMSetBlendState(g->blend_none, nullptr, 0xFFFFFFFFu);
+                /* pass 0: downsample/cast full prev -> rays A */
+                ctx->OMSetRenderTargets(1, &g->rays_rtv_a, nullptr);
+                ctx->PSSetShader(g->ps_rays_down, nullptr, 0);
+                if (!upload_rays_cb(rl, false, hw, hh)) return false;
+                {
+                    ID3D11ShaderResourceView *s0 = prev_srv, *s1 = mask_srv, *s2 = noise_srv;
+                    ctx->PSSetShaderResources(0, 1, &s0);
+                    ctx->PSSetShaderResources(1, 1, &s1);
+                    ctx->PSSetShaderResources(2, 1, &s2);
+                    ctx->Draw(6, it.comp);
+                    ctx->PSSetShaderResources(0, 3, null3);
+                }
+                /* pass 1: cast rays A -> rays B */
+                ctx->OMSetRenderTargets(1, &g->rays_rtv_b, nullptr);
+                ctx->PSSetShader(g->ps_rays_cast, nullptr, 0);
+                if (!upload_rays_cb(rl, false, hw, hh)) return false;
+                {
+                    ID3D11ShaderResourceView *s0 = g->rays_srv_a, *s1 = g->white_srv, *s2 = g->white_srv;
+                    ctx->PSSetShaderResources(0, 1, &s0);
+                    ctx->PSSetShaderResources(1, 1, &s1);
+                    ctx->PSSetShaderResources(2, 1, &s2);
+                    ctx->Draw(6, it.comp);
+                    ctx->PSSetShaderResources(0, 3, null3);
+                }
+                /* pass 2: gaussian horizontal rays B -> rays A */
+                ctx->OMSetRenderTargets(1, &g->rays_rtv_a, nullptr);
+                ctx->PSSetShader(g->ps_rays_blur, nullptr, 0);
+                if (!upload_rays_cb(rl, true, hw, hh)) return false;
+                {
+                    ID3D11ShaderResourceView *s0 = g->rays_srv_b, *s1 = g->white_srv, *s2 = g->white_srv;
+                    ctx->PSSetShaderResources(0, 1, &s0);
+                    ctx->PSSetShaderResources(1, 1, &s1);
+                    ctx->PSSetShaderResources(2, 1, &s2);
+                    ctx->Draw(6, it.comp);
+                    ctx->PSSetShaderResources(0, 3, null3);
+                }
+                /* pass 3: gaussian vertical rays A -> rays B */
+                ctx->OMSetRenderTargets(1, &g->rays_rtv_b, nullptr);
+                ctx->PSSetShader(g->ps_rays_blur, nullptr, 0);
+                if (!upload_rays_cb(rl, false, hw, hh)) return false;
+                {
+                    ID3D11ShaderResourceView *s0 = g->rays_srv_a, *s1 = g->white_srv, *s2 = g->white_srv;
+                    ctx->PSSetShaderResources(0, 1, &s0);
+                    ctx->PSSetShaderResources(1, 1, &s1);
+                    ctx->PSSetShaderResources(2, 1, &s2);
+                    ctx->Draw(6, it.comp);
+                    ctx->PSSetShaderResources(0, 3, null3);
+                }
+                /* pass 4: combine rays B + prev (full-res) -> main or ping-pong target */
+                ctx->RSSetViewports(1, &vp);
+                ctx->PSSetShader(g->ps_rays_combine, nullptr, 0);
+                if (!upload_rays_cb(rl, false, hw, hh)) return false;
+                ID3D11ShaderResourceView *bg_srv = g->white_srv;
+                if (rl.copybg && g->rt_snap_srv) bg_srv = g->rt_snap_srv;
+                if (last) {
+                    ctx->OMSetRenderTargets(1, rtvs, nullptr);
+                    ctx->OMSetBlendState(g->blend, nullptr, 0xFFFFFFFFu);
+                } else {
+                    const bool outA = !prevA;
+                    ID3D11RenderTargetView *ort = outA ? g->blur_rtv_a : g->blur_rtv_b;
+                    ctx->OMSetRenderTargets(1, &ort, nullptr);
+                    ctx->OMSetBlendState(g->blend_none, nullptr, 0xFFFFFFFFu);
+                }
+                {
+                    ID3D11ShaderResourceView *s0 = g->rays_srv_b, *s1 = prev_srv, *s2 = bg_srv;
+                    ctx->PSSetShaderResources(0, 1, &s0);
+                    ctx->PSSetShaderResources(1, 1, &s1);
+                    ctx->PSSetShaderResources(2, 1, &s2);
+                    ctx->Draw(6, it.comp);
+                    ctx->PSSetShaderResources(0, 3, null3);
+                }
+                if (!last) prevA = !prevA;
+            }
+            return true;
+        };
         for (const DrawItem &it : items) {
+            if (!it.snapshot && !it.rays.empty()) {
+                bool any_bg = false;
+                for (const RaysLook &rl : it.rays)
+                    if (rl.copybg) any_bg = true;
+                if (any_bg) {
+                    /* capture the canvas before this layer for combine COPYBG */
+                    ctx->OMSetRenderTargets(0, nullptr, nullptr);
+                    (void)fb_gpu_snapshot_capture(g, ctx, view);
+                }
+            }
             {
                 /* M3.11/12: effect mask (t1) and noise (t2) textures, repeat linear, white when unused. */
                 ID3D11ShaderResourceView *aux = it.aux_srv ? it.aux_srv : g->white_srv;
@@ -21716,6 +22743,25 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 /* M3.8: capture everything drawn so far, then redraw the snapshot through this quad. */
                 ctx->OMSetRenderTargets(0, nullptr, nullptr); /* unbind destination before CopyResource */
                 if (!fb_gpu_snapshot_capture(g, ctx, view)) continue;
+                if (!it.rays.empty()) {
+                    /* M3.18: redraw snapshot through the layer quad into blur_rtv_a, then run rays. */
+                    if (!fb_gpu_blur_ensure(g, out_w, out_h)) return -5;
+                    if (!fb_gpu_rays_ensure(g, std::max(1, (out_w + 1) / 2), std::max(1, (out_h + 1) / 2))) return -5;
+                    const float zero_s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    ctx->OMSetRenderTargets(1, &g->blur_rtv_a, nullptr);
+                    ctx->ClearRenderTargetView(g->blur_rtv_a, zero_s);
+                    ctx->OMSetBlendState(g->blend, nullptr, 0xFFFFFFFFu);
+                    ctx->PSSetShader(g->ps, nullptr, 0);
+                    ID3D11SamplerState *ssmp2 = g->sampler_linear;
+                    ctx->PSSetSamplers(0, 1, &ssmp2);
+                    ctx->PSSetShaderResources(0, 1, &g->rt_snap_srv);
+                    set_color_cb(it.xf, it.post);
+                    ctx->Draw(it.count, it.start);
+                    ID3D11ShaderResourceView *ns_s2 = nullptr;
+                    ctx->PSSetShaderResources(0, 1, &ns_s2);
+                    if (!run_rays(it, true)) return -5;
+                    continue;
+                }
                 ctx->OMSetRenderTargets(1, rtvs, nullptr);
                 ctx->OMSetBlendState(g->blend, nullptr, 0xFFFFFFFFu);
                 ctx->PSSetShader(g->ps, nullptr, 0);
@@ -21976,6 +23022,25 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                     ctx->PSSetShaderResources(0, 1, &final_srv);
                     set_color_cb(ColorXf(), ColorPost());
                     ctx->Draw(6, it.comp);
+                    if (!it.rays.empty()) {
+                        /* glow additive first, then rays over the re-rendered sharp layer */
+                        ID3D11SamplerState *ismp =
+                            it.wrap ? (it.point ? g->sampler_point_wrap : g->sampler_linear_wrap)
+                                    : (it.point ? g->sampler_point : g->sampler_linear);
+                        const float zero_g[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                        ctx->OMSetRenderTargets(1, &g->blur_rtv_a, nullptr);
+                        ctx->ClearRenderTargetView(g->blur_rtv_a, zero_g);
+                        ctx->OMSetBlendState(g->blend, nullptr, 0xFFFFFFFFu);
+                        ctx->PSSetShader(g->ps, nullptr, 0);
+                        ctx->PSSetSamplers(0, 1, &ismp);
+                        ctx->PSSetShaderResources(0, 1, &it.srv);
+                        set_color_cb(it.xf, it.post);
+                        ctx->Draw(it.count, it.start);
+                        ID3D11ShaderResourceView *ns_rg = nullptr;
+                        ctx->PSSetShaderResources(0, 1, &ns_rg);
+                        if (!run_rays(it, true)) return -5;
+                        continue;
+                    }
                     ctx->OMSetBlendState(g->blend, nullptr, 0xFFFFFFFFu);
                     ID3D11SamplerState *ismp =
                         it.wrap ? (it.point ? g->sampler_point_wrap : g->sampler_linear_wrap)
@@ -21985,6 +23050,10 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                     set_color_cb(it.xf, it.post);
                     ctx->Draw(it.count, it.start);
                     ctx->PSSetShaderResources(0, 1, &ns);
+                    continue;
+                }
+                if (!it.rays.empty()) {
+                    if (!run_rays(it, src_a)) return -5;
                     continue;
                 }
                 ctx->OMSetRenderTargets(1, rtvs, nullptr);
@@ -24149,6 +25218,70 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(ams);
                 fb_win_scene_close(ams);
+            }
+        }
+        /* M3.18: stock godrays effect GPU vs CPU at 256x144 (t=0.5). */
+        if (result == 0) {
+            const char *grdir = "tests/fixtures/we-godrays";
+            FbScene *grs = nullptr;
+            if (fb_win_scene_open((const uint8_t *)grdir, strlen(grdir), &grs, nullptr, 0) != 0 || !grs) {
+                result = -182;
+            } else {
+                if (fb_win_scene_gpu_prepare(grs, dev, ctx, nullptr, 0) != 0) {
+                    result = -182;
+                } else {
+                    fb_win_scene_set_time(grs, 0.5);
+                    if (fb_win_scene_gpu_draw(grs, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -183;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mGr = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mGr);
+                        if (FAILED(hr) || !mGr.pData) {
+                            result = -183;
+                        } else {
+                            if (fb_win_scene_compose(grs, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -183;
+                            } else {
+                                size_t badGr = 0;
+                                int mdGr = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mGr.pData), mGr.RowPitch,
+                                                    cpu.data(), W, H, &badGr, &mdGr)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-godrays: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badGr, W * H, mdGr);
+                                    result = -184;
+                                } else {
+                                    const uint8_t *gr =
+                                        reinterpret_cast<const uint8_t *>(mGr.pData) + (size_t)72 * mGr.RowPitch;
+                                    const uint8_t *gr2 =
+                                        reinterpret_cast<const uint8_t *>(mGr.pData) + (size_t)28 * mGr.RowPitch;
+                                    const uint8_t *crr = cpu.data() + (size_t)72 * (size_t)W * 4;
+                                    const uint8_t *crr2 = cpu.data() + (size_t)28 * (size_t)W * 4;
+                                    auto close_to = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                                    if (!close_to(gr[56 * 4 + 0], 90, 9) || !close_to(gr[56 * 4 + 1], 53, 9) ||
+                                        !close_to(crr[56 * 4 + 2], 90, 9) ||
+                                        !close_to(gr2[80 * 4 + 0], 56, 9) || !close_to(crr2[80 * 4 + 2], 56, 9) ||
+                                        !close_to(gr[128 * 4 + 0], 155, 9) || !close_to(crr[128 * 4 + 2], 155, 9) ||
+                                        !close_to(gr[220 * 4 + 0], 26, 6) || !close_to(gr[220 * 4 + 1], 51, 6) ||
+                                        !close_to(gr[220 * 4 + 2], 77, 6) || !close_to(crr[220 * 4 + 2], 26, 6)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest godrays pixel: gpu=(%d,%d,%d) cpu=(%d,%d,%d) "
+                                                "dark gpu=%d/%d clear gpu=(%d,%d,%d)\n",
+                                                gr[56 * 4 + 0], gr[56 * 4 + 1], gr[56 * 4 + 2], crr[56 * 4 + 2],
+                                                crr[56 * 4 + 1], crr[56 * 4 + 0], gr2[80 * 4 + 0], gr[128 * 4 + 0],
+                                                gr[220 * 4 + 0], gr[220 * 4 + 1], gr[220 * 4 + 2]);
+                                        result = -185;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(grs);
+                fb_win_scene_close(grs);
             }
         }
     } while (0);
