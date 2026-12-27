@@ -406,6 +406,14 @@ deferred (`docs/linux-status.md`).
   (rays_a/b half targets, 4 PS shaders, cb_rays 176 B, DrawItem.rays, prepare quad count/aux,
   snapshot/chain draw path); fb_apply_blending/fb_ab add blend modes 21/22/25; fixture
   we-godrays (-358..-361, GPU -182..-185); corpus 309/309, unsupported-effect scenes 174 -> 153.
+- **M3.19 stock `shine` effect (DONE, 0.81.0)**: EffectKind::Shine + shared godrays parse
+  block with shine defaults (length 0.1, direction 0, speed -1..1, SAMPLES default 1 = 4/8/15/30/50
+  taps, EDGES 2..5 default 4, KERNEL default 0 13x13; 2/3/4/5 edge layouts from shine_cast.vert,
+  direction y scaled by halfW/halfH, base rotate((0,0.5), t*speed)); pass 0 shine multiply alpha
+  mode vs godrays smoothstep; fb_rays_eval precomputes float dirs into cb_rays r6..r8 (+r1.w alpha
+  mode), CPU fb_rays_cast_cpu sums per-edge gathers, GPU kFbGpuShineCastPS/ps_shine_cast dispatched
+  in the shared draw path; fx_playing when |speed| > 0; fixture we-shine (-362..-365, GPU
+  -186..-189); corpus 309/309, unsupported-effect scenes 153 -> 128.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);
