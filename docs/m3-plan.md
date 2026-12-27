@@ -345,6 +345,10 @@ deferred (`docs/linux-status.md`).
   via WIC, solid+image precedence, stock WE assets fallback (FRAME_BLOOD_WE_ASSETS override),
   project.json "file" package resolution; corpus probe 378/378 scenes open+compose; fixture
   we-embeddedtex (-318..-320) and GPU compare (-134..-137).
+- **M3.8 particle flags + _rt_FullFrameBuffer snapshot (DONE, 0.70.0)**: particle root flags
+  bits >=2 ignored (bit0 worldspace only); exact-texture snapshot layers capture the accumulated
+  framebuffer and redraw it tinted/clipped on CPU+GPU; fixtures we-pflags (-321..-322,
+  GPU -138..-141) and we-rtcompose (-323..-325, GPU -142..-145).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

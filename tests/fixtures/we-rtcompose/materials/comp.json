@@ -1,0 +1,1 @@
+{ "passes": [ { "shader": "composelayer", "blending": "translucent", "textures": ["_rt_FullFrameBuffer"] } ] }

@@ -210,6 +210,12 @@
 - [x] Fixtures/checks: we-fx fx-script brightness (128 at t=0 -> 159 at t=0.5, -98); we-scene comet scripted size override; unit override script eval/spawn (-99/-100).
 - [x] Verification: probe scene rc=0/gpu rc=0; blood check/lint/test(55)/build; live smoke; docs+version 0.24.0; commit+push+CI.
 
+### Task 71: M3.8 corpus compat II: particle flags + _rt_FullFrameBuffer snapshot (0.70.0)
+
+- [x] Particle root flags: ignore bits >= 2 (worldspace bit0 only); verified on snowperspective corpus scenes + we-pflags fixture (-321..-322, GPU -138..-141).
+- [x] _rt_FullFrameBuffer snapshot layers (exact texture match) on CPU (canvas scratch) and GPU (CopyResource capture + screen-UV quad); we-rtcompose fixture (-323..-325, GPU -142..-145).
+- [x] Corpus re-probe: 378/378 open+compose, zero render-target/particle-flags diagnostics. Verification: probe rc=0; blood check/lint/test/build; live smoke; docs+version 0.70.0; commit+push+CI.
+
 ### Task 70: M3.7 real Workshop corpus compat: embedded FreeImage textures + stock assets fallback (0.69.0)
 
 - [x] Corpus probe over installed Workshop library (378 scene projects); fix top blockers: embedded JPEG/PNG TEXB0003/0004 via WIC, solid+image precedence, WE assets fallback, project.json "file" package resolution.

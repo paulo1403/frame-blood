@@ -2829,6 +2829,7 @@ struct Layer {
     int attach_bone = -1;                       /* resolved attachment bone in the parent puppet */
     Mat4 attach_local;                          /* resolved attachment local matrix */
     std::shared_ptr<Texture> tex;
+    bool rt_snapshot = false; /* M3.8: _rt_FullFrameBuffer snapshot layer (composelayer) */
     /* M3.5a 3D model layer: static TRS (origin/scale/angles xyz) + mesh/material. */
     std::shared_ptr<Model3D> model3d;
     double m3_pos[3] = {0.0, 0.0, 0.0};
@@ -2864,6 +2865,7 @@ struct FbScene {
     std::vector<Layer> layers;
     std::vector<float> canvas; /* reusable scratch buffer (npix * 4 floats) */
     std::vector<float> blur_a, blur_b; /* M3.1c blur-layer scratch (allocated only for blur scenes) */
+    std::vector<float> rt_snap;        /* M3.8 _rt_FullFrameBuffer snapshot scratch */
     double smooth_x = 0.0, smooth_y = 0.0;
     bool have_smooth = false;
     double last_ms = 0.0;
@@ -10699,9 +10701,12 @@ static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const s
     }
     auto ps = std::make_shared<ParticleSystem>();
     double flags_d = fb_pj_num(&root, "flags", 0.0);
-    if (flags_d < 0.0 || flags_d != std::floor(flags_d) || ((int)flags_d & ~1) != 0)
+    /* Corpus M3.8: bit0 = worldspace; bit1 unknown and bit2 (4) = perspective-render override in
+     * stock presets — the orthographic compositor renders those flat, so extra bits are ignored
+     * instead of discarding the whole system (170/378 workshop scenes carry flags >= 2). */
+    if (flags_d < 0.0 || flags_d != std::floor(flags_d) || flags_d > 4294967295.0)
         return refuse("unsupported particle flags");
-    ps->world_space = ((int)flags_d & 1) != 0;
+    ps->world_space = ((uint64_t)flags_d & 1) != 0;
     ps->max = (int)std::clamp(fb_pj_num(&root, "maxcount", 100.0), 0.0, 2000.0);
     ps->warmup = std::clamp(fb_pj_num(&root, "starttime", 0.0), 0.0, 30.0);
     std::string amode;
@@ -12386,7 +12391,10 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                              mat_path.c_str());
                     continue;
                 }
-                if (tex_raw.rfind("_rt_", 0) == 0) {
+                /* M3.8: only the exact _rt_FullFrameBuffer snapshot is supported (composelayer);
+                 * other _rt_* targets are internal multi-pass effect buffers, still skipped. */
+                const bool rt_snapshot = tex_raw == "_rt_FullFrameBuffer";
+                if (!rt_snapshot && tex_raw.rfind("_rt_", 0) == 0) {
                     diag.add("%s: render-target texture '%s' is unsupported; layer skipped", label.c_str(), tex_raw.c_str());
                     continue;
                 }
@@ -12411,21 +12419,36 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                     }
                 }
                 std::string terr;
-                std::shared_ptr<Texture> tex = fb_load_texture(cache, tex_raw, mat_path, terr);
-                if (!tex) {
-                    diag.add("%s: %s; layer skipped", label.c_str(), terr.c_str());
-                    continue;
-                }
-                if (!tex->frames.empty()) {
-                    if (spritesheet_combo) {
-                        L.sprite = true;
-                    } else {
-                        diag.add("%s: texture has %zu sprite frames but SPRITESHEET combo is not enabled; showing image 0",
-                                 label.c_str(), tex->frames.size());
+                std::shared_ptr<Texture> tex;
+                if (!rt_snapshot) {
+                    tex = fb_load_texture(cache, tex_raw, mat_path, terr);
+                    if (!tex) {
+                        diag.add("%s: %s; layer skipped", label.c_str(), terr.c_str());
+                        continue;
                     }
+                    if (!tex->frames.empty()) {
+                        if (spritesheet_combo) {
+                            L.sprite = true;
+                        } else {
+                            diag.add("%s: texture has %zu sprite frames but SPRITESHEET combo is not enabled; showing image 0",
+                                     label.c_str(), tex->frames.size());
+                        }
+                    }
+                    L.tex = tex;
                 }
-                L.tex = tex;
-                if (puppet_mesh) {
+                if (rt_snapshot) {
+                    /* M3.8: snapshot of everything drawn so far, redrawn through this layer. */
+                    L.kind = LayerKind::Solid;
+                    L.rt_snapshot = true;
+                    if (has_size && size[0] > 0 && size[1] > 0) {
+                        L.w = size[0];
+                        L.h = size[1];
+                    } else {
+                        L.w = ortho_w;
+                        L.h = ortho_h;
+                    }
+                    added = true;
+                } else if (puppet_mesh) {
                     L.kind = LayerKind::Puppet;
                     L.puppet = puppet_mesh;
                     L.sprite = false;
@@ -14416,6 +14439,59 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
             std::vector<M3DrawTri> mtris;
             if (fb_m3_project(L, *L.model3d, mtris, mcr, mcg, mcb, mla))
                 fb_raster_m3(mtris, canvas.data(), ow, oh, scene_left, scene_top, cover);
+            continue;
+        }
+        if (L.rt_snapshot) {
+            /* M3.8: snapshot the canvas accumulated so far, then redraw it through this layer's
+             * quad/tint (screen-space identity sample at each output pixel, like WE's composelayer). */
+            sc.rt_snap = canvas;
+            const double sbr = std::clamp(L.brightness, 0.0, 1.0);
+            const double sla = std::clamp(std::clamp(L.alpha, 0.0, 1.0) * look.alpha_mul, 0.0, 1.0);
+            const float smul_r = (float)(std::clamp(L.cr * sbr * look.tint_r, 0.0, 1.0) * sla);
+            const float smul_g = (float)(std::clamp(L.cg * sbr * look.tint_g, 0.0, 1.0) * sla);
+            const float smul_b = (float)(std::clamp(L.cb * sbr * look.tint_b, 0.0, 1.0) * sla);
+            const Mat2 &W = L.world;
+            const double det = W.a * W.d - W.b * W.c;
+            if (std::isfinite(det) && std::fabs(det) > 1e-12) {
+                const double hw = L.w * 0.5, hh = L.h * 0.5;
+                const double cdx[4] = {-hw, hw, hw, -hw};
+                const double cdy[4] = {-hh, -hh, hh, hh};
+                double minx = 1e30, miny = 1e30, maxx = -1e30, maxy = -1e30;
+                for (int k = 0; k < 4; k++) {
+                    const double sx = W.a * cdx[k] + W.b * cdy[k] + W.tx;
+                    const double sy = W.c * cdx[k] + W.d * cdy[k] + W.ty;
+                    const double px = (sx - scene_left) * cover;
+                    const double py = (scene_top - sy) * cover;
+                    minx = std::min(minx, px);
+                    miny = std::min(miny, py);
+                    maxx = std::max(maxx, px);
+                    maxy = std::max(maxy, py);
+                }
+                const int ix0 = std::max(0, (int)std::floor(minx));
+                const int iy0 = std::max(0, (int)std::floor(miny));
+                const int ix1 = std::min(ow - 1, (int)std::ceil(maxx));
+                const int iy1 = std::min(oh - 1, (int)std::ceil(maxy));
+                for (int py = iy0; py <= iy1; py++) {
+                    const double wy = scene_top - ((double)py + 0.5) / cover;
+                    for (int px = ix0; px <= ix1; px++) {
+                        const double wx = scene_left + ((double)px + 0.5) / cover;
+                        const double dx = wx - W.tx, dy = wy - W.ty;
+                        const double lx = (W.d * dx - W.b * dy) / det;
+                        const double ly = (-W.c * dx + W.a * dy) / det;
+                        if (std::fabs(lx) > hw || std::fabs(ly) > hh) continue;
+                        const float *sp = &sc.rt_snap[((size_t)py * (size_t)ow + (size_t)px) * 4];
+                        double fr = sp[0] * smul_r, fg = sp[1] * smul_g, fb = sp[2] * smul_b;
+                        double fa = sp[3] * sla;
+                        fb_xf_premul(look.xf, look.post, fr, fg, fb, fa);
+                        float *dst = &canvas[((size_t)py * (size_t)ow + (size_t)px) * 4];
+                        const float inv = (float)(1.0 - fa);
+                        dst[0] = (float)(fr + dst[0] * inv);
+                        dst[1] = (float)(fg + dst[1] * inv);
+                        dst[2] = (float)(fb + dst[2] * inv);
+                        dst[3] = (float)(fa + dst[3] * inv);
+                    }
+                }
+            }
             continue;
         }
         int brx = 0, bry = 0, bdir = 0;
@@ -18288,6 +18364,78 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -318;
             }
         }
+        /* M3.8a particle root flags >= 2 must not discard the system (bit0 worldspace kept). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-pflags";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "particle layer skipped") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -321;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                fb_win_scene_set_time(fx, 0.5);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -321;
+                }
+                /* warm particles (255,200,90) sit at the centre: green well above the clear bg (51). */
+                if (at(32, 18, 1) < 100) {
+                    fb_win_scene_close(fx);
+                    return -322;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -321;
+            }
+        }
+        /* M3.8b _rt_FullFrameBuffer snapshot (composelayer): tinted capture left, later layers intact. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-rtcompose";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "render-target") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -323;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                    return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                           std::abs(at(x, y, 0) - B) <= tol;
+                };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -323;
+                }
+                /* snapshot quad (left half) redraws red tinted 0.5 -> (128,0,0). */
+                if (!near3(24, 18, 128, 0, 0, 5)) {
+                    fb_win_scene_close(fx);
+                    return -324;
+                }
+                /* blue layer drawn after the snapshot stays pure inside the tinted region. */
+                if (!near3(40, 18, 0, 0, 255, 5)) {
+                    fb_win_scene_close(fx);
+                    return -324;
+                }
+                /* outside the snapshot quad the red background is untouched. */
+                if (!near3(56, 18, 255, 0, 0, 5)) {
+                    fb_win_scene_close(fx);
+                    return -325;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -323;
+            }
+        }
         return 0;
     }
     return 0;
@@ -18322,6 +18470,11 @@ struct FbGpu {
     ID3D11RenderTargetView *blur_rtv_a = nullptr, *blur_rtv_b = nullptr;
     ID3D11ShaderResourceView *blur_srv_a = nullptr, *blur_srv_b = nullptr;
     int blur_w = 0, blur_h = 0;
+    /* M3.8: _rt_FullFrameBuffer snapshot texture (recreated on size/format change). */
+    ID3D11Texture2D *rt_snap = nullptr;
+    ID3D11ShaderResourceView *rt_snap_srv = nullptr;
+    int rt_snap_w = 0, rt_snap_h = 0;
+    DXGI_FORMAT rt_snap_fmt = DXGI_FORMAT_UNKNOWN;
     ID3D11RasterizerState *raster = nullptr;
     ID3D11SamplerState *sampler_linear = nullptr;
     ID3D11SamplerState *sampler_point = nullptr;
@@ -18446,6 +18599,12 @@ static void fb_gpu_blur_release(FbGpu *g) {
 static void fb_gpu_destroy(FbGpu *g) {
     if (!g) return;
     fb_gpu_blur_release(g);
+    if (g->rt_snap_srv) g->rt_snap_srv->Release();
+    if (g->rt_snap) g->rt_snap->Release();
+    g->rt_snap_srv = nullptr;
+    g->rt_snap = nullptr;
+    g->rt_snap_w = g->rt_snap_h = 0;
+    g->rt_snap_fmt = DXGI_FORMAT_UNKNOWN;
     if (g->cb_blur) g->cb_blur->Release();
     if (g->cb_color) g->cb_color->Release();
     if (g->cb_shader) g->cb_shader->Release();
@@ -19081,6 +19240,56 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
     }
 }
 
+/* M3.8: copies the current destination texture into the snapshot SRV texture
+ * (created/recreated on size/format change). False skips the snapshot layer. */
+static bool fb_gpu_snapshot_capture(FbGpu *g, ID3D11DeviceContext *ctx, ID3D11RenderTargetView *view) {
+    if (!g || !g->device || !ctx || !view) return false;
+    ID3D11Texture2D *src = nullptr;
+    view->GetResource(reinterpret_cast<ID3D11Resource **>(&src));
+    if (!src) return false;
+    D3D11_TEXTURE2D_DESC td = {};
+    src->GetDesc(&td);
+    bool ok = false;
+    if (td.SampleDesc.Count == 1 && td.ArraySize == 1 && td.Width > 0 && td.Height > 0) {
+        if (!g->rt_snap || g->rt_snap_w != (int)td.Width || g->rt_snap_h != (int)td.Height ||
+            g->rt_snap_fmt != td.Format) {
+            if (g->rt_snap_srv) {
+                g->rt_snap_srv->Release();
+                g->rt_snap_srv = nullptr;
+            }
+            if (g->rt_snap) {
+                g->rt_snap->Release();
+                g->rt_snap = nullptr;
+            }
+            D3D11_TEXTURE2D_DESC nd = {};
+            nd.Width = td.Width;
+            nd.Height = td.Height;
+            nd.MipLevels = 1;
+            nd.ArraySize = 1;
+            nd.Format = td.Format;
+            nd.SampleDesc.Count = 1;
+            nd.SampleDesc.Quality = 0;
+            nd.Usage = D3D11_USAGE_DEFAULT;
+            nd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            nd.CPUAccessFlags = 0;
+            nd.MiscFlags = 0;
+            if (SUCCEEDED(g->device->CreateTexture2D(&nd, nullptr, &g->rt_snap)) && g->rt_snap &&
+                SUCCEEDED(g->device->CreateShaderResourceView(g->rt_snap, nullptr, &g->rt_snap_srv)) &&
+                g->rt_snap_srv) {
+                g->rt_snap_w = (int)td.Width;
+                g->rt_snap_h = (int)td.Height;
+                g->rt_snap_fmt = td.Format;
+            }
+        }
+        if (g->rt_snap && g->rt_snap_srv) {
+            ctx->CopyResource(g->rt_snap, src);
+            ok = true;
+        }
+    }
+    src->Release();
+    return ok;
+}
+
 extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void *rtv,
                                          int32_t out_w, int32_t out_h, double cursor_nx, double cursor_ny) {
     if (!scene || !scene->gpu || !scene->gpu->prepared) return -2;
@@ -19123,6 +19332,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         bool shader = false; /* M3.4a/c custom GLSL-subset post-effect shader chain */
         std::vector<ShaderPassLook> sh_passes; /* M3.4b/c evaluated per-pass uniforms */
         UINT count = 6; /* M3.5a vertices in this draw (3 per model triangle, 6 per quad) */
+        bool snapshot = false; /* M3.8 _rt_FullFrameBuffer barrier item (srv bound from rt_snap) */
     };
     try {
         fb_scene_set_view(*scene, (double)out_w, (double)out_h);
@@ -19139,6 +19349,55 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         bool overflow = false;
         for (const Layer &L : layers_now) {
             if (L.skip || L.w <= 0 || L.h <= 0) continue;
+            if (L.rt_snapshot) {
+                /* M3.8: quad clipped to the layer box, UV = screen position (identity snapshot sample),
+                 * vertex colour = premultiplied tint*alpha factors. */
+                if (cursor + 6 > g->vb_verts) {
+                    overflow = true;
+                    break;
+                }
+                LayerLook sl2;
+                fb_layer_look(*scene, L, scene->anim_time, sl2);
+                const double sbr = std::clamp(L.brightness, 0.0, 1.0);
+                const double sla = std::clamp(std::clamp(L.alpha, 0.0, 1.0) * sl2.alpha_mul, 0.0, 1.0);
+                const float sr2 = (float)(std::clamp(L.cr * sbr * sl2.tint_r, 0.0, 1.0) * sla);
+                const float sg2 = (float)(std::clamp(L.cg * sbr * sl2.tint_g, 0.0, 1.0) * sla);
+                const float sb2 = (float)(std::clamp(L.cb * sbr * sl2.tint_b, 0.0, 1.0) * sla);
+                const double hw = L.w * 0.5, hh = L.h * 0.5;
+                const double cdx[4] = {-hw, hw, hw, -hw};
+                const double cdy[4] = {-hh, -hh, hh, hh};
+                const Mat2 &W = L.world;
+                FbGpuVertex corner[4];
+                for (int k = 0; k < 4; k++) {
+                    const double sx = W.a * cdx[k] + W.b * cdy[k] + W.tx;
+                    const double sy = W.c * cdx[k] + W.d * cdy[k] + W.ty;
+                    const double px = (sx - scene_left) * cover;
+                    const double py = (scene_top - sy) * cover;
+                    corner[k].x = (float)((px / (double)out_w) * 2.0 - 1.0);
+                    corner[k].y = (float)(1.0 - (py / (double)out_h) * 2.0);
+                    corner[k].u = (float)(px / (double)out_w);
+                    corner[k].v = (float)(py / (double)out_h);
+                    corner[k].r = sr2;
+                    corner[k].g = sg2;
+                    corner[k].b = sb2;
+                    corner[k].a = (float)sla;
+                }
+                const int sorder[6] = {0, 1, 2, 0, 2, 3};
+                for (int k = 0; k < 6; k++) verts[cursor + k] = corner[sorder[k]];
+                DrawItem si{};
+                si.start = cursor;
+                si.srv = g->white_srv; /* placeholder; execution binds rt_snap_srv */
+                si.point = false;
+                si.wrap = false;
+                si.blend = 0;
+                si.count = 6;
+                si.snapshot = true;
+                si.xf = sl2.xf;
+                si.post = sl2.post;
+                items.push_back(si);
+                cursor += 6;
+                continue;
+            }
             if (L.kind == LayerKind::Model) {
                 /* M3.5a: 3D model layer (flat-shaded premultiplied triangles, painter order). */
                 if (!L.model3d) continue;
@@ -19600,6 +19859,22 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
             ctx->PSSetConstantBuffers(1, 1, cbs);
         };
         for (const DrawItem &it : items) {
+            if (it.snapshot) {
+                /* M3.8: capture everything drawn so far, then redraw the snapshot through this quad. */
+                ctx->OMSetRenderTargets(0, nullptr, nullptr); /* unbind destination before CopyResource */
+                if (!fb_gpu_snapshot_capture(g, ctx, view)) continue;
+                ctx->OMSetRenderTargets(1, rtvs, nullptr);
+                ctx->OMSetBlendState(g->blend, nullptr, 0xFFFFFFFFu);
+                ctx->PSSetShader(g->ps, nullptr, 0);
+                ID3D11SamplerState *ssmp = g->sampler_linear;
+                ctx->PSSetSamplers(0, 1, &ssmp);
+                ctx->PSSetShaderResources(0, 1, &g->rt_snap_srv);
+                set_color_cb(it.xf, it.post);
+                ctx->Draw(it.count, it.start);
+                ID3D11ShaderResourceView *ns_snap = nullptr;
+                ctx->PSSetShaderResources(0, 1, &ns_snap);
+                continue;
+            }
             if (it.blur) {
                 /* Render the layer alone into blur target A (transparent clear), box blur H/V
                  * with ping-pong targets, then composite the final premultiplied texture over
@@ -21379,6 +21654,117 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(ets);
                 fb_win_scene_close(ets);
+            }
+        }
+        /* M3.8a: particle flags=6 GPU vs CPU at 256x144 (diag-clean + centre pixel compare). */
+        if (result == 0) {
+            const char *pfdir = "tests/fixtures/we-pflags";
+            FbScene *pfs = nullptr;
+            if (fb_win_scene_open((const uint8_t *)pfdir, strlen(pfdir), &pfs, nullptr, 0) != 0 || !pfs) {
+                result = -138;
+            } else {
+                if (fb_win_scene_gpu_prepare(pfs, dev, ctx, nullptr, 0) != 0) {
+                    result = -138;
+                } else {
+                    fb_win_scene_set_time(pfs, 0.5);
+                    if (fb_win_scene_gpu_draw(pfs, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -139;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mP = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mP);
+                        if (FAILED(hr) || !mP.pData) {
+                            result = -139;
+                        } else {
+                            if (fb_win_scene_compose(pfs, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -139;
+                            } else {
+                                size_t badP = 0;
+                                int mdP = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mP.pData), mP.RowPitch,
+                                                    cpu.data(), W, H, &badP, &mdP)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-pflags: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badP, W * H, mdP);
+                                    result = -140;
+                                } else {
+                                    const uint8_t *gr =
+                                        reinterpret_cast<const uint8_t *>(mP.pData) + (size_t)72 * mP.RowPitch;
+                                    const uint8_t *crr = cpu.data() + (size_t)72 * (size_t)W * 4;
+                                    if (!(gr[128 * 4 + 1] > 100 && crr[128 * 4 + 1] > 100 &&
+                                          std::abs((int)gr[128 * 4 + 1] - (int)crr[128 * 4 + 1]) <= 10)) {
+                                        fprintf(stderr, "gpu_selftest pflags pixel: gpu G=%d cpu G=%d\n",
+                                                gr[128 * 4 + 1], crr[128 * 4 + 1]);
+                                        result = -141;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(pfs);
+                fb_win_scene_close(pfs);
+            }
+        }
+        /* M3.8b: _rt_FullFrameBuffer snapshot GPU vs CPU at 256x144. */
+        if (result == 0) {
+            const char *rcdir = "tests/fixtures/we-rtcompose";
+            FbScene *rcs = nullptr;
+            if (fb_win_scene_open((const uint8_t *)rcdir, strlen(rcdir), &rcs, nullptr, 0) != 0 || !rcs) {
+                result = -142;
+            } else {
+                if (fb_win_scene_gpu_prepare(rcs, dev, ctx, nullptr, 0) != 0) {
+                    result = -142;
+                } else {
+                    fb_win_scene_set_time(rcs, 0.0);
+                    if (fb_win_scene_gpu_draw(rcs, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -143;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mU = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mU);
+                        if (FAILED(hr) || !mU.pData) {
+                            result = -143;
+                        } else {
+                            if (fb_win_scene_compose(rcs, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -143;
+                            } else {
+                                size_t badU = 0;
+                                int mdU = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mU.pData), mU.RowPitch,
+                                                    cpu.data(), W, H, &badU, &mdU)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-rtcompose: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badU, W * H, mdU);
+                                    result = -144;
+                                } else {
+                                    /* px: (96,72) tinted snapshot (128,0,0); (160,72) blue after (0,0,255);
+                                     * (224,72) untouched red (255,0,0). */
+                                    const uint8_t *gr =
+                                        reinterpret_cast<const uint8_t *>(mU.pData) + (size_t)72 * mU.RowPitch;
+                                    const uint8_t *crr = cpu.data() + (size_t)72 * (size_t)W * 4;
+                                    auto close_to = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                                    if (!close_to(gr[96 * 4 + 0], 128, 9) || !close_to(crr[96 * 4 + 2], 128, 9) ||
+                                        !close_to(gr[160 * 4 + 2], 255, 9) || !close_to(crr[160 * 4 + 0], 255, 9) ||
+                                        !close_to(gr[224 * 4 + 0], 255, 9) || !close_to(crr[224 * 4 + 2], 255, 9)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest rtcompose pixel: tint gpu R=%d cpu R=%d blue gpu B=%d cpu B=%d "
+                                                "red gpu R=%d cpu R=%d\n",
+                                                gr[96 * 4 + 0], crr[96 * 4 + 2], gr[160 * 4 + 2], crr[160 * 4 + 0],
+                                                gr[224 * 4 + 0], crr[224 * 4 + 2]);
+                                        result = -145;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(rcs);
+                fb_win_scene_close(rcs);
             }
         }
     } while (0);
