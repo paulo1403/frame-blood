@@ -465,6 +465,18 @@ deferred (`docs/linux-status.md`).
   pxrow2=(m20,m21,m22,0), cbuffer 688 B, PS block before iris replaces wwuv + fbase*=pmask after
   sample. Static (no fx_playing). Fixtures tools/make_perspective_fixture.ps1/we-perspective
   (-378..-381, GPU -202..-205); corpus 309/309, unsupported-effect scenes 97 -> 94.
+- **M3.24 stock `colorkey` effect (DONE, 0.86.0)**: EffectKind::ColorKey (36) + token
+  "colorkey"; parse alpha/ui_editor_properties_write_alpha/ui_editor_properties_alpha default 0 (0..1),
+  fuzziness/ui_editor_properties_fuzziness default 0 (0..3), tolerance/ui_editor_properties_tolerance
+  default 0.1 (0..3), color/ui_editor_properties_color vec3 default 1 1 1; combos INVERT, FLATTEN
+  default 0. colorkey.frag: delta=dot(abs(keyColor-straight rgb),1), blend=smoothstep(.001,.002+fuzz,
+  delta-tol), inverted when INVERT, alpha*=mix(keyAlpha,1,blend), FLATTEN rgb*=alpha. ColorPost
+  ckey_on/key_color[3]/key_alpha/key_fuzz/key_tol/ckey_invert/ckey_flatten from fb_layer_look; CPU
+  fb_xf_premul (alpha now by reference) after straight-RGB stages, flatten scales premult rgb by new
+  alpha. GPU ckrow0=(on,keyAlpha,fuzz,tol), ckrow1=(key.rgb,invert), ckrow2=(flatten,0,0,0),
+  cbuffer 736 B, PS block after clouds before final premultiply; static (no fx_playing). Fixtures
+  tools/make_colorkey_fixture.ps1/we-colorkey (-382..-385, GPU -206..-209); corpus 309/309,
+  unsupported-effect scenes 94 -> 93 (colorkey gone).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

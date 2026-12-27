@@ -2056,7 +2056,7 @@ struct LayerTween {
  * Built-in stock effect names recognised by path (effects/<kind>/effect.json) or by the
  * project-local effect definition/material text. Parameters are read from every pass's
  * constantshadervalues with the editor's ui_editor_properties_* uniforms. */
-enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26, WaterRipple = 27, WaterFlow = 28, Spin = 29, GodRays = 30, Shine = 31, Clouds = 32, Vhs = 33, Iris = 34, Perspective = 35 };
+enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26, WaterRipple = 27, WaterFlow = 28, Spin = 29, GodRays = 30, Shine = 31, Clouds = 32, Vhs = 33, Iris = 34, Perspective = 35, ColorKey = 36 };
 
 constexpr double kBlurPxPerScale = 8.0;
 constexpr int kMaxBlurRadiusPx = 64;
@@ -2153,6 +2153,12 @@ struct ColorPost {
     /* M3.23 stock perspective: inverse(squareToQuad(point0..3)) UV warp + z/inside mask */
     bool persp_on = false, persp_repeat = false;
     double persp_inv[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    /* M3.24 stock colorkey: L1 distance of the straight RGB to key_color -> alpha modulation
+     * (key_alpha/fuzz/tol; INVERT/FLATTEN combos). */
+    bool ckey_on = false;
+    double key_color[3] = {1.0, 1.0, 1.0};
+    double key_alpha = 0.0, key_fuzz = 0.0, key_tol = 0.1;
+    bool ckey_invert = false, ckey_flatten = false;
 };
 
 struct ShaderFx;
@@ -2250,6 +2256,10 @@ struct LayerEffect {
     /* M3.23 stock perspective: point0..3 homography + REPEAT combo */
     double persp_inv[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     bool persp_repeat = false;
+    /* M3.24 stock colorkey: key colour + alpha/fuzziness/tolerance + INVERT/FLATTEN combos */
+    double key_color[3] = {1.0, 1.0, 1.0};
+    double key_alpha = 0.0, key_fuzz = 0.0, key_tol = 0.1;
+    bool key_invert = false, key_flatten = false;
     /* M3.18 stock godrays (half-res downsample/cast/gaussian/combine rays pipeline) */
     bool rays_noise = true;
     double rays_threshold = 0.5, rays_noise_amount = 0.4, rays_noise_smooth = 0.2;
@@ -7214,6 +7224,7 @@ static int fb_effect_kind_token(const std::string &text) {
         return (int)EffectKind::DirectionalBlur;
     if (l.find("blur") != std::string::npos) return (int)EffectKind::Blur;
     if (l.find("colorize") != std::string::npos) return (int)EffectKind::Colorize;
+    if (l.find("colorkey") != std::string::npos) return (int)EffectKind::ColorKey;
     if (l.find("saturation") != std::string::npos) return (int)EffectKind::Saturation;
     if (l.find("contrast") != std::string::npos) return (int)EffectKind::Contrast;
     if (l.find("hue") != std::string::npos) return (int)EffectKind::Hue;
@@ -11686,6 +11697,63 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &tex
             le.persp_repeat = pcombo("REPEAT", 0.0) != 0.0;
             break;
         }
+        case EffectKind::ColorKey: {
+            /* M3.24 stock colorkey: g_KeyAlpha (material "alpha", UI label write alpha, default 0,
+             * range 0..1), g_KeyFuzz (fuzziness, default 0, 0..3), g_KeyTolerance (tolerance,
+             * default 0.1, 0..3), g_KeyColor (color vec3, default 1 1 1), combos INVERT and
+             * FLATTEN (default 0). Accepts ui_editor_properties_*, lowercase and capitalized
+             * spellings (corpus uses ui_editor_properties_write_alpha / ui_editor_properties_color
+             * etc.). */
+            auto cknum = [&](std::initializer_list<const char *> keys, double fallback) {
+                for (const char *k : keys) {
+                    double v = 0.0;
+                    if (fb_passes_const_num(inst_passes, k, v)) return v;
+                    if (fb_passes_const_num(def_passes, k, v)) return v;
+                }
+                return fallback;
+            };
+            auto ckvec = [&](std::initializer_list<const char *> keys, double *out, int n) {
+                for (const char *k : keys) {
+                    if (fb_passes_const_vec(inst_passes, k, out, n)) return true;
+                    if (fb_passes_const_vec(def_passes, k, out, n)) return true;
+                }
+                return false;
+            };
+            auto ckcombo = [&](const char *name, double fallback) {
+                for (int sel = 0; sel < 2; sel++) {
+                    const Json *ps = sel == 0 ? inst_passes : def_passes;
+                    if (!ps || ps->type != Json::Arr) continue;
+                    for (int pi = (int)ps->a.size() - 1; pi >= 0; pi--) {
+                        const Json &p = ps->a[(size_t)pi];
+                        if (p.type != Json::Obj) continue;
+                        const Json *cb = p.get("combos");
+                        if (!cb || cb->type != Json::Obj) continue;
+                        const Json *cv = cb->get(name);
+                        if (!cv) continue;
+                        const Json *dv = fb_dyn_value(cv);
+                        double v = 0.0;
+                        if (dv && fb_json_num(dv, v)) return v;
+                        bool b = false;
+                        if (dv && fb_json_bool(dv, b)) return b ? 1.0 : 0.0;
+                    }
+                }
+                return fallback;
+            };
+            le.key_alpha = std::clamp(cknum({"ui_editor_properties_write_alpha", "ui_editor_properties_alpha",
+                                             "write_alpha", "alpha", "Alpha"},
+                                            0.0),
+                                      0.0, 1.0);
+            le.key_fuzz = std::clamp(cknum({"ui_editor_properties_fuzziness", "fuzziness", "Fuzziness", "fuzz", "Fuzz"},
+                                           0.0),
+                                     0.0, 3.0);
+            le.key_tol = std::clamp(cknum({"ui_editor_properties_tolerance", "tolerance", "Tolerance"}, 0.1), 0.0, 3.0);
+            double kc[3] = {1.0, 1.0, 1.0};
+            ckvec({"ui_editor_properties_color", "color", "Color"}, kc, 3);
+            for (int k = 0; k < 3; k++) le.key_color[k] = std::isfinite(kc[k]) ? std::clamp(kc[k], 0.0, 1.0) : 1.0;
+            le.key_invert = ckcombo("INVERT", 0.0) != 0.0;
+            le.key_flatten = ckcombo("FLATTEN", 0.0) != 0.0;
+            break;
+        }
         case EffectKind::CustomShader: {
             /* M3.4a/c: project-local GLSL-subset post-effect passes chained (passes[].shader;
              * pass N>0 reads pass N-1 output as its primary sampler; passes[].textures maps
@@ -14733,10 +14801,10 @@ static inline void fb_xf_apply_d(double &r, double &g, double &b, const ColorXf 
 /* Applies the layer color transform + post stages to a premultiplied texel (unpremultiply,
  * transform, clamp, premultiply). */
 static inline void fb_xf_premul(const ColorXf &xf, const ColorPost &post, double &r, double &g, double &b,
-                                double a, double u = -1.0, double v = -1.0) {
+                                double &a, double u = -1.0, double v = -1.0) {
     const bool cloud_run = post.cloud_on && u >= 0.0 && v >= 0.0;
     if ((xf.identity && post.vibrance == 0.0 && post.posterize < 2.0 && !post.threshold_on && !post.bright_pass &&
-         !post.pulse_on && !(post.grain_on && u >= 0.0) && !cloud_run) ||
+         !post.pulse_on && !(post.grain_on && u >= 0.0) && !post.ckey_on && !cloud_run) ||
         (!(a > 1e-9) && !(cloud_run && post.cloud_writealpha)))
         return;
     const double a0 = a;
@@ -14744,9 +14812,31 @@ static inline void fb_xf_premul(const ColorXf &xf, const ColorPost &post, double
     fb_xf_apply_d(sr, sg, sb, xf, post, u, v);
     if (post.pulse_on && post.pulse_alpha) a = std::clamp(a0 * post.pulse_k, 0.0, 1.0);
     if (cloud_run && post.cloud_writealpha) a = fb_cloud_apply(post, u, v, nullptr);
+    if (post.ckey_on) {
+        /* M3.24 stock colorkey (stock runs last in the layer's effect chain; here it follows the
+         * straight-RGB stages: pulse color, filmgrain, clouds, posterize, threshold):
+         *   delta = dot(abs(keyColor - rgb), 1)   [straight RGB]
+         *   blend = smoothstep(0.001, 0.002 + fuzz, delta - tolerance); if INVERT blend = 1 - blend
+         *   alpha *= mix(key_alpha, 1, blend)
+         * FLATTEN multiplies the (premultiplied) rgb by the new alpha once more, matching the GPU
+         * block's rgb *= o.a before the final premultiply. */
+        const double delta = std::fabs(post.key_color[0] - sr) + std::fabs(post.key_color[1] - sg) +
+                             std::fabs(post.key_color[2] - sb);
+        const double e0 = 0.001, e1 = 0.002 + post.key_fuzz;
+        const double ct = std::clamp((delta - post.key_tol - e0) / (e1 - e0), 0.0, 1.0);
+        double blend = ct * ct * (3.0 - 2.0 * ct);
+        if (post.ckey_invert) blend = 1.0 - blend;
+        const double m = std::clamp(post.key_alpha + (1.0 - post.key_alpha) * blend, 0.0, 1.0);
+        a = std::clamp(a * m, 0.0, 1.0);
+    }
     r = sr * a;
     g = sg * a;
     b = sb * a;
+    if (post.ckey_on && post.ckey_flatten) {
+        r *= a;
+        g *= a;
+        b *= a;
+    }
 }
 
 /* Effective per-layer look: timeline state is already in L; effects fold into color/alpha
@@ -15426,6 +15516,17 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
             cp.persp_on = true;
             cp.persp_repeat = ef.persp_repeat;
             for (int k = 0; k < 9; k++) cp.persp_inv[k] = ef.persp_inv[k];
+            break;
+        }
+        case EffectKind::ColorKey: {
+            ColorPost &cp = lk.post;
+            cp.ckey_on = true;
+            for (int k = 0; k < 3; k++) cp.key_color[k] = ef.key_color[k];
+            cp.key_alpha = ef.key_alpha;
+            cp.key_fuzz = ef.key_fuzz;
+            cp.key_tol = ef.key_tol;
+            cp.ckey_invert = ef.key_invert;
+            cp.ckey_flatten = ef.key_flatten;
             break;
         }
         case EffectKind::GodRays:
@@ -21968,6 +22069,59 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -378;
             }
         }
+
+        /* M3.24 stock colorkey: delta = L1(keyColor, straight rgb), blend = smoothstep(0.001,
+         * 0.002 + fuzz, delta - tolerance), optional invert; alpha *= mix(keyAlpha, 1, blend);
+         * FLATTEN also scales premultiplied rgb by the new alpha. Fixture: 64x36 clear 0.1 0.2 0.3,
+         * two 24x24 16x16 band textures (255,0,255 / 242,15,242 / 240,25,240 / 51,204,77) at (16,18)
+         * INVERT=0 FLATTEN=0 and (48,18) INVERT=1 FLATTEN=1, key 1 0 1, tol 0.1, fuzz 0.2 body
+         * alpha 0.25. Expected values derived with calc_colorkey.js (independent node reference of
+         * colorkey.frag + premultiplied bilinear sampling + premultiplied src-over). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-colorkey";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "unsupported") != nullptr || strstr(diag, "ignored") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -382;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto inr = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -383;
+                }
+                /* INVERT=0 FLATTEN=0 layer: exact key (6,18) B121 G38 R83 (alpha 0.25 over clear
+                 * bg), near-key soft (12,18) B144 G36 R114, mid-key soft (18,18) B192 G33 R176,
+                 * far opaque (24,18) B77 G204 R51. */
+                if (!inr(at(6, 18, 0), 121, 9) || !inr(at(6, 18, 1), 38, 9) || !inr(at(6, 18, 2), 83, 9) ||
+                    !inr(at(12, 18, 0), 144, 9) || !inr(at(12, 18, 1), 36, 9) || !inr(at(12, 18, 2), 114, 9) ||
+                    !inr(at(18, 18, 0), 192, 9) || !inr(at(18, 18, 1), 33, 9) || !inr(at(18, 18, 2), 176, 9) ||
+                    !inr(at(24, 18, 0), 77, 9) || !inr(at(24, 18, 1), 204, 9) || !inr(at(24, 18, 2), 51, 9)) {
+                    fb_win_scene_close(fx);
+                    return -384;
+                }
+                /* INVERT=1 FLATTEN=1 layer: key band opaque (38,18) B255 G0 R255; near-key (44,18)
+                 * B183 G19 R175; mid-key (50,18) B106 G31 R83; far-key flattened (56,18) B62 G51
+                 * R22; clear background outside both layers (2,2) B77 G51 R26. */
+                if (!inr(at(38, 18, 0), 255, 9) || !inr(at(38, 18, 1), 0, 9) || !inr(at(38, 18, 2), 255, 9) ||
+                    !inr(at(44, 18, 0), 183, 9) || !inr(at(44, 18, 1), 19, 9) || !inr(at(44, 18, 2), 175, 9) ||
+                    !inr(at(50, 18, 0), 106, 9) || !inr(at(50, 18, 1), 31, 9) || !inr(at(50, 18, 2), 83, 9) ||
+                    !inr(at(56, 18, 0), 62, 9) || !inr(at(56, 18, 1), 51, 9) || !inr(at(56, 18, 2), 22, 9) ||
+                    !inr(at(2, 2, 0), 77, 4) || !inr(at(2, 2, 1), 51, 4) || !inr(at(2, 2, 2), 26, 4)) {
+                    fb_win_scene_close(fx);
+                    return -385;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -382;
+            }
+        }
         return 0;
     }
     return 0;
@@ -22046,7 +22200,7 @@ const char kFbGpuVS[] =
     "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.pos, 0.0, 1.0); o.uv = i.uv; o.col = i.col; return o; }\n";
 
 const char kFbGpuPS[] =
-    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; float4 rrow0; float4 rrow1; float4 rrow2; float4 wflow0; float4 wflow1; float4 wflow2; float4 spin0; float4 spin1; float4 spin2; float4 crow0; float4 crow1; float4 crow2; float4 crow3; float4 crow4; float4 crow5; float4 crow6; float4 crow7; float4 crow8; float4 crow9; float4 vhs0; float4 vhs1; float4 vhs2; float4 vhs3; float4 irow0; float4 irow1; float4 pxrow0; float4 pxrow1; float4 pxrow2; };\n"
+    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; float4 rrow0; float4 rrow1; float4 rrow2; float4 wflow0; float4 wflow1; float4 wflow2; float4 spin0; float4 spin1; float4 spin2; float4 crow0; float4 crow1; float4 crow2; float4 crow3; float4 crow4; float4 crow5; float4 crow6; float4 crow7; float4 crow8; float4 crow9; float4 vhs0; float4 vhs1; float4 vhs2; float4 vhs3; float4 irow0; float4 irow1; float4 pxrow0; float4 pxrow1; float4 pxrow2; float4 ckrow0; float4 ckrow1; float4 ckrow2; };\n"
     "Texture2D tex0 : register(t0);\n"
     "Texture2D tex1 : register(t1);\n"
     "Texture2D tex2 : register(t2);\n"
@@ -22400,6 +22554,17 @@ const char kFbGpuPS[] =
     "        if (crow0.y > 0.5) ccol *= craw;\n"
     "        rgb = saturate(fb_ab((int)(crow1.w + 0.5), rgb, ccol, cblend));\n"
     "        if (crow0.z > 0.5) o.a = saturate(cblend);\n"
+    "    }\n"
+    "    // M3.24 stock colorkey (colorkey.frag): rgb is straight (o = fbase*i.col decoded), o.a is alpha.\n"
+    "    // delta = L1 distance key->rgb, blend = smoothstep(.001, .002+fuzz, delta-tol), optional invert,\n"
+    "    // o.a *= mix(keyAlpha, 1, blend); FLATTEN multiplies straight rgb by the new alpha so the final\n"
+    "    // premultiply rgb*o.a yields straight_rgb * new_alpha^2 on both GPU and CPU.\n"
+    "    if (ckrow0.x > 0.5) {\n"
+    "        float ckdelta = dot(abs(ckrow1.rgb - rgb), float3(1.0, 1.0, 1.0));\n"
+    "        float ckblend = smoothstep(0.001, 0.002 + ckrow0.z, ckdelta - ckrow0.w);\n"
+    "        if (ckrow1.w > 0.5) ckblend = 1.0 - ckblend;\n"
+    "        o.a = saturate(o.a * lerp(ckrow0.y, 1.0, ckblend));\n"
+    "        if (ckrow2.x > 0.5) rgb *= o.a;\n"
     "    }\n"
     "    return float4(rgb * o.a, o.a);\n"
     "}\n";
@@ -23182,7 +23347,7 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
         }
         {
             D3D11_BUFFER_DESC cbd = {};
-            cbd.ByteWidth = 688; /* + iris rows (M3.22) + perspective rows (M3.23) */
+            cbd.ByteWidth = 736; /* + iris rows (M3.22) + perspective rows (M3.23) + colorkey rows (M3.24) */
             cbd.Usage = D3D11_USAGE_DYNAMIC;
             cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -24120,7 +24285,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         auto set_color_cb = [&](const ColorXf &xf, const ColorPost &post) {
             D3D11_MAPPED_SUBRESOURCE cm = {};
             if (SUCCEEDED(ctx->Map(g->cb_color, 0, D3D11_MAP_WRITE_DISCARD, 0, &cm)) && cm.pData) {
-                const float rows[172] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
+                const float rows[184] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
                                         (float)xf.m[1][0], (float)xf.m[1][1], (float)xf.m[1][2], (float)xf.m[1][3],
                                         (float)xf.m[2][0], (float)xf.m[2][1], (float)xf.m[2][2], (float)xf.m[2][3],
                                         (float)post.vibrance, (float)post.posterize, (float)post.threshold,
@@ -24196,7 +24361,12 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                                         (float)post.persp_inv[3], (float)post.persp_inv[4], (float)post.persp_inv[5],
                                         post.persp_repeat ? 1.0f : 0.0f,
                                         (float)post.persp_inv[6], (float)post.persp_inv[7], (float)post.persp_inv[8],
-                                        0.0f};
+                                        0.0f,
+                                        post.ckey_on ? 1.0f : 0.0f, (float)post.key_alpha, (float)post.key_fuzz,
+                                        (float)post.key_tol,
+                                        (float)post.key_color[0], (float)post.key_color[1], (float)post.key_color[2],
+                                        post.ckey_invert ? 1.0f : 0.0f,
+                                        post.ckey_flatten ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f};
                 memcpy(cm.pData, rows, sizeof(rows));
                 ctx->Unmap(g->cb_color, 0);
             }
@@ -27307,6 +27477,88 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(prs);
                 fb_win_scene_close(prs);
+            }
+        }
+
+        /* M3.24: stock colorkey effect GPU vs CPU at 256x144 (t=0), plus pixel spot checks. */
+        if (result == 0) {
+            const char *ckdir = "tests/fixtures/we-colorkey";
+            FbScene *cks = nullptr;
+            if (fb_win_scene_open((const uint8_t *)ckdir, strlen(ckdir), &cks, nullptr, 0) != 0 || !cks) {
+                result = -206;
+            } else {
+                if (fb_win_scene_gpu_prepare(cks, dev, ctx, nullptr, 0) != 0) {
+                    result = -206;
+                } else {
+                    fb_win_scene_set_time(cks, 0.0);
+                    if (fb_win_scene_gpu_draw(cks, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -207;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mCk = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mCk);
+                        if (FAILED(hr) || !mCk.pData) {
+                            result = -207;
+                        } else {
+                            if (fb_win_scene_compose(cks, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -207;
+                            } else {
+                                size_t badCk = 0;
+                                int mdCk = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mCk.pData), mCk.RowPitch,
+                                                    cpu.data(), W, H, &badCk, &mdCk)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-colorkey: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badCk, W * H, mdCk);
+                                    result = -208;
+                                } else {
+                                    const uint8_t *gr = reinterpret_cast<const uint8_t *>(mCk.pData) + (size_t)74 * mCk.RowPitch;
+                                    const uint8_t *gbg = reinterpret_cast<const uint8_t *>(mCk.pData) + (size_t)10 * mCk.RowPitch;
+                                    const uint8_t *cr = cpu.data() + (size_t)74 * (size_t)W * 4;
+                                    auto close_to = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                                    /* 256x144 maps scene *4: layer1 key (26,74) R83 G38 B121, near-key
+                                     * (50,74) R114 G36 B144, mid-key (74,74) R176 G33 B192, far (98,74)
+                                     * R51 G204 B77; layer2 INVERT+FLATTEN key (154,74) R255 G0 B255,
+                                     * near (178,74) R175 G19 B183, mid (202,74) R83 G31 B106, far
+                                     * (226,74) R22 G51 B62; clear bg (8,8) R26 G51 B77. */
+                                    if (!close_to(gr[26 * 4 + 0], 83, 9) || !close_to(gr[26 * 4 + 1], 38, 9) ||
+                                        !close_to(gr[26 * 4 + 2], 121, 9) || !close_to(cr[26 * 4 + 0], 121, 9) ||
+                                        !close_to(gr[50 * 4 + 0], 114, 9) || !close_to(gr[50 * 4 + 1], 36, 9) ||
+                                        !close_to(gr[50 * 4 + 2], 144, 9) || !close_to(gr[74 * 4 + 0], 176, 9) ||
+                                        !close_to(gr[74 * 4 + 1], 33, 9) || !close_to(gr[74 * 4 + 2], 192, 9) ||
+                                        !close_to(gr[98 * 4 + 0], 51, 9) || !close_to(gr[98 * 4 + 1], 204, 9) ||
+                                        !close_to(gr[98 * 4 + 2], 77, 9) || !close_to(gr[154 * 4 + 0], 255, 9) ||
+                                        !close_to(gr[154 * 4 + 1], 0, 9) || !close_to(gr[154 * 4 + 2], 255, 9) ||
+                                        !close_to(gr[178 * 4 + 0], 175, 9) || !close_to(gr[178 * 4 + 1], 19, 9) ||
+                                        !close_to(gr[178 * 4 + 2], 183, 9) || !close_to(gr[202 * 4 + 0], 83, 9) ||
+                                        !close_to(gr[202 * 4 + 1], 31, 9) || !close_to(gr[202 * 4 + 2], 106, 9) ||
+                                        !close_to(gr[226 * 4 + 0], 22, 9) || !close_to(gr[226 * 4 + 1], 51, 9) ||
+                                        !close_to(gr[226 * 4 + 2], 62, 9) || !close_to(cr[226 * 4 + 0], 62, 9) ||
+                                        !close_to(gbg[8 * 4 + 0], 26, 5) || !close_to(gbg[8 * 4 + 1], 51, 5) ||
+                                        !close_to(gbg[8 * 4 + 2], 77, 5)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest colorkey pixel: gpu=(%d,%d,%d)/(%d,%d,%d)/(%d,%d,%d)/"
+                                                "(%d,%d,%d)/(%d,%d,%d)/(%d,%d,%d)/(%d,%d,%d) cpu=%d/%d bg=(%d,%d,%d)\n",
+                                                gr[26 * 4 + 0], gr[26 * 4 + 1], gr[26 * 4 + 2],
+                                                gr[50 * 4 + 0], gr[50 * 4 + 1], gr[50 * 4 + 2],
+                                                gr[74 * 4 + 0], gr[74 * 4 + 1], gr[74 * 4 + 2],
+                                                gr[98 * 4 + 0], gr[98 * 4 + 1], gr[98 * 4 + 2],
+                                                gr[154 * 4 + 0], gr[154 * 4 + 1], gr[154 * 4 + 2],
+                                                gr[226 * 4 + 0], gr[226 * 4 + 1], gr[226 * 4 + 2],
+                                                gbg[8 * 4 + 0], gbg[8 * 4 + 1], gbg[8 * 4 + 2],
+                                                cr[26 * 4 + 0], cr[226 * 4 + 0],
+                                                gbg[8 * 4 + 0], gbg[8 * 4 + 1], gbg[8 * 4 + 2]);
+                                        result = -209;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(cks);
+                fb_win_scene_close(cks);
             }
         }
     } while (0);

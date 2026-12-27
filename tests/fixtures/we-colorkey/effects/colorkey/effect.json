@@ -1,0 +1,1 @@
+{ "name": "colorkey", "passes": [ { "material": "materials/effects/colorkey.json" } ] }
