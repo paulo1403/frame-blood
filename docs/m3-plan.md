@@ -506,6 +506,17 @@ deferred (`docs/linux-status.md`).
   (wrap-linear, upload_aux), cbuffer + rfrow0..rfrow4 (848 B), PS block before o=fbase*i.col. Fixtures
   tools/make_reflection_fixture.ps1/we-reflection (-390..-393, GPU -214..-217); corpus 309/309,
   unsupported-effect scenes 89 -> 85 (reflection gone).
+- **M3.27 particle `vortex` operator (DONE, 0.89.0)**: ParticleOp::Vortex + fields
+  vtx_axis[3] (vec3 default 0 1 0), vtx_origin[3] (offset, default 0), vtx_control
+  (controlpoint 0..7 clamped), vtx_dist_inner/outer (0/1), vtx_speed_inner/outer (0/0),
+  vtx_flags (0..7), vtx_spin_sign; parse reads axis/offset/controlpoint/distanceinner/
+  distanceouter/speedinner/speedouter/flags/blend, ignores id; 2D approximation: axis
+  projected to view normal z (z!=0 -> sign(axis.z), in-plane z=0 axes incl. default 0 1 0 ->
+  dominant component sign), flags bit0 infinite-axis no-op in z=0 plane, bits 1/2 ignored;
+  fb_p_step adds tangent (-dy,dx)/d * speed * spin_sign * blend * dt to velocity around
+  controls[controlpoint].offset + offset, speed clamped outside [distanceinner, distanceouter]
+  and linear inside; fixture we-vortex (-394..-397, GPU -218..-221); corpus 309/309, 0 fail,
+  vortex diagnostics 27 -> 0 (10 scenes), unsupported-effect scenes 85 unchanged.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

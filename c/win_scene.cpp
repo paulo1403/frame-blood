@@ -2364,7 +2364,8 @@ struct ParticleOp {
         OscillatePlace,
         Turbulence,
         ControlPointAttract,
-        AngularMovement
+        AngularMovement,
+        Vortex
     };
     Kind kind = Movement;
     double gravity[3] = {0, 0, 0}, drag = 0.0;
@@ -2389,6 +2390,14 @@ struct ParticleOp {
     /* M3.17 angularmovement operator: 2D sprite spin is about z, so force[2] is the torque */
     double ang_force[3] = {0.0, 0.0, 0.0};
     double ang_drag = 0.0;
+    /* M3.27 vortex operator: tangential force around a control point in the 2D view plane */
+    double vtx_axis[3] = {0.0, 1.0, 0.0};
+    double vtx_origin[3] = {0.0, 0.0, 0.0};
+    double vtx_dist_inner = 0.0, vtx_dist_outer = 1.0;
+    double vtx_speed_inner = 0.0, vtx_speed_outer = 0.0;
+    int vtx_control = 0;
+    int vtx_flags = 0;
+    double vtx_spin_sign = 1.0; /* +1/-1 screen swirl direction derived from the projected axis */
 };
 struct ParticleHistSample {
     double x = 0.0, y = 0.0, t = 0.0;
@@ -12462,6 +12471,38 @@ static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const s
                 double z3[3] = {0, 0, 0};
                 fb_pj_vec(&oj, "force", op.ang_force, 3, z3);
                 op.ang_drag = std::clamp(fb_pj_num(&oj, "drag", 0.0), 0.0, 100.0);
+            } else if (nm == "vortex") {
+                /* M3.27 vortex: axis (default 0 1 0), offset, controlpoint 0..7, distance/speed
+                 * inner/outer, flags (bit0 infinite axis / cylinder range; bits 1/2 maintain
+                 * distance and ring shape are ignored). Particles live in the 2D XY plane so an
+                 * in-plane axis (z=0, including the default 0 1 0) is approximated as the view
+                 * normal z; the dominant component's sign picks the swirl direction. */
+                op.kind = ParticleOp::Vortex;
+                double ax3[3] = {0.0, 1.0, 0.0};
+                fb_pj_vec(&oj, "axis", op.vtx_axis, 3, ax3);
+                double z3[3] = {0, 0, 0};
+                fb_pj_vec(&oj, "offset", op.vtx_origin, 3, z3);
+                double cp = fb_pj_num(&oj, "controlpoint", 0.0);
+                if (!std::isfinite(cp)) cp = 0.0;
+                op.vtx_control = (int)std::clamp(std::floor(cp), 0.0, 7.0);
+                op.vtx_dist_inner = fb_pj_num(&oj, "distanceinner", 0.0);
+                op.vtx_dist_outer = fb_pj_num(&oj, "distanceouter", 1.0);
+                op.vtx_speed_inner = fb_pj_num(&oj, "speedinner", 0.0);
+                op.vtx_speed_outer = fb_pj_num(&oj, "speedouter", 0.0);
+                op.vtx_flags = (int)std::clamp(fb_pj_num(&oj, "flags", 0.0), 0.0, 7.0);
+                double ax = op.vtx_axis[0], ay = op.vtx_axis[1], az = op.vtx_axis[2];
+                double sign = 1.0;
+                if (std::fabs(az) > 1e-6) sign = az > 0.0 ? 1.0 : -1.0;
+                else if (std::fabs(ay) > 1e-6) sign = ay > 0.0 ? 1.0 : -1.0;
+                else if (std::fabs(ax) > 1e-6) sign = ax > 0.0 ? 1.0 : -1.0;
+                op.vtx_spin_sign = sign;
+                auto bnd = [&](const char *k, double fill) {
+                    return std::clamp(fb_pj_num(&oj, k, fill), 0.0, 1.0);
+                };
+                op.blend[0] = bnd("blendinstart", 0.0);
+                op.blend[1] = bnd("blendinend", 0.0);
+                op.blend[2] = bnd("blendoutstart", 1.0);
+                op.blend[3] = bnd("blendoutend", 1.0);
             } else {
                 return refuse("particle operator '" + nm + "' unsupported");
             }
@@ -12855,6 +12896,27 @@ static void fb_p_step(ParticleSystem &ps, double dt) {
                     const double strength = speed * fb_pfade(u, op.blend) * dt;
                     pt.vx += push[0] * op.mask[0] * strength;
                     pt.vy += push[1] * op.mask[1] * strength;
+                } else if (op.kind == ParticleOp::Vortex) {
+                    /* M3.27: tangential velocity force around control point + offset. Speed is
+                     * clamped outside [distanceinner, distanceouter] and linearly blended inside;
+                     * tangent = (-dy, dx)/dist * spin_sign (axis projected onto the view normal). */
+                    const ParticleControl &ctl = ps.controls[(size_t)std::clamp(op.vtx_control, 0, 7)];
+                    const double dx = pt.px - (ctl.offset[0] + op.vtx_origin[0]);
+                    const double dy = pt.py - (ctl.offset[1] + op.vtx_origin[1]);
+                    const double dist = std::sqrt(dx * dx + dy * dy);
+                    if (dist > 1e-6) {
+                        double sp;
+                        if (op.vtx_dist_outer > op.vtx_dist_inner) {
+                            const double t = std::clamp(
+                                (dist - op.vtx_dist_inner) / (op.vtx_dist_outer - op.vtx_dist_inner), 0.0, 1.0);
+                            sp = op.vtx_speed_inner + (op.vtx_speed_outer - op.vtx_speed_inner) * t;
+                        } else {
+                            sp = dist <= op.vtx_dist_inner ? op.vtx_speed_inner : op.vtx_speed_outer;
+                        }
+                        const double k = sp * op.vtx_spin_sign * fb_pfade(u, op.blend) * dt / dist;
+                        pt.vx += -dy * k;
+                        pt.vy += dx * k;
+                    }
                 }
             }
             if (!has_movement) {
@@ -22518,6 +22580,60 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -390;
             }
         }
+        /* M3.27 particle vortex: tangential velocity force around control point 0, speed clamped
+         * linearly between distanceinner/speedinner and distanceouter/speedouter, axis projected
+         * onto the 2D view normal. Fixture we-vortex: 64x36 clear 0.1 0.2 0.3, control point 0
+         * at (24,18), burst particle at (32,18), size 20, zero initial velocity, default axis
+         * (0 1 0 -> +z swirl), distance 0..8, speed 0..12, flags 1, plus a static child preset
+         * with vortex (axis 0 0 1). Expected values derived with calc_vortex.js (independent
+         * node reference of the 1/60 s movement+vortex step and sprite sampling). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-vortex";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "particle operator 'vortex' unsupported") != nullptr ||
+                    strstr(diag, "child particle system") != nullptr || !fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -394;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto inr = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                /* t=0.5: particle at (31.9564,19.4484); (31,16) B231 G127 R121, (30,20) B17 G181 R108,
+                 * bg (8,8) B77 G51 R26. */
+                fb_win_scene_set_time(fx, 0.5);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -395;
+                }
+                if (!inr(at(31, 16, 0), 231, 9) || !inr(at(31, 16, 1), 127, 9) || !inr(at(31, 16, 2), 121, 9) ||
+                    !inr(at(30, 20, 0), 17, 9) || !inr(at(30, 20, 1), 181, 9) || !inr(at(30, 20, 2), 108, 9) ||
+                    !inr(at(8, 8, 0), 77, 4) || !inr(at(8, 8, 1), 51, 4) || !inr(at(8, 8, 2), 26, 4)) {
+                    fb_win_scene_close(fx);
+                    return -396;
+                }
+                /* t=1.0: particle at (31.3030,23.8013); (31,12) B129 G132 R130, (30,16) B31 G186 R117,
+                 * (27,10) B180 G104 R76, bg (8,8). */
+                fb_win_scene_set_time(fx, 1.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -395;
+                }
+                if (!inr(at(31, 12, 0), 129, 9) || !inr(at(31, 12, 1), 132, 9) || !inr(at(31, 12, 2), 130, 9) ||
+                    !inr(at(30, 16, 0), 31, 9) || !inr(at(30, 16, 1), 186, 9) || !inr(at(30, 16, 2), 117, 9) ||
+                    !inr(at(27, 10, 0), 180, 9) || !inr(at(27, 10, 1), 104, 9) || !inr(at(27, 10, 2), 76, 9) ||
+                    !inr(at(8, 8, 0), 77, 4) || !inr(at(8, 8, 1), 51, 4) || !inr(at(8, 8, 2), 26, 4)) {
+                    fb_win_scene_close(fx);
+                    return -397;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -394;
+            }
+        }
         return 0;
     }
     return 0;
@@ -28196,6 +28312,85 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(rfs);
                 fb_win_scene_close(rfs);
+            }
+        }
+        /* M3.27: particle vortex GPU vs CPU at 256x144 (t=1.0), plus pixel spot checks. */
+        if (result == 0) {
+            const char *cvdir = "tests/fixtures/we-vortex";
+            FbScene *cvs = nullptr;
+            if (fb_win_scene_open((const uint8_t *)cvdir, strlen(cvdir), &cvs, nullptr, 0) != 0 || !cvs) {
+                result = -218;
+            } else {
+                if (fb_win_scene_gpu_prepare(cvs, dev, ctx, nullptr, 0) != 0) {
+                    result = -218;
+                } else {
+                    fb_win_scene_set_time(cvs, 1.0);
+                    if (fb_win_scene_gpu_draw(cvs, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -219;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mCv = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mCv);
+                        if (FAILED(hr) || !mCv.pData) {
+                            result = -219;
+                        } else {
+                            if (fb_win_scene_compose(cvs, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -219;
+                            } else {
+                                size_t badCv = 0;
+                                int mdCv = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mCv.pData), mCv.RowPitch,
+                                                    cpu.data(), W, H, &badCv, &mdCv)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-vortex: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badCv, W * H, mdCv);
+                                    result = -220;
+                                } else {
+                                    const uint8_t *grA =
+                                        reinterpret_cast<const uint8_t *>(mCv.pData) + (size_t)48 * mCv.RowPitch;
+                                    const uint8_t *grB =
+                                        reinterpret_cast<const uint8_t *>(mCv.pData) + (size_t)40 * mCv.RowPitch;
+                                    const uint8_t *grC =
+                                        reinterpret_cast<const uint8_t *>(mCv.pData) + (size_t)56 * mCv.RowPitch;
+                                    const uint8_t *grD =
+                                        reinterpret_cast<const uint8_t *>(mCv.pData) + (size_t)64 * mCv.RowPitch;
+                                    const uint8_t *grbg =
+                                        reinterpret_cast<const uint8_t *>(mCv.pData) + (size_t)32 * mCv.RowPitch;
+                                    const uint8_t *crA = cpu.data() + (size_t)48 * (size_t)W * 4;
+                                    auto close_to = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                                    /* GPU readback is RGBA, CPU compose is BGRA: (124,48) R125 G126 B209,
+                                     * (108,40) R71 G99 B170, (136,56) R166 G154 B48, (120,64) R111 G181 B20,
+                                     * clear bg (32,32) R26 G51 B77. */
+                                    if (!close_to(grA[124 * 4 + 0], 125, 9) || !close_to(grA[124 * 4 + 1], 126, 9) ||
+                                        !close_to(grA[124 * 4 + 2], 209, 9) || !close_to(crA[124 * 4 + 2], 125, 9) ||
+                                        !close_to(grB[108 * 4 + 0], 71, 9) || !close_to(grB[108 * 4 + 1], 99, 9) ||
+                                        !close_to(grB[108 * 4 + 2], 170, 9) ||
+                                        !close_to(grC[136 * 4 + 0], 166, 9) || !close_to(grC[136 * 4 + 1], 154, 9) ||
+                                        !close_to(grC[136 * 4 + 2], 48, 9) ||
+                                        !close_to(grD[120 * 4 + 0], 111, 9) || !close_to(grD[120 * 4 + 1], 181, 9) ||
+                                        !close_to(grD[120 * 4 + 2], 20, 9) ||
+                                        !close_to(grbg[32 * 4 + 0], 26, 6) || !close_to(grbg[32 * 4 + 1], 51, 6) ||
+                                        !close_to(grbg[32 * 4 + 2], 77, 6)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest vortex pixel: gpu=(%d,%d,%d)/(%d,%d,%d)/"
+                                                "(%d,%d,%d)/(%d,%d,%d) cpuR=%d bg=(%d,%d,%d)\n",
+                                                grA[124 * 4 + 0], grA[124 * 4 + 1], grA[124 * 4 + 2],
+                                                grB[108 * 4 + 0], grB[108 * 4 + 1], grB[108 * 4 + 2],
+                                                grC[136 * 4 + 0], grC[136 * 4 + 1], grC[136 * 4 + 2],
+                                                grD[120 * 4 + 0], grD[120 * 4 + 1], grD[120 * 4 + 2],
+                                                crA[124 * 4 + 2],
+                                                grbg[32 * 4 + 0], grbg[32 * 4 + 1], grbg[32 * 4 + 2]);
+                                        result = -221;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(cvs);
+                fb_win_scene_close(cvs);
             }
         }
     } while (0);

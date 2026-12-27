@@ -1,0 +1,16 @@
+{
+  "material": "materials/fluff.json",
+  "maxcount": 4,
+  "starttime": 0.0,
+  "flags": 0,
+  "controlpoint": [
+    { "flags": 0, "id": 0, "offset": "24 18 0" }
+  ],
+  "emitter": [
+    { "name": "boxrandom", "rate": 0, "instantaneous": 0, "origin": "0 0 0", "distancemin": "0 0 0", "distancemax": "0 0 0", "directions": "1 1 0" }
+  ],
+  "operator": [
+    { "name": "vortex", "axis": "0 0 1", "distanceinner": 0, "distanceouter": 8, "speedinner": 0, "speedouter": 12, "flags": 0, "id": 10 }
+  ],
+  "renderer": [ { "name": "sprite" } ]
+}
