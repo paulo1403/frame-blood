@@ -380,6 +380,11 @@ deferred (`docs/linux-status.md`).
   texture resolution by name from textures[1..2]; two scrolling normal samples -> normalized
   xy offset * strength^2 * mask: CPU raster_layer stage, GPU aux4/aux5 SRV t4/t5 + rrow0..2
   rows (288 B); fixture we-ripple (-343..-346, GPU -166..-169); corpus unsupported-effect 195.
+- **M3.15 stock `waterflow` effect (DONE, 0.77.0)**: EffectKind::WaterFlow + parsing
+  (strength/phasescale/speed/feather; flow mask textures[1], phase map textures[2]); cycles +
+  feather blend factors + phase smoothstep: five layer taps (4 flow offsets + base) on CPU
+  (sample_ltex) and GPU (aux6/aux7 SRV t6/t7 + wflow0..2 rows, 336 B); fixture we-waterflow
+  (-347..-350, GPU -170..-173); corpus unsupported-effect scenes 180.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

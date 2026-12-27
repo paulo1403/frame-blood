@@ -2056,7 +2056,7 @@ struct LayerTween {
  * Built-in stock effect names recognised by path (effects/<kind>/effect.json) or by the
  * project-local effect definition/material text. Parameters are read from every pass's
  * constantshadervalues with the editor's ui_editor_properties_* uniforms. */
-enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26, WaterRipple = 27 };
+enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26, WaterRipple = 27, WaterFlow = 28 };
 
 constexpr double kBlurPxPerScale = 8.0;
 constexpr int kMaxBlurRadiusPx = 64;
@@ -2109,6 +2109,12 @@ struct ColorPost {
     double ripple_aspect = 1.0, ripple_time = 0.0, ripple_scrollx = 0.0, ripple_scrolly = 0.0;
     const Texture *ripple_normal = nullptr;
     const Texture *ripple_mask = nullptr;
+    /* M3.15 stock waterflow: 4 flow-offset layer samples blended by cycles + phase map */
+    bool flow_on = false;
+    double flow_amp = 1.0, flow_phase_scale = 2.0;
+    double flow_cx = 0.0, flow_cy = 0.0, flow_cz = 0.0, flow_cw = 0.0, flow_b1 = 0.0, flow_b2 = 0.0;
+    const Texture *flow_mask = nullptr;
+    const Texture *flow_phase = nullptr;
 };
 
 struct ShaderFx;
@@ -2173,6 +2179,9 @@ struct LayerEffect {
     double ripple_strength = 0.1, ripple_anim = 0.15, ripple_scale = 1.0, ripple_scroll = 0.0;
     double ripple_dir = 0.0, ripple_ratio = 1.0;
     std::shared_ptr<Texture> ripple_normal, ripple_mask;
+    /* M3.15 stock waterflow */
+    double flow_strength = 1.0, flow_phase_scale = 2.0, flow_speed = 1.0, flow_feather = 0.4;
+    std::shared_ptr<Texture> flow_mask, flow_phase;
     /* M3.9 pulse (stock pulse.frag approximation; noise texture term ignored in v1) */
     double pulse_amount = 1.0, pulse_speed = 3.0, pulse_phase = 0.0, pulse_power = 1.0;
     double pulse_bounds[2] = {0.0, 1.0};
@@ -7135,6 +7144,7 @@ static int fb_effect_kind_token(const std::string &text) {
     if (l.find("foliagesway") != std::string::npos || l.find("foliage") != std::string::npos)
         return (int)EffectKind::FoliageSway;
     if (l.find("waterripple") != std::string::npos) return (int)EffectKind::WaterRipple;
+    if (l.find("waterflow") != std::string::npos) return (int)EffectKind::WaterFlow;
     return -1;
 }
 
@@ -10886,6 +10896,51 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &tex
             /* PERSPECTIVE combo and SPECULAR combo ignored in v1. */
             break;
         }
+        case EffectKind::WaterFlow: {
+            /* M3.15 stock waterflow: strength (amp, default 1), phasescale (default 2), speed
+             * (default 1), feather (default 0.4); flow mask from textures[1] (default util/noflow)
+             * and phase map from textures[2] (default effects/waterflowphase). */
+            auto wnum2 = [&](std::initializer_list<const char *> keys, double fallback) {
+                for (const char *k : keys) {
+                    double v = 0.0;
+                    if (fb_passes_const_num(inst_passes, k, v)) return v;
+                    if (fb_passes_const_num(def_passes, k, v)) return v;
+                }
+                return fallback;
+            };
+            le.flow_strength = std::clamp(wnum2({"ui_editor_properties_strength", "strength", "Strength"}, 1.0), 0.0, 2.0);
+            le.flow_phase_scale =
+                std::clamp(wnum2({"ui_editor_properties_phase_scale", "phasescale", "PhaseScale"}, 2.0), 0.01, 10.0);
+            le.flow_speed = std::clamp(wnum2({"ui_editor_properties_speed", "speed", "Speed"}, 1.0), 0.01, 2.0);
+            le.flow_feather = std::clamp(wnum2({"ui_editor_properties_feather", "feather", "Feather"}, 0.4), 0.1, 0.5);
+            std::string fref[2];
+            auto pickw = [&](const Json *ps) {
+                if (!ps || ps->type != Json::Arr) return;
+                for (int pi = (int)ps->a.size() - 1; pi >= 0; pi--) {
+                    const Json &p = ps->a[(size_t)pi];
+                    if (p.type != Json::Obj) continue;
+                    const Json *ts = p.get("textures");
+                    if (!ts || ts->type != Json::Arr || ts->a.size() < 2) continue;
+                    std::string r1, r2;
+                    if (fref[0].empty() && fb_json_str(&ts->a[1], r1) && !r1.empty()) fref[0] = r1;
+                    if (fref[1].empty() && ts->a.size() >= 3 && fb_json_str(&ts->a[2], r2) && !r2.empty()) fref[1] = r2;
+                    if (!fref[0].empty() || !fref[1].empty()) return;
+                }
+            };
+            pickw(inst_passes);
+            pickw(def_passes);
+            if (!fref[0].empty()) {
+                std::string terr;
+                auto mtex = fb_load_texture(texcache, fref[0], file, terr);
+                if (mtex && mtex->valid_image(0)) le.flow_mask = mtex;
+            }
+            {
+                std::string terr;
+                auto ptex = fb_load_texture(texcache, fref[1].empty() ? std::string("effects/waterflowphase") : fref[1], file, terr);
+                if (ptex && ptex->valid_image(0)) le.flow_phase = ptex;
+            }
+            break;
+        }
         case EffectKind::CustomShader: {
             /* M3.4a/c: project-local GLSL-subset post-effect passes chained (passes[].shader;
              * pass N>0 reads pass N-1 output as its primary sampler; passes[].textures maps
@@ -13348,6 +13403,8 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             if (ef.kind == EffectKind::WaterRipple && ef.ripple_normal && ef.ripple_strength > 1e-9 &&
                 (ef.ripple_anim > 1e-9 || ef.ripple_scroll > 1e-9))
                 fx_playing = true;
+            if (ef.kind == EffectKind::WaterFlow && ef.flow_mask && ef.flow_strength > 1e-9 && ef.flow_speed > 0.0)
+                fx_playing = true;
             auto animating = [](const Timeline &tl) { return tl.any() && !tl.paused; };
             if (animating(ef.anim_color) || animating(ef.anim_alpha) || animating(ef.anim_brightness) ||
                 animating(ef.anim_speed) || animating(ef.anim_repeat) || animating(ef.anim_blur) ||
@@ -14264,6 +14321,28 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
             lk.post.ripple_scrolly = std::cos(ef.ripple_dir) * sp;
             break;
         }
+        case EffectKind::WaterFlow: {
+            lk.post.flow_mask = ef.flow_mask.get();
+            lk.post.flow_phase = ef.flow_phase.get();
+            lk.post.flow_on = ef.flow_mask && ef.flow_strength > 1e-9;
+            lk.post.flow_amp = ef.flow_strength;
+            lk.post.flow_phase_scale = ef.flow_phase_scale;
+            const double cs = ef.flow_speed * t;
+            auto fracp = [](double x) { return x - std::floor(x); };
+            const double fx = fracp(cs), fz = fracp(0.25 + cs);
+            lk.post.flow_cx = fx - 0.5;
+            lk.post.flow_cy = fracp(cs + 0.5) - 0.5;
+            lk.post.flow_cz = fz - 0.5;
+            lk.post.flow_cw = fracp(0.25 + cs + 0.5) - 0.5;
+            auto sstep2 = [&](double x) {
+                const double e0 = 0.5 - ef.flow_feather, e1 = 0.5 + ef.flow_feather;
+                const double v2 = std::clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+                return v2 * v2 * (3.0 - 2.0 * v2);
+            };
+            lk.post.flow_b1 = sstep2(2.0 * std::fabs(fx - 0.5));
+            lk.post.flow_b2 = sstep2(2.0 * std::fabs(fz - 0.5));
+            break;
+        }
         case EffectKind::CustomShader: {
             for (const auto &fx : ef.shader_passes) {
                 if (!fx || !fx->valid) continue;
@@ -14875,53 +14954,104 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                             }
                         }
                     }
-                    double pr, pg, pb, pa;
-                    if (nearest) {
-                        int tx = (int)std::floor(su * tw);
-                        int ty = (int)std::floor(sv * th);
-                        if (tx >= tw) tx = tw - 1;
-                        if (ty >= th) ty = th - 1;
-                        if (tx < 0) tx = 0;
-                        if (ty < 0) ty = 0;
-                        const uint8_t *p = trgba + ((size_t)ty * (size_t)tw + (size_t)tx) * 4;
-                        pa = p[3] / 255.0;
-                        pr = (p[0] / 255.0) * pa;
-                        pg = (p[1] / 255.0) * pa;
-                        pb = (p[2] / 255.0) * pa;
-                    } else {
-                        const double fx = su * tw - 0.5, fy = sv * th - 0.5;
-                        const double flx = std::floor(fx), fly = std::floor(fy);
-                        const double wx = fx - flx, wy = fy - fly;
-                        int ix0 = (int)flx, iy0 = (int)fly;
-                        int ix1 = ix0 + 1, iy1 = iy0 + 1;
-                        if (look.has_scroll) {
-                            /* Scroll repeats: bilinear footprint wraps across the texture edge. */
-                            ix0 = ((ix0 % tw) + tw) % tw;
-                            ix1 = ((ix1 % tw) + tw) % tw;
-                            iy0 = ((iy0 % th) + th) % th;
-                            iy1 = ((iy1 % th) + th) % th;
+                    auto sample_ltex = [&](double uu, double vv, double &pr, double &pg, double &pb, double &pa) {
+                        if (nearest) {
+                            int tx = (int)std::floor(uu * tw);
+                            int ty = (int)std::floor(vv * th);
+                            if (tx >= tw) tx = tw - 1;
+                            if (ty >= th) ty = th - 1;
+                            if (tx < 0) tx = 0;
+                            if (ty < 0) ty = 0;
+                            const uint8_t *p = trgba + ((size_t)ty * (size_t)tw + (size_t)tx) * 4;
+                            pa = p[3] / 255.0;
+                            pr = (p[0] / 255.0) * pa;
+                            pg = (p[1] / 255.0) * pa;
+                            pb = (p[2] / 255.0) * pa;
                         } else {
-                            if (ix0 < 0) ix0 = 0;
-                            if (ix0 > tw - 1) ix0 = tw - 1;
-                            if (ix1 < 0) ix1 = 0;
-                            if (ix1 > tw - 1) ix1 = tw - 1;
-                            if (iy0 < 0) iy0 = 0;
-                            if (iy0 > th - 1) iy0 = th - 1;
-                            if (iy1 < 0) iy1 = 0;
-                            if (iy1 > th - 1) iy1 = th - 1;
+                            const double fx = uu * tw - 0.5, fy = vv * th - 0.5;
+                            const double flx = std::floor(fx), fly = std::floor(fy);
+                            const double wx = fx - flx, wy = fy - fly;
+                            int ix0 = (int)flx, iy0 = (int)fly;
+                            int ix1 = ix0 + 1, iy1 = iy0 + 1;
+                            if (look.has_scroll) {
+                                /* Scroll repeats: bilinear footprint wraps across the texture edge. */
+                                ix0 = ((ix0 % tw) + tw) % tw;
+                                ix1 = ((ix1 % tw) + tw) % tw;
+                                iy0 = ((iy0 % th) + th) % th;
+                                iy1 = ((iy1 % th) + th) % th;
+                            } else {
+                                if (ix0 < 0) ix0 = 0;
+                                if (ix0 > tw - 1) ix0 = tw - 1;
+                                if (ix1 < 0) ix1 = 0;
+                                if (ix1 > tw - 1) ix1 = tw - 1;
+                                if (iy0 < 0) iy0 = 0;
+                                if (iy0 > th - 1) iy0 = th - 1;
+                                if (iy1 < 0) iy1 = 0;
+                                if (iy1 > th - 1) iy1 = th - 1;
+                            }
+                            const uint8_t *p00 = trgba + ((size_t)iy0 * (size_t)tw + (size_t)ix0) * 4;
+                            const uint8_t *p10 = trgba + ((size_t)iy0 * (size_t)tw + (size_t)ix1) * 4;
+                            const uint8_t *p01 = trgba + ((size_t)iy1 * (size_t)tw + (size_t)ix0) * 4;
+                            const uint8_t *p11 = trgba + ((size_t)iy1 * (size_t)tw + (size_t)ix1) * 4;
+                            const double w00 = (1 - wx) * (1 - wy), w10 = wx * (1 - wy);
+                            const double w01 = (1 - wx) * wy, w11 = wx * wy;
+                            const double a00 = p00[3] / 255.0, a10 = p10[3] / 255.0;
+                            const double a01 = p01[3] / 255.0, a11 = p11[3] / 255.0;
+                            pr = (p00[0] * a00 * w00 + p10[0] * a10 * w10 + p01[0] * a01 * w01 + p11[0] * a11 * w11) / 255.0;
+                            pg = (p00[1] * a00 * w00 + p10[1] * a10 * w10 + p01[1] * a01 * w01 + p11[1] * a11 * w11) / 255.0;
+                            pb = (p00[2] * a00 * w00 + p10[2] * a10 * w10 + p01[2] * a01 * w01 + p11[2] * a11 * w11) / 255.0;
+                            pa = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
                         }
-                        const uint8_t *p00 = trgba + ((size_t)iy0 * (size_t)tw + (size_t)ix0) * 4;
-                        const uint8_t *p10 = trgba + ((size_t)iy0 * (size_t)tw + (size_t)ix1) * 4;
-                        const uint8_t *p01 = trgba + ((size_t)iy1 * (size_t)tw + (size_t)ix0) * 4;
-                        const uint8_t *p11 = trgba + ((size_t)iy1 * (size_t)tw + (size_t)ix1) * 4;
-                        const double w00 = (1 - wx) * (1 - wy), w10 = wx * (1 - wy);
-                        const double w01 = (1 - wx) * wy, w11 = wx * wy;
-                        const double a00 = p00[3] / 255.0, a10 = p10[3] / 255.0;
-                        const double a01 = p01[3] / 255.0, a11 = p11[3] / 255.0;
-                        pr = (p00[0] * a00 * w00 + p10[0] * a10 * w10 + p01[0] * a01 * w01 + p11[0] * a11 * w11) / 255.0;
-                        pg = (p00[1] * a00 * w00 + p10[1] * a10 * w10 + p01[1] * a01 * w01 + p11[1] * a11 * w11) / 255.0;
-                        pb = (p00[2] * a00 * w00 + p10[2] * a10 * w10 + p01[2] * a01 * w01 + p11[2] * a11 * w11) / 255.0;
-                        pa = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
+                    };
+                    double pr, pg, pb, pa;
+                    sample_ltex(su, sv, pr, pg, pb, pa);
+                    if (look.post.flow_on && look.post.flow_mask) {
+                        /* M3.15 stock waterflow: 4 flow-offset layer samples blended by cycles and
+                         * the phase map, then mixed with the unmodified sample by flow amount. */
+                        const Texture *ft = look.post.flow_mask;
+                        const int fw = ft->image_w(0), fh = ft->image_h(0);
+                        const uint8_t *frgba = ft->image_rgba(0);
+                        if (frgba && fw > 0 && fh > 0) {
+                            double fr = 0, fg = 0, fb = 0, fa = 0;
+                            fb_texel_raw(frgba, fw, fh, ft->nearest, true, u, v, fr, fg, fb, fa);
+                            const double mx = (fr - 0.498) * 2.0, my = (fg - 0.498) * 2.0;
+                            const double amt = std::sqrt(mx * mx + my * my);
+                            if (amt > 1e-9) {
+                                double phase = 0.0;
+                                if (look.post.flow_phase) {
+                                    const Texture *pt = look.post.flow_phase;
+                                    const int pw = pt->image_w(0), ph = pt->image_h(0);
+                                    const uint8_t *prgba = pt->image_rgba(0);
+                                    if (prgba && pw > 0 && ph > 0) {
+                                        double p1 = 0, p2 = 0, p3 = 0, p4 = 0;
+                                        fb_texel_raw(prgba, pw, ph, pt->nearest, true, u * look.post.flow_phase_scale,
+                                                     v * look.post.flow_phase_scale, p1, p2, p3, p4);
+                                        phase = p1;
+                                    }
+                                }
+                                const double ox = mx * look.post.flow_amp * 0.1;
+                                const double oy = my * look.post.flow_amp * 0.1;
+                                auto mixd = [](double a2, double b2, double t2) { return a2 + (b2 - a2) * t2; };
+                                double s1[4], s2[4], s3[4], s4[4], base[4];
+                                sample_ltex(su + ox * look.post.flow_cx, sv + oy * look.post.flow_cx, s1[0], s1[1], s1[2], s1[3]);
+                                sample_ltex(su + ox * look.post.flow_cy, sv + oy * look.post.flow_cy, s2[0], s2[1], s2[2], s2[3]);
+                                sample_ltex(su + ox * look.post.flow_cz, sv + oy * look.post.flow_cz, s3[0], s3[1], s3[2], s3[3]);
+                                sample_ltex(su + ox * look.post.flow_cw, sv + oy * look.post.flow_cw, s4[0], s4[1], s4[2], s4[3]);
+                                sample_ltex(su, sv, base[0], base[1], base[2], base[3]);
+                                const double px = std::clamp((phase - 0.2) / 0.6, 0.0, 1.0);
+                                const double pm = px * px * (3.0 - 2.0 * px);
+                                double outv[4];
+                                for (int k = 0; k < 4; k++) {
+                                    const double fa1 = mixd(s1[k], s2[k], look.post.flow_b1);
+                                    const double fa2 = mixd(s3[k], s4[k], look.post.flow_b2);
+                                    outv[k] = mixd(base[k], mixd(fa1, fa2, pm), amt);
+                                }
+                                pr = outv[0];
+                                pg = outv[1];
+                                pb = outv[2];
+                                pa = outv[3];
+                            }
+                        }
                     }
                     sr = pr * cr * la;
                     sg = pg * cg * la;
@@ -19532,6 +19662,61 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -343;
             }
         }
+        /* M3.15 stock waterflow: 4 flow-offset samples blended by cycles + phase map. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-waterflow";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "unsupported") != nullptr || strstr(diag, "ignored") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -347;
+                }
+                if (!fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -347;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto inr = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                /* t=0: flow blend (40,18)~63 (base 139), (24,18)~111. */
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -347;
+                }
+                if (!inr(at(40, 18, 2), 63, 9) || !inr(at(24, 18, 2), 111, 9) || !inr(at(8, 8, 2), 26, 4) ||
+                    !inr(at(8, 8, 1), 51, 4) || !inr(at(8, 8, 0), 77, 4)) {
+                    fb_win_scene_close(fx);
+                    return -348;
+                }
+                /* t=0.4: (40,18)~153, (24,18)~112. */
+                fb_win_scene_set_time(fx, 0.4);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -349;
+                }
+                if (!inr(at(40, 18, 2), 153, 9) || !inr(at(24, 18, 2), 112, 9)) {
+                    fb_win_scene_close(fx);
+                    return -349;
+                }
+                /* t=0.6: (40,18)~125, (24,18)~65. */
+                fb_win_scene_set_time(fx, 0.6);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -350;
+                }
+                if (!inr(at(40, 18, 2), 125, 9) || !inr(at(24, 18, 2), 65, 9)) {
+                    fb_win_scene_close(fx);
+                    return -350;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -347;
+            }
+        }
         return 0;
     }
     return 0;
@@ -19599,19 +19784,23 @@ const char kFbGpuVS[] =
     "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.pos, 0.0, 1.0); o.uv = i.uv; o.col = i.col; return o; }\n";
 
 const char kFbGpuPS[] =
-    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; float4 rrow0; float4 rrow1; float4 rrow2; };\n"
+    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; float4 rrow0; float4 rrow1; float4 rrow2; float4 wflow0; float4 wflow1; float4 wflow2; };\n"
     "Texture2D tex0 : register(t0);\n"
     "Texture2D tex1 : register(t1);\n"
     "Texture2D tex2 : register(t2);\n"
     "Texture2D tex3 : register(t3);\n"
     "Texture2D tex4 : register(t4);\n"
     "Texture2D tex5 : register(t5);\n"
+    "Texture2D tex6 : register(t6);\n"
+    "Texture2D tex7 : register(t7);\n"
     "SamplerState smp0 : register(s0);\n"
     "SamplerState smp1 : register(s1);\n"
     "SamplerState smp2 : register(s2);\n"
     "SamplerState smp3 : register(s3);\n"
     "SamplerState smp4 : register(s4);\n"
     "SamplerState smp5 : register(s5);\n"
+    "SamplerState smp6 : register(s6);\n"
+    "SamplerState smp7 : register(s7);\n"
     "float3 fb_sl(float3 a, float3 b) { float3 lo = 2.0 * a * b + a * a * (1.0 - 2.0 * b); float3 hi = sqrt(a) * (2.0 * b - 1.0) + 2.0 * a * (1.0 - b); return lerp(lo, hi, step(0.5, b)); }\n"
     "float3 fb_ab(int mode, float3 a, float3 b, float o) {\n"
     "    float3 r = lerp(a, b, o);\n"
@@ -19678,7 +19867,22 @@ const char kFbGpuPS[] =
     "        if (rrow2.y > 0.5) rmask = tex5.Sample(smp5, i.uv).r;\n"
     "        wwuv += rn.xy * (rrow0.y * rrow0.y * rmask);\n"
     "    }\n"
-"    float4 o = tex0.Sample(smp0, wwuv) * i.col;\n"
+"    float4 fbase = tex0.Sample(smp0, wwuv);\n"
+"    if (wflow0.x > 0.5) {\n"
+"        float2 fmm = (tex6.Sample(smp6, i.uv).rg - 0.498) * 2.0;\n"
+"        float famt = length(fmm);\n"
+"        float fph = wflow0.w > 0.5 ? tex7.Sample(smp7, i.uv * wflow0.z).r : 0.0;\n"
+"        float2 fo = fmm * (wflow0.y * 0.1);\n"
+"        float4 f1 = tex0.Sample(smp0, wwuv + fo * wflow1.x);\n"
+"        float4 f2 = tex0.Sample(smp0, wwuv + fo * wflow1.y);\n"
+"        float4 f3 = tex0.Sample(smp0, wwuv + fo * wflow1.z);\n"
+"        float4 f4 = tex0.Sample(smp0, wwuv + fo * wflow1.w);\n"
+"        float4 fa = lerp(f1, f2, wflow2.x);\n"
+"        float4 fb2 = lerp(f3, f4, wflow2.y);\n"
+"        float4 fl = lerp(fa, fb2, smoothstep(0.2, 0.8, fph));\n"
+"        fbase = lerp(fbase, fl, famt);\n"
+"    }\n"
+"    float4 o = fbase * i.col;\n"
     "    float3 rgb = o.a > 1e-6 ? o.rgb / o.a : float3(0.0, 0.0, 0.0);\n"
     "    rgb = float3(dot(row0, float4(rgb, 1.0)), dot(row1, float4(rgb, 1.0)), dot(row2, float4(rgb, 1.0)));\n"
     "    float vib = cpad.x;\n"
@@ -20228,7 +20432,7 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
         }
         {
             D3D11_BUFFER_DESC cbd = {};
-            cbd.ByteWidth = 288; /* color/pulse/waterwaves/shake/filmgrain/foliagesway/waterripple rows (M3.14) */
+            cbd.ByteWidth = 336; /* + waterflow rows (M3.15) */
             cbd.Usage = D3D11_USAGE_DYNAMIC;
             cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -20408,7 +20612,8 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
             for (const LayerEffect &ef : L.effects) {
                 if (!upload_aux(ef.shake_mask.get()) || !upload_aux(ef.grain_noise.get()) ||
                     !upload_aux(ef.foliage_noise.get()) || !upload_aux(ef.ripple_normal.get()) ||
-                    !upload_aux(ef.ripple_mask.get()))
+                    !upload_aux(ef.ripple_mask.get()) || !upload_aux(ef.flow_mask.get()) ||
+                    !upload_aux(ef.flow_phase.get()))
                     return fail(-4);
             }
             if (!t) continue;
@@ -20560,6 +20765,8 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         ID3D11ShaderResourceView *aux3_srv = nullptr; /* M3.13 foliagesway noise texture bound at t3/s3 */
         ID3D11ShaderResourceView *aux4_srv = nullptr; /* M3.14 waterripple normal map bound at t4/s4 */
         ID3D11ShaderResourceView *aux5_srv = nullptr; /* M3.14 waterripple mask bound at t5/s5 */
+        ID3D11ShaderResourceView *aux6_srv = nullptr; /* M3.15 waterflow mask bound at t6/s6 */
+        ID3D11ShaderResourceView *aux7_srv = nullptr; /* M3.15 waterflow phase map bound at t7/s7 */
     };
     try {
         fb_scene_set_view(*scene, (double)out_w, (double)out_h);
@@ -21037,6 +21244,14 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                     if (rmt != g->srvs.end()) items.back().aux5_srv = rmt->second;
                 }
             }
+            if (look.post.flow_on && look.post.flow_mask) {
+                auto flm = g->srvs.find(std::make_pair(look.post.flow_mask, 0));
+                if (flm != g->srvs.end()) items.back().aux6_srv = flm->second;
+                if (look.post.flow_phase) {
+                    auto flp = g->srvs.find(std::make_pair(look.post.flow_phase, 0));
+                    if (flp != g->srvs.end()) items.back().aux7_srv = flp->second;
+                }
+            }
             cursor += 6;
         }
         /* M3.2d: one fullscreen composite quad per blur layer (white, UV 0..1 top-left). */
@@ -21094,7 +21309,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         auto set_color_cb = [&](const ColorXf &xf, const ColorPost &post) {
             D3D11_MAPPED_SUBRESOURCE cm = {};
             if (SUCCEEDED(ctx->Map(g->cb_color, 0, D3D11_MAP_WRITE_DISCARD, 0, &cm)) && cm.pData) {
-                const float rows[72] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
+                const float rows[84] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
                                         (float)xf.m[1][0], (float)xf.m[1][1], (float)xf.m[1][2], (float)xf.m[1][3],
                                         (float)xf.m[2][0], (float)xf.m[2][1], (float)xf.m[2][2], (float)xf.m[2][3],
                                         (float)post.vibrance, (float)post.posterize, (float)post.threshold,
@@ -21122,7 +21337,11 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                                         (float)post.ripple_anim,
                                         (float)post.ripple_scale, (float)post.ripple_scrollx, (float)post.ripple_scrolly,
                                         (float)post.ripple_ratio,
-                                        (float)post.ripple_aspect, post.ripple_mask ? 1.0f : 0.0f, 0.0f, 0.0f};
+                                        (float)post.ripple_aspect, post.ripple_mask ? 1.0f : 0.0f, 0.0f, 0.0f,
+                                        post.flow_on ? 1.0f : 0.0f, (float)post.flow_amp, (float)post.flow_phase_scale,
+                                        post.flow_phase ? 1.0f : 0.0f,
+                                        (float)post.flow_cx, (float)post.flow_cy, (float)post.flow_cz, (float)post.flow_cw,
+                                        (float)post.flow_b1, (float)post.flow_b2, 0.0f, 0.0f};
                 memcpy(cm.pData, rows, sizeof(rows));
                 ctx->Unmap(g->cb_color, 0);
             }
@@ -21137,17 +21356,23 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 ID3D11ShaderResourceView *aux3 = it.aux3_srv ? it.aux3_srv : g->white_srv;
                 ID3D11ShaderResourceView *aux4 = it.aux4_srv ? it.aux4_srv : g->white_srv;
                 ID3D11ShaderResourceView *aux5 = it.aux5_srv ? it.aux5_srv : g->white_srv;
+                ID3D11ShaderResourceView *aux6 = it.aux6_srv ? it.aux6_srv : g->white_srv;
+                ID3D11ShaderResourceView *aux7 = it.aux7_srv ? it.aux7_srv : g->white_srv;
                 ID3D11SamplerState *asmp = g->sampler_linear_wrap;
                 ctx->PSSetShaderResources(1, 1, &aux);
                 ctx->PSSetShaderResources(2, 1, &aux2);
                 ctx->PSSetShaderResources(3, 1, &aux3);
                 ctx->PSSetShaderResources(4, 1, &aux4);
                 ctx->PSSetShaderResources(5, 1, &aux5);
+                ctx->PSSetShaderResources(6, 1, &aux6);
+                ctx->PSSetShaderResources(7, 1, &aux7);
                 ctx->PSSetSamplers(1, 1, &asmp);
                 ctx->PSSetSamplers(2, 1, &asmp);
                 ctx->PSSetSamplers(3, 1, &asmp);
                 ctx->PSSetSamplers(4, 1, &asmp);
                 ctx->PSSetSamplers(5, 1, &asmp);
+                ctx->PSSetSamplers(6, 1, &asmp);
+                ctx->PSSetSamplers(7, 1, &asmp);
             }
             if (it.snapshot) {
                 /* M3.8: capture everything drawn so far, then redraw the snapshot through this quad. */
@@ -23404,6 +23629,62 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(ris);
                 fb_win_scene_close(ris);
+            }
+        }
+        /* M3.15: stock waterflow effect GPU vs CPU at 256x144 (t=0.4). */
+        if (result == 0) {
+            const char *wfdir = "tests/fixtures/we-waterflow";
+            FbScene *wfs = nullptr;
+            if (fb_win_scene_open((const uint8_t *)wfdir, strlen(wfdir), &wfs, nullptr, 0) != 0 || !wfs) {
+                result = -170;
+            } else {
+                if (fb_win_scene_gpu_prepare(wfs, dev, ctx, nullptr, 0) != 0) {
+                    result = -170;
+                } else {
+                    fb_win_scene_set_time(wfs, 0.4);
+                    if (fb_win_scene_gpu_draw(wfs, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -171;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mWf = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mWf);
+                        if (FAILED(hr) || !mWf.pData) {
+                            result = -171;
+                        } else {
+                            if (fb_win_scene_compose(wfs, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -171;
+                            } else {
+                                size_t badWf = 0;
+                                int mdWf = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mWf.pData), mWf.RowPitch,
+                                                    cpu.data(), W, H, &badWf, &mdWf)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-waterflow: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badWf, W * H, mdWf);
+                                    result = -172;
+                                } else {
+                                    const uint8_t *gr =
+                                        reinterpret_cast<const uint8_t *>(mWf.pData) + (size_t)72 * mWf.RowPitch;
+                                    const uint8_t *crr = cpu.data() + (size_t)72 * (size_t)W * 4;
+                                    auto close_to = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                                    if (!close_to(gr[96 * 4 + 0], 120, 9) || !close_to(crr[96 * 4 + 2], 120, 9) ||
+                                        !close_to(gr[160 * 4 + 0], 116, 9) || !close_to(crr[160 * 4 + 2], 116, 9) ||
+                                        !close_to(gr[16 * 4 + 0], 26, 6) || !close_to(gr[16 * 4 + 2], 77, 6)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest waterflow pixel: gpu=(%d,%d) cpu=(%d,%d) bg=(%d,%d,%d)\n",
+                                                gr[96 * 4 + 0], gr[160 * 4 + 0], crr[96 * 4 + 2], crr[160 * 4 + 2],
+                                                gr[16 * 4 + 0], gr[16 * 4 + 1], gr[16 * 4 + 2]);
+                                        result = -173;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(wfs);
+                fb_win_scene_close(wfs);
             }
         }
     } while (0);
