@@ -517,6 +517,27 @@ deferred (`docs/linux-status.md`).
   controls[controlpoint].offset + offset, speed clamped outside [distanceinner, distanceouter]
   and linear inside; fixture we-vortex (-394..-397, GPU -218..-221); corpus 309/309, 0 fail,
   vortex diagnostics 27 -> 0 (10 scenes), unsupported-effect scenes 85 unchanged.
+- **M3.28 stock nitro effect (DONE, 0.90.0)**: EffectKind::Nitro (39) + token "nitro"; parse
+  multiply/ui_editor_properties_multiply (g_NitroAlpha 1, 0.01..10), colorstart/colorend vec3
+  (0 0.5 1 / 1 1 1, 0..4), bounds vec2 (0.3 0.25), speed vec4 (-0.1 0.7 0.1 -0.5), scale vec2
+  (1 2), smoothness (LOD ignored, single-mip); combos BLENDMODE (22), WRITEALPHA (0), MASK (also
+  when textures[2] is a mask); noise textures[1] default util/clouds_256. nitro.vert/frag:
+  tx=(u*sx+t*spx)*asp, ty=v*sx+t*spy, tz=(u*sy+t*spz)*asp, tw=v*sy+t*spw;
+  n0=noise(tx,ty).r, n1=noise(-tw,tz).r, remap=noise(u,v).r;
+  core=smoothstep(n0,n1,0.1+remap*0.8) (literal clamp formula, step guard e0==e1);
+  band=smoothstep(bounds.y,bounds.x,n0*n1)*smoothstep(bounds.x,bounds.y,n0*n1);
+  nitro=core*band*4; nitroColor=mix(c0,c1,nitro); blend=nitro*multiply*(MASK?mask:1);
+  straight ApplyBlending(BLENDMODE, rgb, nitroColor, blend), WRITEALPHA a=blend (premult).
+  ColorPost nitro_on/nitro_mask_on/nitro_writealpha/nitro_multiply/nitro_bounds[2]/
+  nitro_color0[3]/nitro_color1[3]/nitro_speed[4]/nitro_scale[2]/nitro_time/nitro_aspect/
+  nitro_blend/nitro_noise/nitro_mask; fb_layer_look copies; fb_nitro_apply in fb_xf_apply_d
+  after clouds (fb_texel_raw wrap, fb_apply_blending3, clamp 0..1); fb_xf_premul sets alpha for
+  WRITEALPHA. GPU aux15_srv (t15/s15 noise) + aux16_srv (t16, sampled with s15; ps_4_0 16-sampler
+  cap), upload_aux, cbuffer + nrow0..nrow5 (944 B), PS block after clouds before colorkey; fb_ss,
+  main PS fb_ab + modes 21/22/23/25 (mode 22 glow was missing), CPU blending case 23; fx_playing
+  when noise bound and any speed nonzero. Fixture tools/make_nitro_fixture.ps1/we-nitro
+  (-398..-401, GPU -222..-225); corpus 309/309, 0 fail, nitro diagnostics 9 -> 0, unsupported-
+  effect scenes 85 -> 80.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

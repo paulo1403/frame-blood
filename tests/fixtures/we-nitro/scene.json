@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "plate", "image": "models/ramp.json", "origin": "32 18 0", "size": "24 24", "color": "1 1 1", "alpha": 1.0, "visible": true,
+      "effects": [ { "file": "effects/nitro/effect.json", "passes": [ {
+        "combos": { "BLENDMODE": 22, "WRITEALPHA": 0, "MASK": 1 },
+        "constantshadervalues": {
+          "multiply": 0.8,
+          "bounds": "0.25 0.4",
+          "colorstart": "0 0.5 1",
+          "colorend": "1 1 1",
+          "speed": "-0.1 0.7 0.1 0",
+          "scale": "1 2",
+          "smoothness": 0
+        }, "textures": [null, "materials/noise.tex", "materials/mask.tex"] } ] } ] }
+  ]
+}

@@ -2056,7 +2056,7 @@ struct LayerTween {
  * Built-in stock effect names recognised by path (effects/<kind>/effect.json) or by the
  * project-local effect definition/material text. Parameters are read from every pass's
  * constantshadervalues with the editor's ui_editor_properties_* uniforms. */
-enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26, WaterRipple = 27, WaterFlow = 28, Spin = 29, GodRays = 30, Shine = 31, Clouds = 32, Vhs = 33, Iris = 34, Perspective = 35, ColorKey = 36, Fisheye = 37, Reflection = 38 };
+enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26, WaterRipple = 27, WaterFlow = 28, Spin = 29, GodRays = 30, Shine = 31, Clouds = 32, Vhs = 33, Iris = 34, Perspective = 35, ColorKey = 36, Fisheye = 37, Reflection = 38, Nitro = 39 };
 
 constexpr double kBlurPxPerScale = 8.0;
 constexpr int kMaxBlurRadiusPx = 64;
@@ -2169,6 +2169,17 @@ struct ColorPost {
     double refl_alpha = 1.0, refl_offset = 0.0, refl_direction = 0.0;
     double refl_persp_inv[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     const Texture *refl_mask = nullptr;
+    /* M3.28 stock nitro: scrolling noise thresholds -> gradient colour blended on straight RGB. */
+    bool nitro_on = false, nitro_writealpha = false, nitro_mask_on = false;
+    double nitro_multiply = 1.0;
+    double nitro_bounds[2] = {0.3, 0.25};
+    double nitro_color0[3] = {0.0, 0.5, 1.0}, nitro_color1[3] = {1.0, 1.0, 1.0};
+    double nitro_speed[4] = {-0.1, 0.7, 0.1, -0.5};
+    double nitro_scale[2] = {1.0, 2.0};
+    double nitro_time = 0.0, nitro_aspect = 1.0;
+    int nitro_blend = 22;
+    const Texture *nitro_noise = nullptr;
+    const Texture *nitro_mask = nullptr;
 };
 
 struct ShaderFx;
@@ -2283,6 +2294,19 @@ struct LayerEffect {
     int refl_blend = 9;
     bool refl_mask_combo = false, refl_perspective = false;
     std::shared_ptr<Texture> refl_mask;
+    /* M3.28 stock nitro: multiply (0.01..10), bounds vec2, colorstart/colorend vec3, speed vec4
+     * (default -0.1 0.7 0.1 -0.5), scale vec2 (default 1 2), smoothness LOD ignored (single-mip),
+     * combos BLENDMODE (22), WRITEALPHA (0), MASK (0; also on when textures[2] holds a mask);
+     * noise textures[1] default util/clouds_256. */
+    double nitro_multiply = 1.0;
+    double nitro_bounds[2] = {0.3, 0.25};
+    double nitro_color0[3] = {0.0, 0.5, 1.0}, nitro_color1[3] = {1.0, 1.0, 1.0};
+    double nitro_speed[4] = {-0.1, 0.7, 0.1, -0.5};
+    double nitro_scale[2] = {1.0, 2.0};
+    double nitro_smoothness = 1.0;
+    int nitro_blend = 22;
+    bool nitro_writealpha = false, nitro_mask_combo = false;
+    std::shared_ptr<Texture> nitro_noise, nitro_mask;
     /* M3.18 stock godrays (half-res downsample/cast/gaussian/combine rays pipeline) */
     bool rays_noise = true;
     double rays_threshold = 0.5, rays_noise_amount = 0.4, rays_noise_smooth = 0.2;
@@ -7289,6 +7313,7 @@ static int fb_effect_kind_token(const std::string &text) {
     if (l.find("perspective") != std::string::npos) return (int)EffectKind::Perspective;
     if (l.find("fisheye") != std::string::npos) return (int)EffectKind::Fisheye;
     if (l.find("reflection") != std::string::npos) return (int)EffectKind::Reflection;
+    if (l.find("nitro") != std::string::npos) return (int)EffectKind::Nitro;
     return -1;
 }
 
@@ -11932,6 +11957,118 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &tex
             }
             break;
         }
+        case EffectKind::Nitro: {
+            /* M3.28 stock nitro (nitro.vert/frag): g_NitroAlpha = material "multiply" (default 1,
+             * 0.01..10), g_NitroColor0 = "colorstart" (default 0 0.5 1), g_NitroColor1 = "colorend"
+             * (default 1 1 1), g_NitroRanges = "bounds" vec2 (default 0.3 0.25), g_NitroSpeeds =
+             * "speed" vec4 (default -0.1 0.7 0.1 -0.5), g_NitroScales = "scale" vec2 (default 1 2),
+             * g_NitroLOD = "smoothness" (default 1, 0..5; single-mip uploads so ignored). Combos
+             * BLENDMODE (default 22 = glow), WRITEALPHA (0), MASK (0; also on when a mask texture is
+             * supplied at passes[].textures[2], as in corpus passes). Noise from passes[].textures[1]
+             * (default util/clouds_256). Accepts ui_editor_properties_*, lowercase and capitalized. */
+            auto nnum = [&](std::initializer_list<const char *> keys, double fallback) {
+                for (const char *k : keys) {
+                    double v = 0.0;
+                    if (fb_passes_const_num(inst_passes, k, v)) return v;
+                    if (fb_passes_const_num(def_passes, k, v)) return v;
+                }
+                return fallback;
+            };
+            auto nvec = [&](std::initializer_list<const char *> keys, double *out, int n) {
+                for (const char *k : keys) {
+                    if (fb_passes_const_vec(inst_passes, k, out, n)) return true;
+                    if (fb_passes_const_vec(def_passes, k, out, n)) return true;
+                }
+                return false;
+            };
+            auto ncombo = [&](const char *name, double fallback) {
+                for (int sel = 0; sel < 2; sel++) {
+                    const Json *ps = sel == 0 ? inst_passes : def_passes;
+                    if (!ps || ps->type != Json::Arr) continue;
+                    for (int pi = (int)ps->a.size() - 1; pi >= 0; pi--) {
+                        const Json &p = ps->a[(size_t)pi];
+                        if (p.type != Json::Obj) continue;
+                        const Json *cb = p.get("combos");
+                        if (!cb || cb->type != Json::Obj) continue;
+                        const Json *cv = cb->get(name);
+                        if (!cv) continue;
+                        const Json *dv = fb_dyn_value(cv);
+                        double v = 0.0;
+                        if (dv && fb_json_num(dv, v)) return v;
+                        bool b = false;
+                        if (dv && fb_json_bool(dv, b)) return b ? 1.0 : 0.0;
+                    }
+                }
+                return fallback;
+            };
+            le.nitro_multiply =
+                std::clamp(nnum({"ui_editor_properties_multiply", "multiply", "Multiply"}, 1.0), 0.01, 10.0);
+            {
+                double c1[3] = {0.0, 0.5, 1.0}, c2[3] = {1.0, 1.0, 1.0};
+                nvec({"ui_editor_properties_color_start", "ui_editor_properties_colorstart", "colorstart",
+                      "ColorStart", "color_start", "Colorstart"},
+                     c1, 3);
+                nvec({"ui_editor_properties_color_end", "ui_editor_properties_colorend", "colorend", "ColorEnd",
+                      "color_end", "Colorend"},
+                     c2, 3);
+                for (int k = 0; k < 3; k++) {
+                    le.nitro_color0[k] = std::isfinite(c1[k]) ? std::clamp(c1[k], 0.0, 4.0) : 0.0;
+                    le.nitro_color1[k] = std::isfinite(c2[k]) ? std::clamp(c2[k], 0.0, 4.0) : 1.0;
+                }
+            }
+            {
+                double bd[2] = {0.3, 0.25};
+                nvec({"ui_editor_properties_bounds", "bounds", "Bounds"}, bd, 2);
+                for (int k = 0; k < 2; k++) le.nitro_bounds[k] = std::isfinite(bd[k]) ? bd[k] : (k == 0 ? 0.3 : 0.25);
+            }
+            {
+                double sp[4] = {-0.1, 0.7, 0.1, -0.5};
+                static const double spdef[4] = {-0.1, 0.7, 0.1, -0.5};
+                nvec({"ui_editor_properties_speed", "speed", "Speed"}, sp, 4);
+                for (int k = 0; k < 4; k++) le.nitro_speed[k] = std::isfinite(sp[k]) ? sp[k] : spdef[k];
+            }
+            {
+                double sc[2] = {1.0, 2.0};
+                nvec({"ui_editor_properties_scale", "scale", "Scale"}, sc, 2);
+                for (int k = 0; k < 2; k++) le.nitro_scale[k] = std::isfinite(sc[k]) ? sc[k] : (k == 0 ? 1.0 : 2.0);
+            }
+            le.nitro_smoothness =
+                std::clamp(nnum({"ui_editor_properties_smoothness", "smoothness", "Smoothness"}, 1.0), 0.0, 5.0);
+            le.nitro_blend = std::clamp((int)std::llround(ncombo("BLENDMODE", 22.0)), 0, 32);
+            le.nitro_writealpha = ncombo("WRITEALPHA", 0.0) != 0.0;
+            le.nitro_mask_combo = ncombo("MASK", 0.0) != 0.0;
+            auto npass_tex = [&](int idx) -> std::string {
+                for (int sel = 0; sel < 2; sel++) {
+                    const Json *ps = sel == 0 ? inst_passes : def_passes;
+                    if (!ps || ps->type != Json::Arr) continue;
+                    for (int pi = (int)ps->a.size() - 1; pi >= 0; pi--) {
+                        const Json &p = ps->a[(size_t)pi];
+                        if (p.type != Json::Obj) continue;
+                        const Json *ts = p.get("textures");
+                        if (!ts || ts->type != Json::Arr || idx >= (int)ts->a.size()) continue;
+                        std::string ref;
+                        if (fb_json_str(&ts->a[(size_t)idx], ref) && !ref.empty() && ref != "null") return ref;
+                    }
+                }
+                return std::string();
+            };
+            std::string nitroRef = npass_tex(1);
+            if (nitroRef.empty()) nitroRef = "util/clouds_256";
+            {
+                std::string terr;
+                auto ntex = fb_load_texture(texcache, nitroRef, file, terr);
+                if (ntex && ntex->valid_image(0)) le.nitro_noise = ntex;
+            }
+            {
+                const std::string mref = npass_tex(2);
+                if (!mref.empty()) {
+                    std::string terr;
+                    auto mtex = fb_load_texture(texcache, mref, file, terr);
+                    if (mtex && mtex->valid_image(0)) le.nitro_mask = mtex;
+                }
+            }
+            break;
+        }
         case EffectKind::CustomShader: {
             /* M3.4a/c: project-local GLSL-subset post-effect passes chained (passes[].shader;
              * pass N>0 reads pass N-1 output as its primary sampler; passes[].textures maps
@@ -14490,6 +14627,11 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             if (ef.kind == EffectKind::Vhs && (ef.vhs_strength > 1e-9 || ef.vhs_tracking > 1e-9)) fx_playing = true;
             /* M3.22 iris: da depends on time whenever speed is non-zero. */
             if (ef.kind == EffectKind::Iris && std::fabs(ef.iris_speed) > 1e-12) fx_playing = true;
+            /* M3.28 nitro: the noise UVs scroll with time whenever speed is non-zero. */
+            if (ef.kind == EffectKind::Nitro && ef.nitro_noise &&
+                (std::fabs(ef.nitro_speed[0]) + std::fabs(ef.nitro_speed[1]) + std::fabs(ef.nitro_speed[2]) +
+                 std::fabs(ef.nitro_speed[3])) > 1e-12)
+                fx_playing = true;
             auto animating = [](const Timeline &tl) { return tl.any() && !tl.paused; };
             if (animating(ef.anim_color) || animating(ef.anim_alpha) || animating(ef.anim_brightness) ||
                 animating(ef.anim_speed) || animating(ef.anim_repeat) || animating(ef.anim_blur) ||
@@ -14737,6 +14879,7 @@ static inline double fb_apply_blending(int mode, double A, double B, double opac
         const double g = A >= 1.0 ? A : std::min(B * B / std::max(1.0 - A, 1e-12), 1.0);
         return mix(g);
     }
+    case 23: return mix(std::min(A, B) - std::max(A, B) + 1.0);
     case 24: return mix((A + B) * 0.5);
     case 25: return mix(1.0 - std::fabs(1.0 - A - B));
     case 31: return A + B * o;
@@ -14930,6 +15073,64 @@ static double fb_cloud_apply(const ColorPost &post, double u, double v, double *
     return std::clamp(blend, 0.0, 1.0);
 }
 
+/* M3.28 stock nitro: samples the noise texture .r three times at wrap-linear UVs: nitro0 at
+ * ((u*scale.x + t*speed.x)*aspect, v*scale.x + t*speed.y), nitro1 at (-(v*scale.y + t*speed.w),
+ * (u*scale.y + t*speed.z)*aspect) (nitro.vert), remap at (u,v). coreNoise = smoothstep(nitro0,
+ * nitro1, 0.1 + remap*0.8); band = smoothstep(bounds.y, bounds.x, n0*n1) * smoothstep(bounds.x,
+ * bounds.y, n0*n1); nitro = coreNoise * band * 4 (stock smoothstep: clamp((x-e0)/(e1-e0)) with a
+ * step guard when e0 == e1); nitroColor = mix(color0, color1, nitro) straight; blend = nitro *
+ * multiply, times mask(u,v).r when MASK is on. Blends ApplyBlending(BLENDMODE, rgb, nitroColor,
+ * blend) per channel on straight RGB and clamps to [0,1] like the RGBA8 target. Returns the final
+ * blend (WRITEALPHA). */
+static double fb_nitro_apply(const ColorPost &post, double u, double v, double *rgb) {
+    const Texture *nt = post.nitro_noise;
+    if (!nt) return 0.0;
+    const int nw = nt->image_w(0), nh = nt->image_h(0);
+    const uint8_t *nrgba = nt->image_rgba(0);
+    if (!nrgba || nw <= 0 || nh <= 0) return 0.0;
+    const double t = post.nitro_time;
+    const double asp = post.nitro_aspect;
+    const double scx = post.nitro_scale[0], scy = post.nitro_scale[1];
+    const double tx = (u * scx + t * post.nitro_speed[0]) * asp;
+    const double ty = v * scx + t * post.nitro_speed[1];
+    const double tz = (u * scy + t * post.nitro_speed[2]) * asp;
+    const double tw = v * scy + t * post.nitro_speed[3];
+    double r0 = 0, g0 = 0, b0 = 0, a0 = 0, r1 = 0, g1 = 0, b1 = 0, a1 = 0, rr = 0, gr = 0, br = 0, ar = 0;
+    fb_texel_raw(nrgba, nw, nh, nt->nearest, true, tx, ty, r0, g0, b0, a0);
+    fb_texel_raw(nrgba, nw, nh, nt->nearest, true, -tw, tz, r1, g1, b1, a1);
+    fb_texel_raw(nrgba, nw, nh, nt->nearest, true, u, v, rr, gr, br, ar);
+    auto sstep = [](double e0, double e1, double x) {
+        const double d = e1 - e0;
+        if (std::fabs(d) < 1e-9) return x >= e0 ? 1.0 : 0.0;
+        double q = std::clamp((x - e0) / d, 0.0, 1.0);
+        return q * q * (3.0 - 2.0 * q);
+    };
+    const double core = sstep(r0, r1, 0.1 + rr * 0.8);
+    const double prod = r0 * r1;
+    const double bx = post.nitro_bounds[0], by = post.nitro_bounds[1];
+    const double nit = core * sstep(by, bx, prod) * sstep(bx, by, prod) * 4.0;
+    double blend = nit * post.nitro_multiply;
+    if (post.nitro_mask_on && post.nitro_mask) {
+        const Texture *mt = post.nitro_mask;
+        const int mw = mt->image_w(0), mh = mt->image_h(0);
+        const uint8_t *mrgba = mt->image_rgba(0);
+        if (mrgba && mw > 0 && mh > 0) {
+            double mr = 0, mg = 0, mb = 0, ma = 0;
+            fb_texel_raw(mrgba, mw, mh, mt->nearest, true, u, v, mr, mg, mb, ma);
+            blend *= mr;
+        }
+    }
+    if (rgb) {
+        double nc[3];
+        for (int k = 0; k < 3; k++)
+            nc[k] = std::clamp(post.nitro_color0[k] + (post.nitro_color1[k] - post.nitro_color0[k]) * nit, 0.0, 1.0);
+        double out[3];
+        fb_apply_blending3(post.nitro_blend, rgb, nc, blend, out);
+        for (int k = 0; k < 3; k++) rgb[k] = std::clamp(out[k], 0.0, 1.0);
+    }
+    return blend;
+}
+
 static inline void fb_xf_apply_d(double &r, double &g, double &b, const ColorXf &xf, const ColorPost &post,
                                  double u = -1.0, double v = -1.0) {
     double rr = r, gg = g, bb = b;
@@ -15008,6 +15209,13 @@ static inline void fb_xf_apply_d(double &r, double &g, double &b, const ColorXf 
         gg = crgb[1];
         bb = crgb[2];
     }
+    if (post.nitro_on && u >= 0.0 && v >= 0.0) {
+        double nrgb[3] = {rr, gg, bb};
+        fb_nitro_apply(post, u, v, nrgb);
+        rr = nrgb[0];
+        gg = nrgb[1];
+        bb = nrgb[2];
+    }
     if (post.posterize >= 2.0) {
         /* M3.2v posterize: round to (levels - 1) steps. */
         const double n = post.posterize - 1.0;
@@ -15034,15 +15242,20 @@ static inline void fb_xf_apply_d(double &r, double &g, double &b, const ColorXf 
 static inline void fb_xf_premul(const ColorXf &xf, const ColorPost &post, double &r, double &g, double &b,
                                 double &a, double u = -1.0, double v = -1.0) {
     const bool cloud_run = post.cloud_on && u >= 0.0 && v >= 0.0;
+    const bool nitro_run = post.nitro_on && u >= 0.0 && v >= 0.0;
     if ((xf.identity && post.vibrance == 0.0 && post.posterize < 2.0 && !post.threshold_on && !post.bright_pass &&
-         !post.pulse_on && !(post.grain_on && u >= 0.0) && !post.ckey_on && !cloud_run) ||
-        (!(a > 1e-9) && !(cloud_run && post.cloud_writealpha)))
+         !post.pulse_on && !(post.grain_on && u >= 0.0) && !post.ckey_on && !cloud_run && !nitro_run) ||
+        (!(a > 1e-9) && !(cloud_run && post.cloud_writealpha) && !(nitro_run && post.nitro_writealpha)))
         return;
     const double a0 = a;
     double sr = a0 > 1e-9 ? r / a0 : 0.0, sg = a0 > 1e-9 ? g / a0 : 0.0, sb = a0 > 1e-9 ? b / a0 : 0.0;
     fb_xf_apply_d(sr, sg, sb, xf, post, u, v);
     if (post.pulse_on && post.pulse_alpha) a = std::clamp(a0 * post.pulse_k, 0.0, 1.0);
     if (cloud_run && post.cloud_writealpha) a = fb_cloud_apply(post, u, v, nullptr);
+    /* M3.28 nitro WRITEALPHA: stock sets albedo.a = blend (straight output); here a becomes blend so
+     * the re-premultiply below yields (rgb_out * blend, blend), matching the GPU PS o.a = nblend
+     * before its final float4(rgb * o.a, o.a). */
+    if (nitro_run && post.nitro_writealpha) a = std::clamp(fb_nitro_apply(post, u, v, nullptr), 0.0, 1.0);
     if (post.ckey_on) {
         /* M3.24 stock colorkey (stock runs last in the layer's effect chain; here it follows the
          * straight-RGB stages: pulse color, filmgrain, clouds, posterize, threshold):
@@ -15781,6 +15994,29 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
             for (int k = 0; k < 9; k++) cp.refl_persp_inv[k] = ef.refl_persp_inv[k];
             cp.refl_mask = ef.refl_mask.get();
             cp.refl_mask_on = ef.refl_mask_combo || ef.refl_mask != nullptr;
+            break;
+        }
+        case EffectKind::Nitro: {
+            ColorPost &cp = lk.post;
+            cp.nitro_on = ef.nitro_noise != nullptr;
+            cp.nitro_mask_on = ef.nitro_mask_combo || ef.nitro_mask != nullptr;
+            cp.nitro_mask = ef.nitro_mask.get();
+            cp.nitro_noise = ef.nitro_noise.get();
+            cp.nitro_multiply = ef.nitro_multiply;
+            cp.nitro_bounds[0] = ef.nitro_bounds[0];
+            cp.nitro_bounds[1] = ef.nitro_bounds[1];
+            for (int k = 0; k < 3; k++) {
+                cp.nitro_color0[k] = ef.nitro_color0[k];
+                cp.nitro_color1[k] = ef.nitro_color1[k];
+            }
+            for (int k = 0; k < 4; k++) cp.nitro_speed[k] = ef.nitro_speed[k];
+            for (int k = 0; k < 2; k++) cp.nitro_scale[k] = ef.nitro_scale[k];
+            cp.nitro_blend = ef.nitro_blend;
+            cp.nitro_writealpha = ef.nitro_writealpha;
+            cp.nitro_time = t;
+            const Texture *ntex = L.tex.get();
+            const int ntw = ntex ? ntex->image_w(0) : 0, nth = ntex ? ntex->image_h(0) : 0;
+            cp.nitro_aspect = (ntw > 0 && nth > 0) ? (double)ntw / (double)nth : 1.0;
             break;
         }
         case EffectKind::GodRays:
@@ -22634,6 +22870,62 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -394;
             }
         }
+        /* M3.28 stock nitro: scrolling noise thresholds -> smoothstep band -> gradient colour
+         * (BLENDMODE 22 glow) blended on the layer's straight RGB, scaled by multiply and the
+         * optional mask. Fixture we-nitro: 64x36 clear 0.1 0.2 0.3, flat gray 128 layer at
+         * (32,18) size 24x24, 16x16 noise r=((3x+5y)%16)*17 and mask r=x*17, multiply 0.8,
+         * bounds "0.25 0.4", colorstart "0 0.5 1", colorend "1 1 1", speed "-0.1 0.7 0.1 0",
+         * scale "1 2", BLENDMODE=22 MASK=1 WRITEALPHA=0. Expected values derived with
+         * calc_nitro.js (independent node reference of nitro.vert/frag + CPU straight blend). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-nitro";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "unsupported") != nullptr || strstr(diag, "ignored") != nullptr ||
+                    !fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -398;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto inr = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                /* t=0: (41,26) B182 G182 R147, (40,19) B150 G141 R111, (29,14) B151 G151 R136,
+                 * (42,20) B146 G135 R112. */
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -399;
+                }
+                if (!inr(at(41, 26, 0), 182, 9) || !inr(at(41, 26, 1), 182, 9) || !inr(at(41, 26, 2), 147, 9) ||
+                    !inr(at(40, 19, 0), 150, 9) || !inr(at(40, 19, 1), 141, 9) || !inr(at(40, 19, 2), 111, 9) ||
+                    !inr(at(29, 14, 0), 151, 9) || !inr(at(29, 14, 1), 151, 9) || !inr(at(29, 14, 2), 136, 9) ||
+                    !inr(at(42, 20, 0), 146, 9) || !inr(at(42, 20, 1), 135, 9) || !inr(at(42, 20, 2), 112, 9)) {
+                    fb_win_scene_close(fx);
+                    return -400;
+                }
+                /* t=1.0: (40,25) B214 G214 R214, (37,18) B175 G175 R153, (40,11) B204 G204 R204,
+                 * (41,26) returns to plain gray B128 G128 R128; clear bg (8,8) B77 G51 R26. */
+                fb_win_scene_set_time(fx, 1.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -401;
+                }
+                if (!inr(at(40, 25, 0), 214, 9) || !inr(at(40, 25, 1), 214, 9) || !inr(at(40, 25, 2), 214, 9) ||
+                    !inr(at(37, 18, 0), 175, 9) || !inr(at(37, 18, 1), 175, 9) || !inr(at(37, 18, 2), 153, 9) ||
+                    !inr(at(40, 11, 0), 204, 9) || !inr(at(40, 11, 1), 204, 9) || !inr(at(40, 11, 2), 204, 9) ||
+                    !inr(at(41, 26, 0), 128, 9) || !inr(at(41, 26, 1), 128, 9) || !inr(at(41, 26, 2), 128, 9) ||
+                    !inr(at(8, 8, 0), 77, 4) || !inr(at(8, 8, 1), 51, 4) || !inr(at(8, 8, 2), 26, 4)) {
+                    fb_win_scene_close(fx);
+                    return -401;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -398;
+            }
+        }
         return 0;
     }
     return 0;
@@ -22712,7 +23004,7 @@ const char kFbGpuVS[] =
     "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.pos, 0.0, 1.0); o.uv = i.uv; o.col = i.col; return o; }\n";
 
 const char kFbGpuPS[] =
-    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; float4 rrow0; float4 rrow1; float4 rrow2; float4 wflow0; float4 wflow1; float4 wflow2; float4 spin0; float4 spin1; float4 spin2; float4 crow0; float4 crow1; float4 crow2; float4 crow3; float4 crow4; float4 crow5; float4 crow6; float4 crow7; float4 crow8; float4 crow9; float4 vhs0; float4 vhs1; float4 vhs2; float4 vhs3; float4 irow0; float4 irow1; float4 pxrow0; float4 pxrow1; float4 pxrow2; float4 ckrow0; float4 ckrow1; float4 ckrow2; float4 fsrow0; float4 fsrow1; float4 rfrow0; float4 rfrow1; float4 rfrow2; float4 rfrow3; float4 rfrow4; };\n"
+    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; float4 rrow0; float4 rrow1; float4 rrow2; float4 wflow0; float4 wflow1; float4 wflow2; float4 spin0; float4 spin1; float4 spin2; float4 crow0; float4 crow1; float4 crow2; float4 crow3; float4 crow4; float4 crow5; float4 crow6; float4 crow7; float4 crow8; float4 crow9; float4 vhs0; float4 vhs1; float4 vhs2; float4 vhs3; float4 irow0; float4 irow1; float4 pxrow0; float4 pxrow1; float4 pxrow2; float4 ckrow0; float4 ckrow1; float4 ckrow2; float4 fsrow0; float4 fsrow1; float4 rfrow0; float4 rfrow1; float4 rfrow2; float4 rfrow3; float4 rfrow4; float4 nrow0; float4 nrow1; float4 nrow2; float4 nrow3; float4 nrow4; float4 nrow5; };\n"
     "Texture2D tex0 : register(t0);\n"
     "Texture2D tex1 : register(t1);\n"
     "Texture2D tex2 : register(t2);\n"
@@ -22728,6 +23020,8 @@ const char kFbGpuPS[] =
     "Texture2D tex12 : register(t12);\n"
     "Texture2D tex13 : register(t13);\n"
     "Texture2D tex14 : register(t14);\n"
+    "Texture2D tex15 : register(t15);\n"
+    "Texture2D tex16 : register(t16);\n"
     "SamplerState smp0 : register(s0);\n"
     "SamplerState smp1 : register(s1);\n"
     "SamplerState smp2 : register(s2);\n"
@@ -22743,6 +23037,8 @@ const char kFbGpuPS[] =
     "SamplerState smp12 : register(s12);\n"
     "SamplerState smp13 : register(s13);\n"
     "SamplerState smp14 : register(s14);\n"
+    "SamplerState smp15 : register(s15);\n"
+    "float fb_ss(float e0, float e1, float x) { float d = e1 - e0; if (abs(d) < 1e-9) return x >= e0 ? 1.0 : 0.0; float t = saturate((x - e0) / d); return t * t * (3.0 - 2.0 * t); }\n"
     "float3 fb_sl(float3 a, float3 b) { float3 lo = 2.0 * a * b + a * a * (1.0 - 2.0 * b); float3 hi = sqrt(a) * (2.0 * b - 1.0) + 2.0 * a * (1.0 - b); return lerp(lo, hi, step(0.5, b)); }\n"
     "float3 fb_cburn(float3 a, float3 b) { float3 bb = max(b, 1e-6); float3 r = max(1.0 - (1.0 - a) / bb, 0.0); return r * step(1e-6, b); }\n"
     "float3 fb_cdodge(float3 a, float3 b) { float3 d = max(1.0 - b, 1e-6); float3 r = min(a / d, 1.0); return lerp(r, float3(1.0, 1.0, 1.0), step(1.0 - 1e-6, b)); }\n"
@@ -22777,6 +23073,7 @@ const char kFbGpuPS[] =
     "    }\n"
     "    return hsl;\n"
     "}\n"
+    "float3 fb_refl(float3 a, float3 b) { float3 dd = max(1.0 - b, 0.0); return lerp(min(a * a / max(dd, 1e-6), 1.0), float3(1.0, 1.0, 1.0), step(1.0, b)); }\n"
     "float3 fb_ab(int mode, float3 a, float3 b, float o) {\n"
     "    float3 r = lerp(a, b, o);\n"
     "    if (mode == 12) r = lerp(a, fb_sl(a, b), o);\n"
@@ -22798,7 +23095,11 @@ const char kFbGpuPS[] =
     "    else if (mode == 16) r = lerp(a, lerp(min(a, 2.0 * b), max(a, 2.0 * b - 1.0), step(0.5, b)), o);\n"
     "    else if (mode == 18) r = lerp(a, abs(a - b), o);\n"
     "    else if (mode == 19) r = lerp(a, a + b - 2.0 * a * b, o);\n"
+    "    else if (mode == 21) r = lerp(a, fb_refl(a, b), o);\n"
+    "    else if (mode == 22) r = lerp(a, fb_refl(b, a), o);\n"
+    "    else if (mode == 23) r = lerp(a, min(a, b) - max(a, b) + 1.0, o);\n"
     "    else if (mode == 24) r = lerp(a, (a + b) * 0.5, o);\n"
+    "    else if (mode == 25) r = lerp(a, 1.0 - abs(1.0 - a - b), o);\n"
     "    else if (mode == 31) r = a + b * o;\n"
     "    else if (mode == 32) r = lerp(a, a + a * b, o);\n"
     "    else if (mode == 30) { float3 aa = saturate(a); r = lerp(aa, max(aa.r, max(aa.g, aa.b)) * saturate(b), o); }\n"
@@ -23110,6 +23411,27 @@ const char kFbGpuPS[] =
     "        if (crow0.y > 0.5) ccol *= craw;\n"
     "        rgb = saturate(fb_ab((int)(crow1.w + 0.5), rgb, ccol, cblend));\n"
     "        if (crow0.z > 0.5) o.a = saturate(cblend);\n"
+    "    }\n"
+    "    // M3.28 stock nitro (nitro.vert/frag): nrow0=(on,multiply,bounds.x,bounds.y), nrow1=(color0.rgb,writealpha),\n"
+    "    // nrow2=(color1.rgb,mask_on), nrow3=speed, nrow4=(scale.x,scale.y,time,aspect), nrow5=(blendmode,0,0,0).\n"
+    "    // rgb is straight; WRITEALPHA sets o.a = blend so the final premultiply yields rgb*blend.\n"
+    "    if (nrow0.x > 0.5) {\n"
+    "        float ntx = (i.uv.x * nrow4.x + nrow4.z * nrow3.x) * nrow4.w;\n"
+    "        float nty = i.uv.y * nrow4.x + nrow4.z * nrow3.y;\n"
+    "        float ntz = (i.uv.x * nrow4.y + nrow4.z * nrow3.z) * nrow4.w;\n"
+    "        float ntw = i.uv.y * nrow4.y + nrow4.z * nrow3.w;\n"
+    "        float nn0 = tex15.Sample(smp15, float2(ntx, nty)).r;\n"
+    "        float nn1 = tex15.Sample(smp15, float2(-ntw, ntz)).r;\n"
+    "        float nremap = tex15.Sample(smp15, i.uv).r;\n"
+    "        float ncore = fb_ss(nn0, nn1, 0.1 + nremap * 0.8);\n"
+    "        float np = nn0 * nn1;\n"
+    "        float nband = fb_ss(nrow0.w, nrow0.z, np) * fb_ss(nrow0.z, nrow0.w, np);\n"
+    "        float nnit = ncore * nband * 4.0;\n"
+    "        float3 ncol = saturate(lerp(nrow1.rgb, nrow2.rgb, nnit));\n"
+    "        float nblend = nnit * nrow0.y;\n"
+    "        if (nrow2.w > 0.5) nblend *= tex16.Sample(smp15, i.uv).r;\n"
+    "        rgb = saturate(fb_ab((int)(nrow5.x + 0.5), rgb, ncol, nblend));\n"
+    "        if (nrow1.w > 0.5) o.a = saturate(nblend);\n"
     "    }\n"
     "    // M3.24 stock colorkey (colorkey.frag): rgb is straight (o = fbase*i.col decoded), o.a is alpha.\n"
     "    // delta = L1 distance key->rgb, blend = smoothstep(.001, .002+fuzz, delta-tol), optional invert,\n"
@@ -23903,7 +24225,7 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
         }
         {
             D3D11_BUFFER_DESC cbd = {};
-            cbd.ByteWidth = 848; /* + iris rows (M3.22) + perspective rows (M3.23) + colorkey rows (M3.24) + fisheye rows (M3.25) + reflection rows (M3.26) */
+            cbd.ByteWidth = 944; /* + iris (M3.22) + perspective (M3.23) + colorkey (M3.24) + fisheye (M3.25) + reflection (M3.26) + nitro (M3.28) */
             cbd.Usage = D3D11_USAGE_DYNAMIC;
             cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -24104,7 +24426,8 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
                     !upload_aux(ef.rays_mask.get()) || !upload_aux(ef.rays_noise_tex.get()) ||
                     !upload_aux(ef.cloud_noise.get()) || !upload_aux(ef.cloud_mask.get()) ||
                     !upload_aux(ef.vhs_noise.get()) || !upload_aux(ef.vhs_mask.get()) ||
-                    !upload_aux(ef.iris_mask.get()) || !upload_aux(ef.refl_mask.get()))
+                    !upload_aux(ef.iris_mask.get()) || !upload_aux(ef.refl_mask.get()) ||
+                    !upload_aux(ef.nitro_noise.get()) || !upload_aux(ef.nitro_mask.get()))
                     return fail(-4);
             }
             if (!t) continue;
@@ -24265,6 +24588,8 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         ID3D11ShaderResourceView *aux12_srv = nullptr; /* M3.21 vhs opacity mask bound at t12/s12 */
         ID3D11ShaderResourceView *aux13_srv = nullptr; /* M3.22 iris opacity mask bound at t13/s13 */
         ID3D11ShaderResourceView *aux14_srv = nullptr; /* M3.26 reflection opacity mask bound at t14/s14 */
+        ID3D11ShaderResourceView *aux15_srv = nullptr; /* M3.28 nitro noise texture bound at t15/s15 */
+        ID3D11ShaderResourceView *aux16_srv = nullptr; /* M3.28 nitro opacity mask bound at t16/s16 */
         std::vector<RaysLook> rays; /* M3.18 godrays chain (uses the shared fullscreen comp quad) */
     };
     try {
@@ -24784,6 +25109,14 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 auto rmt = g->srvs.find(std::make_pair(look.post.refl_mask, 0));
                 if (rmt != g->srvs.end()) items.back().aux14_srv = rmt->second;
             }
+            if (look.post.nitro_on && look.post.nitro_noise) {
+                auto nnt = g->srvs.find(std::make_pair(look.post.nitro_noise, 0));
+                if (nnt != g->srvs.end()) items.back().aux15_srv = nnt->second;
+            }
+            if (look.post.nitro_on && look.post.nitro_mask_on && look.post.nitro_mask) {
+                auto nmt = g->srvs.find(std::make_pair(look.post.nitro_mask, 0));
+                if (nmt != g->srvs.end()) items.back().aux16_srv = nmt->second;
+            }
             if (!look.rays.empty()) {
                 items.back().blur = true; /* render offscreen, then run the rays chain */
                 items.back().rays = look.rays;
@@ -24846,7 +25179,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         auto set_color_cb = [&](const ColorXf &xf, const ColorPost &post) {
             D3D11_MAPPED_SUBRESOURCE cm = {};
             if (SUCCEEDED(ctx->Map(g->cb_color, 0, D3D11_MAP_WRITE_DISCARD, 0, &cm)) && cm.pData) {
-                const float rows[212] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
+                const float rows[236] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
                                         (float)xf.m[1][0], (float)xf.m[1][1], (float)xf.m[1][2], (float)xf.m[1][3],
                                         (float)xf.m[2][0], (float)xf.m[2][1], (float)xf.m[2][2], (float)xf.m[2][3],
                                         (float)post.vibrance, (float)post.posterize, (float)post.threshold,
@@ -24940,7 +25273,18 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                                         (float)post.refl_persp_inv[3], (float)post.refl_persp_inv[4],
                                         (float)post.refl_persp_inv[5], 0.0f,
                                         (float)post.refl_persp_inv[6], (float)post.refl_persp_inv[7],
-                                        (float)post.refl_persp_inv[8], 0.0f};
+                                        (float)post.refl_persp_inv[8], 0.0f,
+                                        post.nitro_on ? 1.0f : 0.0f, (float)post.nitro_multiply,
+                                        (float)post.nitro_bounds[0], (float)post.nitro_bounds[1],
+                                        (float)post.nitro_color0[0], (float)post.nitro_color0[1],
+                                        (float)post.nitro_color0[2], post.nitro_writealpha ? 1.0f : 0.0f,
+                                        (float)post.nitro_color1[0], (float)post.nitro_color1[1],
+                                        (float)post.nitro_color1[2], post.nitro_mask_on ? 1.0f : 0.0f,
+                                        (float)post.nitro_speed[0], (float)post.nitro_speed[1],
+                                        (float)post.nitro_speed[2], (float)post.nitro_speed[3],
+                                        (float)post.nitro_scale[0], (float)post.nitro_scale[1],
+                                        (float)post.nitro_time, (float)post.nitro_aspect,
+                                        (float)post.nitro_blend, 0.0f, 0.0f, 0.0f};
                 memcpy(cm.pData, rows, sizeof(rows));
                 ctx->Unmap(g->cb_color, 0);
             }
@@ -25104,6 +25448,8 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 ID3D11ShaderResourceView *aux12 = it.aux12_srv ? it.aux12_srv : g->white_srv;
                 ID3D11ShaderResourceView *aux13 = it.aux13_srv ? it.aux13_srv : g->white_srv;
                 ID3D11ShaderResourceView *aux14 = it.aux14_srv ? it.aux14_srv : g->white_srv;
+                ID3D11ShaderResourceView *aux15 = it.aux15_srv ? it.aux15_srv : g->white_srv;
+                ID3D11ShaderResourceView *aux16 = it.aux16_srv ? it.aux16_srv : g->white_srv;
                 ID3D11SamplerState *asmp = g->sampler_linear_wrap;
                 ctx->PSSetShaderResources(1, 1, &aux);
                 ctx->PSSetShaderResources(2, 1, &aux2);
@@ -25119,6 +25465,8 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 ctx->PSSetShaderResources(12, 1, &aux12);
                 ctx->PSSetShaderResources(13, 1, &aux13);
                 ctx->PSSetShaderResources(14, 1, &aux14);
+                ctx->PSSetShaderResources(15, 1, &aux15);
+                ctx->PSSetShaderResources(16, 1, &aux16);
                 ctx->PSSetSamplers(1, 1, &asmp);
                 ctx->PSSetSamplers(2, 1, &asmp);
                 ctx->PSSetSamplers(3, 1, &asmp);
@@ -25133,6 +25481,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 ctx->PSSetSamplers(12, 1, &asmp);
                 ctx->PSSetSamplers(13, 1, &asmp);
                 ctx->PSSetSamplers(14, 1, &asmp);
+                ctx->PSSetSamplers(15, 1, &asmp);
             }
             if (it.snapshot) {
                 /* M3.8: capture everything drawn so far, then redraw the snapshot through this quad. */
@@ -28391,6 +28740,90 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(cvs);
                 fb_win_scene_close(cvs);
+            }
+        }
+        /* M3.28: stock nitro effect GPU vs CPU at 256x144 (t=1.0), plus pixel spot checks. */
+        if (result == 0) {
+            const char *ndir = "tests/fixtures/we-nitro";
+            FbScene *nts = nullptr;
+            if (fb_win_scene_open((const uint8_t *)ndir, strlen(ndir), &nts, nullptr, 0) != 0 || !nts) {
+                result = -222;
+            } else {
+                if (fb_win_scene_gpu_prepare(nts, dev, ctx, nullptr, 0) != 0) {
+                    result = -222;
+                } else {
+                    fb_win_scene_set_time(nts, 1.0);
+                    if (fb_win_scene_gpu_draw(nts, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -223;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mNt = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mNt);
+                        if (FAILED(hr) || !mNt.pData) {
+                            result = -223;
+                        } else {
+                            if (fb_win_scene_compose(nts, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -223;
+                            } else {
+                                size_t badNt = 0;
+                                int mdNt = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mNt.pData), mNt.RowPitch,
+                                                    cpu.data(), W, H, &badNt, &mdNt)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-nitro: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badNt, W * H, mdNt);
+                                    result = -224;
+                                } else {
+                                    const uint8_t *grA =
+                                        reinterpret_cast<const uint8_t *>(mNt.pData) + (size_t)59 * mNt.RowPitch;
+                                    const uint8_t *grB =
+                                        reinterpret_cast<const uint8_t *>(mNt.pData) + (size_t)99 * mNt.RowPitch;
+                                    const uint8_t *grC =
+                                        reinterpret_cast<const uint8_t *>(mNt.pData) + (size_t)43 * mNt.RowPitch;
+                                    const uint8_t *grD =
+                                        reinterpret_cast<const uint8_t *>(mNt.pData) + (size_t)80 * mNt.RowPitch;
+                                    const uint8_t *grE =
+                                        reinterpret_cast<const uint8_t *>(mNt.pData) + (size_t)64 * mNt.RowPitch;
+                                    const uint8_t *grbg =
+                                        reinterpret_cast<const uint8_t *>(mNt.pData) + (size_t)16 * mNt.RowPitch;
+                                    const uint8_t *crA = cpu.data() + (size_t)59 * (size_t)W * 4;
+                                    auto close_to = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                                    /* GPU readback is RGBA, CPU compose is BGRA: (170,59) R227 G227 B227,
+                                     * (170,99) R125 G176 B176, (144,43) R128 G163 B163, (173,80) R111 G139 B149,
+                                     * (169,64) plain gray R128 G128 B128, clear bg (16,16) R26 G51 B77. */
+                                    if (!close_to(grA[170 * 4 + 0], 227, 9) || !close_to(grA[170 * 4 + 1], 227, 9) ||
+                                        !close_to(grA[170 * 4 + 2], 227, 9) || !close_to(crA[170 * 4 + 2], 227, 9) ||
+                                        !close_to(grB[170 * 4 + 0], 125, 9) || !close_to(grB[170 * 4 + 1], 176, 9) ||
+                                        !close_to(grB[170 * 4 + 2], 176, 9) ||
+                                        !close_to(grC[144 * 4 + 0], 128, 9) || !close_to(grC[144 * 4 + 1], 163, 9) ||
+                                        !close_to(grC[144 * 4 + 2], 163, 9) ||
+                                        !close_to(grD[173 * 4 + 0], 111, 9) || !close_to(grD[173 * 4 + 1], 139, 9) ||
+                                        !close_to(grD[173 * 4 + 2], 149, 9) ||
+                                        !close_to(grE[169 * 4 + 0], 128, 6) || !close_to(grE[169 * 4 + 1], 128, 6) ||
+                                        !close_to(grE[169 * 4 + 2], 128, 6) ||
+                                        !close_to(grbg[16 * 4 + 0], 26, 6) || !close_to(grbg[16 * 4 + 1], 51, 6) ||
+                                        !close_to(grbg[16 * 4 + 2], 77, 6)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest nitro pixel: gpu=(%d,%d,%d)/(%d,%d,%d)/"
+                                                "(%d,%d,%d)/(%d,%d,%d)/(%d,%d,%d) cpuR=%d bg=(%d,%d,%d)\n",
+                                                grA[170 * 4 + 0], grA[170 * 4 + 1], grA[170 * 4 + 2],
+                                                grB[170 * 4 + 0], grB[170 * 4 + 1], grB[170 * 4 + 2],
+                                                grC[144 * 4 + 0], grC[144 * 4 + 1], grC[144 * 4 + 2],
+                                                grD[173 * 4 + 0], grD[173 * 4 + 1], grD[173 * 4 + 2],
+                                                grE[169 * 4 + 0], grE[169 * 4 + 1], grE[169 * 4 + 2],
+                                                crA[170 * 4 + 2],
+                                                grbg[16 * 4 + 0], grbg[16 * 4 + 1], grbg[16 * 4 + 2]);
+                                        result = -225;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(nts);
+                fb_win_scene_close(nts);
             }
         }
     } while (0);
