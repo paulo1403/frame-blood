@@ -390,6 +390,12 @@ deferred (`docs/linux-status.md`).
   textures[1]); rotate-about-center vertex UV with elliptical axis/ratio, smoothstep radius
   mask + mask.r blend on CPU (raster_layer) and GPU (aux8 SRV t8/s8 + spin0..2 rows, 384 B);
   fixture we-spin (-351..-354, GPU -174..-177); corpus unsupported-effect scenes 173.
+- **M3.17 particle `angularmovement` operator (DONE, 0.79.0)**: ParticleOp::AngularMovement +
+  parsing (force vec3 default 0 0 0, drag 0..100 default 0; id ignored); scalar 2D spin torque =
+  force.z; closed-form angle in fb_p_look (omega = (w0 - a/k)e^(-kt) + a/k, angle = rot + (w0 -
+  a/k)(1 - e^(-kt))/k + (a/k)t; drag 0 -> rot + w0 t + 0.5 a t^2; no-op path unchanged); particle
+  layers mark scene animated/dynamic for live stepping; fixture we-angmov (-355..-357, GPU
+  -178..-181); corpus 309/309, angularmovement unsupported 204 -> 0, unsupported-effect scenes 174.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

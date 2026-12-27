@@ -1,0 +1,25 @@
+{
+  "material": "materials/fluff.json",
+  "maxcount": 16,
+  "starttime": 0.0,
+  "flags": 0,
+  "children": [
+    { "id": 2, "name": "particles/child.json", "type": "static", "origin": "0 0 0", "scale": "1 1 1", "angles": "0 0 0" }
+  ],
+  "emitter": [
+    { "name": "boxrandom", "rate": 0, "instantaneous": 1, "origin": "32 18 0", "distancemin": "0 0 0", "distancemax": "0 0 0", "directions": "1 1 0" }
+  ],
+  "initializer": [
+    { "name": "lifetimerandom", "min": 10.0, "max": 10.0 },
+    { "name": "sizerandom", "min": 24.0, "max": 24.0 },
+    { "name": "colorrandom", "min": "255 255 255", "max": "255 255 255" },
+    { "name": "rotationrandom", "min": "0 0 0", "max": "0 0 0" },
+    { "name": "angularvelocityrandom", "min": "3 3 3", "max": "3 3 3" },
+    { "name": "velocityrandom", "min": "0 0 0", "max": "0 0 0" }
+  ],
+  "operator": [
+    { "name": "movement", "gravity": "0 0 0", "drag": 0.0 },
+    { "name": "angularmovement", "force": "0 0 4", "drag": 1.0, "id": 9 }
+  ],
+  "renderer": [ { "name": "sprite" } ]
+}

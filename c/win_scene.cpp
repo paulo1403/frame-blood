@@ -2257,7 +2257,8 @@ struct ParticleOp {
         OscillateSize,
         OscillatePlace,
         Turbulence,
-        ControlPointAttract
+        ControlPointAttract,
+        AngularMovement
     };
     Kind kind = Movement;
     double gravity[3] = {0, 0, 0}, drag = 0.0;
@@ -2279,6 +2280,9 @@ struct ParticleOp {
     int control = 0;
     double attract_origin[3] = {0.0, 0.0, 0.0};
     double attract_scale = 0.0, attract_threshold = 128.0;
+    /* M3.17 angularmovement operator: 2D sprite spin is about z, so force[2] is the torque */
+    double ang_force[3] = {0.0, 0.0, 0.0};
+    double ang_drag = 0.0;
 };
 struct ParticleHistSample {
     double x = 0.0, y = 0.0, t = 0.0;
@@ -11569,6 +11573,11 @@ static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const s
                 op.blend[1] = bnd("blendinend", 0.0);
                 op.blend[2] = bnd("blendoutstart", 1.0);
                 op.blend[3] = bnd("blendoutend", 1.0);
+            } else if (nm == "angularmovement") {
+                op.kind = ParticleOp::AngularMovement;
+                double z3[3] = {0, 0, 0};
+                fb_pj_vec(&oj, "force", op.ang_force, 3, z3);
+                op.ang_drag = std::clamp(fb_pj_num(&oj, "drag", 0.0), 0.0, 100.0);
             } else {
                 return refuse("particle operator '" + nm + "' unsupported");
             }
@@ -12104,6 +12113,16 @@ static double fb_pfade(double t, const double blend[4]) {
     return rise(blend[0], blend[1]) * out;
 }
 
+/* M3.17 angular movement closed form: omega(t) = (w0 - a/k)e^(-kt) + a/k (or w0 + a t when k=0),
+ * angle = rot + integral_0^t omega(s) ds. k = drag, a = torque (force.z in the 2D sprite plane). */
+static double fb_p_angmov_angle(double rot, double omega0, double torque, double drag, double t) {
+    if (drag > 1e-9) {
+        const double term = torque / drag;
+        return rot + (omega0 - term) * (1.0 - std::exp(-drag * t)) / drag + term * t;
+    }
+    return rot + omega0 * t + 0.5 * torque * t * t;
+}
+
 static void fb_p_look(const ParticleSystem &ps, const ParticleAlive &pt, ParticleLook &out) {
     const double u = pt.life > 0.0 ? std::clamp(pt.age / pt.life, 0.0, 1.0) : 0.0;
     out.size = pt.size;
@@ -12160,6 +12179,11 @@ static void fb_p_look(const ParticleSystem &ps, const ParticleAlive &pt, Particl
             val = 1.0 + (val - 1.0) * weight;
             if (op.kind == ParticleOp::OscillateAlpha) out.alpha *= val;
             else out.size *= val;
+            break;
+        }
+        case ParticleOp::AngularMovement: {
+            /* M3.17: WE angularmovement keeps spin around the z axis; force.x/y are out-of-plane. */
+            out.rot = fb_p_angmov_angle(pt.rot, pt.spin, op.ang_force[2], op.ang_drag, pt.age);
             break;
         }
         case ParticleOp::OscillatePlace: {
@@ -13469,7 +13493,12 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             sc.dynamic = true;
         }
         if (fb_layer_has_cursor(L)) sc.has_cursor_events = true;
-        if (L.kind == LayerKind::Particle && L.particle && L.particle->has_override_script()) sc.dynamic = true;
+        /* Particle systems always advance over time (emission, movement, spin), so live playback must
+         * keep stepping scene time even without timelines/scripts on the layer. */
+        if (L.kind == LayerKind::Particle && L.particle) {
+            sc.animated = true;
+            sc.dynamic = true;
+        }
         bool has_scroll = false, has_blur = false, fx_playing = false;
         for (const LayerEffect &ef : L.effects) {
             if (ef.kind == EffectKind::Scroll && (std::fabs(ef.scroll_x) > 1e-9 || std::fabs(ef.scroll_y) > 1e-9))
@@ -19937,6 +19966,51 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -351;
             }
         }
+        /* M3.17 particle angularmovement: closed-form spin with force torque (force.z) + drag. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-angmov";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "particle operator 'angularmovement' unsupported") != nullptr ||
+                    strstr(diag, "child particle system") != nullptr || !fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -355;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto inr = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                /* t=0.5: theta = e^-0.5 - 1 + 4*0.5 = 1.606531 rad; (26,11) B12 G68 R203, bg (8,8). */
+                fb_win_scene_set_time(fx, 0.5);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -356;
+                }
+                if (!inr(at(26, 11, 0), 12, 9) || !inr(at(26, 11, 1), 68, 9) || !inr(at(26, 11, 2), 203, 9) ||
+                    !inr(at(38, 23, 0), 132, 9) || !inr(at(38, 23, 1), 199, 9) || !inr(at(38, 23, 2), 63, 9) ||
+                    !inr(at(8, 8, 0), 77, 4) || !inr(at(8, 8, 1), 51, 4) || !inr(at(8, 8, 2), 26, 4)) {
+                    fb_win_scene_close(fx);
+                    return -356;
+                }
+                /* t=1.0: theta = e^-1 - 1 + 4 = 3.367879 rad; (36,12) B241 G177 R64, (26,22) B19 G92 R200. */
+                fb_win_scene_set_time(fx, 1.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -357;
+                }
+                if (!inr(at(36, 12, 0), 241, 9) || !inr(at(36, 12, 1), 177, 9) || !inr(at(36, 12, 2), 64, 9) ||
+                    !inr(at(26, 22, 0), 19, 9) || !inr(at(26, 22, 1), 92, 9) || !inr(at(26, 22, 2), 200, 9) ||
+                    !inr(at(8, 8, 0), 77, 4) || !inr(at(8, 8, 1), 51, 4) || !inr(at(8, 8, 2), 26, 4)) {
+                    fb_win_scene_close(fx);
+                    return -357;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -355;
+            }
+        }
         return 0;
     }
     return 0;
@@ -24010,6 +24084,71 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(sps);
                 fb_win_scene_close(sps);
+            }
+        }
+        /* M3.17: particle angularmovement GPU vs CPU at 256x144 (t=1.0). */
+        if (result == 0) {
+            const char *amdir = "tests/fixtures/we-angmov";
+            FbScene *ams = nullptr;
+            if (fb_win_scene_open((const uint8_t *)amdir, strlen(amdir), &ams, nullptr, 0) != 0 || !ams) {
+                result = -178;
+            } else {
+                if (fb_win_scene_gpu_prepare(ams, dev, ctx, nullptr, 0) != 0) {
+                    result = -178;
+                } else {
+                    fb_win_scene_set_time(ams, 1.0);
+                    if (fb_win_scene_gpu_draw(ams, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -179;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mAm = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mAm);
+                        if (FAILED(hr) || !mAm.pData) {
+                            result = -179;
+                        } else {
+                            if (fb_win_scene_compose(ams, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -179;
+                            } else {
+                                size_t badAm = 0;
+                                int mdAm = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mAm.pData), mAm.RowPitch,
+                                                    cpu.data(), W, H, &badAm, &mdAm)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-angmov: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badAm, W * H, mdAm);
+                                    result = -180;
+                                } else {
+                                    const uint8_t *gr =
+                                        reinterpret_cast<const uint8_t *>(mAm.pData) + (size_t)48 * mAm.RowPitch;
+                                    const uint8_t *grb =
+                                        reinterpret_cast<const uint8_t *>(mAm.pData) + (size_t)90 * mAm.RowPitch;
+                                    const uint8_t *grbg =
+                                        reinterpret_cast<const uint8_t *>(mAm.pData) + (size_t)32 * mAm.RowPitch;
+                                    const uint8_t *crr = cpu.data() + (size_t)48 * (size_t)W * 4;
+                                    const uint8_t *crrb = cpu.data() + (size_t)90 * (size_t)W * 4;
+                                    auto close_to = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                                    if (!close_to(gr[145 * 4 + 0], 64, 9) || !close_to(gr[145 * 4 + 1], 181, 9) ||
+                                        !close_to(gr[145 * 4 + 2], 246, 9) || !close_to(crr[145 * 4 + 2], 64, 9) ||
+                                        !close_to(grb[110 * 4 + 0], 188, 9) || !close_to(grb[110 * 4 + 1], 88, 9) ||
+                                        !close_to(crrb[110 * 4 + 0], 3, 9) ||
+                                        !close_to(grbg[32 * 4 + 0], 26, 6) || !close_to(grbg[32 * 4 + 1], 51, 6) ||
+                                        !close_to(grbg[32 * 4 + 2], 77, 6)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest angmov pixel: gpu=(%d,%d,%d) cpu=(%d,%d,%d) bg=(%d,%d,%d)\n",
+                                                gr[145 * 4 + 0], gr[145 * 4 + 1], gr[145 * 4 + 2],
+                                                crr[145 * 4 + 2], crr[145 * 4 + 1], crr[145 * 4 + 0],
+                                                grbg[32 * 4 + 0], grbg[32 * 4 + 1], grbg[32 * 4 + 2]);
+                                        result = -181;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(ams);
+                fb_win_scene_close(ams);
             }
         }
     } while (0);

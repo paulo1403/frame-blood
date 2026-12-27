@@ -1,0 +1,13 @@
+{
+  "material": "materials/fluff.json",
+  "maxcount": 4,
+  "starttime": 0.0,
+  "flags": 0,
+  "emitter": [
+    { "name": "boxrandom", "rate": 0, "instantaneous": 0, "origin": "0 0 0", "distancemin": "0 0 0", "distancemax": "0 0 0", "directions": "1 1 0" }
+  ],
+  "operator": [
+    { "name": "angularmovement", "force": "0 0 2.5", "drag": 0.5, "id": 10 }
+  ],
+  "renderer": [ { "name": "sprite" } ]
+}
