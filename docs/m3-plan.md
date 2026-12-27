@@ -414,6 +414,16 @@ deferred (`docs/linux-status.md`).
   mode), CPU fb_rays_cast_cpu sums per-edge gathers, GPU kFbGpuShineCastPS/ps_shine_cast dispatched
   in the shared draw path; fx_playing when |speed| > 0; fixture we-shine (-362..-365, GPU
   -186..-189); corpus 309/309, unsupported-effect scenes 153 -> 128.
+- **M3.20 stock `clouds` effect (DONE, 0.82.0)**: EffectKind::Clouds (32) + parsing (alpha,
+  threshold, feather, smoothness (mip LOD, ignored), colorstart/colorend, speed vec2/vec4, scale vec4,
+  point0..3; SHADING default 7, BLENDMODE, WRITEALPHA, MASK, PERSPECTIVE combos; cloud noise
+  textures[1] default util/clouds_256, mask textures[2]); PERSPECTIVE=0 vertex UV warp + PERSPECTIVE=1
+  squareToQuad inverse homography; two wrap-linear noise taps -> smoothstep(threshold, threshold+feather,
+  cloud0*cloud1) -> alpha/mask -> mix(color2, color1, blend0) (* raw when SHADING != 0) ->
+  ApplyBlending(BLENDMODE) on straight RGB -> WRITEALPHA alpha=blend; shared fb_apply_blending/fb_ab
+  gain modes 3/8/14/17; CPU fb_cloud_apply in fb_xf_apply_d + fb_xf_premul WRITEALPHA; GPU aux t9/t10
+  (cloud noise/mask), crow0..crow9 cbuffer 544 B, same PS block; fx_playing when speed != 0; fixture
+  we-clouds (-366..-369, GPU -190..-193); corpus 309/309, unsupported-effect scenes 128 -> 118.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

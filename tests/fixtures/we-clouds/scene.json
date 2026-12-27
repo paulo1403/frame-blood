@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "sky", "image": "models/ramp.json", "origin": "32 18 0", "size": "24 24", "color": "1 1 1", "alpha": 1.0, "visible": true,
+      "effects": [ { "file": "effects/clouds/effect.json", "passes": [ {
+        "combos": { "SHADING": 1, "BLENDMODE": 0, "WRITEALPHA": 0, "MASK": 1, "PERSPECTIVE": 0 },
+        "constantshadervalues": {
+          "ui_editor_properties_alpha": 0.8,
+          "ui_editor_properties_color_start": "1 0.9 0.6",
+          "ui_editor_properties_color_end": "0.2 0.35 0.6",
+          "ui_editor_properties_threshold": 0.15,
+          "ui_editor_properties_feather": 0.35,
+          "ui_editor_properties_smoothness": 0.5,
+          "speed": "0.03 -0.04",
+          "scale": "1.5 1.2 0.9 0.7"
+        }, "textures": [null, "materials/cloud.tex", "materials/mask.tex"] } ] } ] }
+  ]
+}
