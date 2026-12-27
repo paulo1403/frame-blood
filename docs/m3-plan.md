@@ -490,6 +490,22 @@ deferred (`docs/linux-status.md`).
   cbuffer 768 B, PS block before iris replaces wwuv, fbase*=pmask*fmask after sample; static (no
   fx_playing), no aux textures. Fixtures tools/make_fisheye_fixture.ps1/we-fisheye (-386..-389, GPU
   -210..-213); corpus 309/309, unsupported-effect scenes 93 -> 89 (fisheye gone).
+- **M3.26 stock `reflection` effect (DONE, 0.88.0)**: EffectKind::Reflection (38) + token
+  "reflection"; parse alpha/ui_editor_properties_alpha/Additive default 1 (0..1), offset/
+  ui_editor_properties_offset/reflectionoffset default 0 (-1..1), direction/ui_editor_properties_direction/
+  reflectiondirection radians default 0 (0..6.28), point0..3 vec2 default 0 0/1 0/1 1/0 1; combos MASK
+  (also on when textures[1] is a mask texture), BLENDMODE default 9, PERSPECTIVE default 0 (homography via
+  fb_cloud_inv_quad). reflection.vert/frag: PERSPECTIVE=0 delta=uv-0.5; delta.y=-(delta.y+offset);
+  rotate(delta,direction); reflectedCoord=0.5+delta; PERSPECTIVE=1 p=(uv,1)*xform, rc=(p.x/p.z,
+  1-p.y/p.z), mask*=step(|x-.5|,.5)*step(|y-.5|,.5); mask=MASK?mask_tex(uv).r:1; albedo=layer(uv),
+  reflected=layer(rc); straight rgb ApplyBlending(BLENDMODE,a,b,mask*alpha), out_a=min(1,a.a+b.a*mask*alpha),
+  premultiplied out*out_a. ColorPost refl_on/refl_mask_on/refl_perspective/refl_blend/refl_alpha/
+  refl_offset/refl_direction/refl_persp_inv[9]/refl_mask from fb_layer_look; CPU raster_layer after vhs
+  samples albedo and reflected via sample_ltex (sprite/scroll affine), raw wrap-linear mask fb_texel_raw
+  at (u,v), straight blend fb_apply_blending3, re-premultiplied by out_a. GPU aux14_srv t14/s14
+  (wrap-linear, upload_aux), cbuffer + rfrow0..rfrow4 (848 B), PS block before o=fbase*i.col. Fixtures
+  tools/make_reflection_fixture.ps1/we-reflection (-390..-393, GPU -214..-217); corpus 309/309,
+  unsupported-effect scenes 89 -> 85 (reflection gone).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);
