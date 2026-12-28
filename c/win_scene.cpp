@@ -17330,9 +17330,13 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             bool added = false;
             double puppet_w = 0.0, puppet_h = 0.0;
             std::shared_ptr<PuppetMesh> puppet_mesh;
-            /* Real WE objects may carry `solid: true` together with an image/material/model payload
-             * (e.g. fullscreen background images); the payload wins over the solid fill. */
-            if ((is_solid || fullscreen) && image_path.empty() && material_path.empty() && model_path.empty()) {
+            /* Real WE objects may carry `solid: true` together with a payload (e.g. fullscreen
+             * background images, particle emitters, lights, sounds); the payload wins over the
+             * solid fill. M3.46: size-less `solid: true` particle/light/sound objects route to
+             * their payload branch instead of hitting "solid layer has no size". Text layers keep
+             * the existing solid-branch precedence (they may accompany copybackground). */
+            if ((is_solid || fullscreen) && image_path.empty() && material_path.empty() && model_path.empty() &&
+                particle.empty() && light.empty() && !has_sound) {
                 L.kind = LayerKind::Solid;
                 if (has_size && size[0] > 0 && size[1] > 0) {
                     L.w = size[0];
@@ -17615,7 +17619,11 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                 text_alignment_used = true;
                 added = true;
             } else if (!light.empty()) {
-                diag.add("%s: light layer skipped (unsupported)", label.c_str());
+                /* M3.46: WE `light` objects are 3D scene light sources (corpus/stock values:
+                 * point/lpoint/lspot/ldirectional with color/intensity/radius/angles), not 2D
+                 * sprite/model paths; stock WE ships no light model/material. They have no 2D
+                 * visual (they only light 3D models), so they are accepted silently; if one is
+                 * referenced as a parent the post-pass below gives it a transform-only placeholder. */
             } else if (has_sound) {
                 diag.add("%s: sound layer skipped (unsupported)", label.c_str());
             } else {
@@ -28381,6 +28389,61 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -466;
             }
         }
+        /* M3.46 WE light objects + size-less solid payloads. Corpus/stock `light` objects are 3D
+         * scene lights (point/lpoint/lspot/ldirectional), not 2D sprites -> accepted with no
+         * diagnostic and no pixels; a light parent still anchors children. `solid: true` with a
+         * payload (particle/etc.) routes to that payload even without size. Fixture we-light:
+         * 64x36 clear 0.1 0.2 0.3 (R26 G51 B77). light-lpoint @(10,18) and light-point
+         * @(16,24) draw nothing (bg stays clear); light-parent id 12 @(24,18) scale (2,1) angle
+         * pi/2 (lspot) -> child id 1 origin (6,0) 4x4 color 1 0.5 0 at world centre (24,30)
+         * = pixel (24,6) R255 G128 B0 (box x22..25 y2..9); solid-particle @(44,18)
+         * solid:true particle burst no size, color 1 0.5 0 brightness 0.5 -> white particle
+         * * color * brightness (0.5,0.25,0) -> pixel (44,18) R128 G64 B0 (box x42..45 y16..19)
+         * at t=0.5. Expected values from calc_m346.js. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-light";
+            char diag[4096];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "light layer skipped") != nullptr ||
+                    strstr(diag, "solid layer has no size") != nullptr || strstr(diag, "unsupported") != nullptr ||
+                    strstr(diag, "non-positive") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -470;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                    return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                           std::abs(at(x, y, 0) - B) <= tol;
+                };
+                fb_win_scene_set_time(fx, 0.5);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -471;
+                }
+                if (!near3(24, 6, 255, 128, 0, 4) || !near3(22, 3, 255, 128, 0, 4) ||
+                    !near3(25, 8, 255, 128, 0, 4) || !near3(44, 18, 128, 64, 0, 4) ||
+                    !near3(42, 16, 128, 64, 0, 4) || !near3(45, 19, 128, 64, 0, 4)) {
+                    fb_win_scene_close(fx);
+                    return -472;
+                }
+                if (!near3(10, 18, 26, 51, 77, 4) || !near3(16, 12, 26, 51, 77, 4) ||
+                    !near3(24, 18, 26, 51, 77, 4) || !near3(21, 6, 26, 51, 77, 4) ||
+                    !near3(26, 6, 26, 51, 77, 4) || !near3(24, 1, 26, 51, 77, 4) ||
+                    !near3(24, 10, 26, 51, 77, 4) || !near3(41, 18, 26, 51, 77, 4) ||
+                    !near3(46, 18, 26, 51, 77, 4) || !near3(44, 15, 26, 51, 77, 4) ||
+                    !near3(44, 20, 26, 51, 77, 4) || !near3(2, 2, 26, 51, 77, 4)) {
+                    fb_win_scene_close(fx);
+                    return -473;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -470;
+            }
+        }
         return 0;
     }
     return 0;
@@ -36274,6 +36337,79 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(rpo);
                 fb_win_scene_close(rpo);
+            }
+        }
+        /* M3.46: light + size-less solid payload fixture (we-light) GPU vs CPU at 256x144
+         * (4x the 64x36 fixture). Pixel checks (x4): light origins bg (40,72),(64,48),(96,72);
+         * child orange (96,24),(88,12),(100,32); solid-particle (176,72),(168,64),(180,76)
+         * R128 G64 B0; outside boxes and corner bg (8,8) R26 G51 B77. */
+        if (result == 0) {
+            const char *ldir = "tests/fixtures/we-light";
+            FbScene *rlight = nullptr;
+            char ldiag[4096];
+            ldiag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)ldir, strlen(ldir), &rlight, ldiag, sizeof(ldiag)) != 0 || !rlight) {
+                result = -294;
+            } else {
+                if (strstr(ldiag, "light layer skipped") != nullptr ||
+                    strstr(ldiag, "solid layer has no size") != nullptr || strstr(ldiag, "unsupported") != nullptr) {
+                    result = -294;
+                } else if (fb_win_scene_gpu_prepare(rlight, dev, ctx, nullptr, 0) != 0) {
+                    result = -294;
+                } else {
+                    fb_win_scene_set_time(rlight, 0.5);
+                    if (fb_win_scene_gpu_draw(rlight, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -295;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mL = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mL);
+                        if (FAILED(hr) || !mL.pData) {
+                            result = -295;
+                        } else {
+                            if (fb_win_scene_compose(rlight, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -295;
+                            } else {
+                                size_t badL = 0;
+                                int mdL = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mL.pData), mL.RowPitch,
+                                                    cpu.data(), W, H, &badL, &mdL)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-light: %zu/%d pixels exceed "
+                                            "tolerance (max diff %d)\n",
+                                            badL, W * H, mdL);
+                                    result = -296;
+                                } else {
+                                    const uint8_t *g = reinterpret_cast<const uint8_t *>(mL.pData);
+                                    const uint8_t *c = cpu.data();
+                                    auto gp = [&](int x, int y, int ch) {
+                                        return (int)g[(size_t)y * mL.RowPitch + (size_t)x * 4 + ch];
+                                    };
+                                    auto cp = [&](int x, int y, int ch) { return (int)c[((size_t)y * W + x) * 4 + ch]; };
+                                    auto okp = [&](int x, int y, int R, int G, int B) {
+                                        return std::abs(gp(x, y, 0) - R) <= 7 && std::abs(gp(x, y, 1) - G) <= 7 &&
+                                               std::abs(gp(x, y, 2) - B) <= 7 && std::abs(cp(x, y, 2) - R) <= 7 &&
+                                               std::abs(cp(x, y, 1) - G) <= 7 && std::abs(cp(x, y, 0) - B) <= 7;
+                                    };
+                                    bool okl =
+                                        okp(96, 24, 255, 128, 0) && okp(88, 12, 255, 128, 0) &&
+                                        okp(100, 32, 255, 128, 0) && okp(176, 72, 128, 64, 0) &&
+                                        okp(168, 64, 128, 64, 0) && okp(180, 76, 128, 64, 0) &&
+                                        okp(40, 72, 26, 51, 77) && okp(64, 48, 26, 51, 77) &&
+                                        okp(96, 72, 26, 51, 77) && okp(84, 24, 26, 51, 77) &&
+                                        okp(104, 24, 26, 51, 77) && okp(96, 4, 26, 51, 77) &&
+                                        okp(96, 40, 26, 51, 77) && okp(164, 72, 26, 51, 77) &&
+                                        okp(184, 72, 26, 51, 77) && okp(176, 60, 26, 51, 77) &&
+                                        okp(176, 80, 26, 51, 77) && okp(8, 8, 26, 51, 77);
+                                    if (!okl) result = -297;
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(rlight);
+                fb_win_scene_close(rlight);
             }
         }
     } while (0);

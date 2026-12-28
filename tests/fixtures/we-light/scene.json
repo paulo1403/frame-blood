@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 10, "name": "light-lpoint", "light": "lpoint", "solid": true, "origin": "10 18 0",
+      "scale": "1 1 1", "color": "1 0.5 0.25", "intensity": 2, "radius": 400, "visible": true },
+    { "id": 11, "name": "light-point", "light": "point", "origin": "16 24 0",
+      "color": "0.3 0.6 1", "intensity": 1.5, "radius": 300, "visible": true },
+    { "id": 12, "name": "light-parent", "light": "lspot", "origin": "24 18 0",
+      "scale": "2 1 1", "angles": "0 0 1.5707963267948966", "color": "1 0.5 0",
+      "intensity": 2, "radius": 500, "outercone": 45, "visible": true },
+    { "id": 1, "name": "child", "parent": 12, "solid": true, "origin": "6 0 0", "size": "4 4",
+      "color": "1 0.5 0", "alpha": 1.0, "colorBlendMode": 0, "visible": true },
+    { "id": 13, "name": "solid-particle", "solid": true, "particle": "particles/burst.json",
+      "origin": "44 18 0", "scale": "1 1 1", "angles": "0 0 0", "color": "1 0.5 0",
+      "brightness": 0.5, "colorBlendMode": 0, "visible": true }
+  ]
+}
