@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "water", "image": "models/ramp.json", "origin": "32 18 0", "size": "24 24", "color": "1 1 1", "alpha": 1.0, "visible": true,
+      "effects": [ { "file": "effects/watercaustics/effect.json", "passes": [ {
+        "combos": { "BLENDMODE": 32, "MODE": 0, "MASK": 1, "PERSPECTIVE": 0 },
+        "constantshadervalues": {
+          "brightness": 1.5,
+          "glow": 0.5,
+          "granularity": 1.0,
+          "speed": 2.0,
+          "time_offset": 0.0,
+          "distortion": 0.5,
+          "chromatic_aberration": 0.5,
+          "blur": 0.0,
+          "color_start": "0.7 0.9 1",
+          "color_end": "0.4 0.6 1"
+        }, "textures": [null, "materials/mask.tex", "materials/pattern.tex", "materials/noise.tex", "materials/offset.tex", "materials/glow.tex"] } ] } ] }
+  ]
+}

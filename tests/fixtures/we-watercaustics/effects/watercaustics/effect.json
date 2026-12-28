@@ -1,0 +1,1 @@
+{ "name": "watercaustics", "passes": [ { "material": "materials/effects/watercaustics.json" } ] }
