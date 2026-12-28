@@ -1,0 +1,1 @@
+{ "type": "scene", "file": "scene.json", "title": "frame-blood synthetic particle instance override fixture", "general": { "properties": { "pbright": { "type": "slider", "value": 0.5 } } } }

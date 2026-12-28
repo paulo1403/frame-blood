@@ -1212,6 +1212,23 @@ static bool fb_mat_finite(const Mat2 &m) {
            std::isfinite(m.tx) && std::isfinite(m.ty);
 }
 
+/* M3.45: inverse of an affine 2D layer matrix (used to map scene-space control point overrides). */
+static bool fb_mat_inv(const Mat2 &m, Mat2 &out) {
+    if (!fb_mat_finite(m)) return false;
+    const double det = m.a * m.d - m.b * m.c;
+    if (!std::isfinite(det) || std::fabs(det) < 1e-12) return false;
+    const double inv = 1.0 / det;
+    Mat2 r;
+    r.a = m.d * inv;
+    r.b = -m.b * inv;
+    r.c = -m.c * inv;
+    r.d = m.a * inv;
+    r.tx = -(r.a * m.tx + r.b * m.ty);
+    r.ty = -(r.c * m.tx + r.d * m.ty);
+    out = r;
+    return true;
+}
+
 /* ---- M3.2n .mdl puppet warp mesh (clean-room parser from docs/formats/mdl.md notes) ----
  * Supports MDLV#### mesh submeshes (interleaved position/normal/tangent/blend index+weight/
  * uv/uv4, u16 indices), MDLS#### skeleton (bind matrices, optional default assembled pose),
@@ -3336,9 +3353,22 @@ struct ParticleSystem {
     double ov_count = 1.0, ov_rate = 1.0, ov_lifetime = 1.0, ov_size = 1.0, ov_alpha = 1.0, ov_speed = 1.0;
     double ov_color[3] = {1.0, 1.0, 1.0};
     PropScript sc_ov_count, sc_ov_rate, sc_ov_lifetime, sc_ov_size, sc_ov_alpha, sc_ov_speed, sc_ov_color;
+    /* M3.45 instanceoverride brightness (colour multiplier 0..1) and controlpointN (control point
+     * id N position in scene/world coordinates, mapped to local space at render time). */
+    double ov_brightness = 1.0;
+    PropScript sc_ov_brightness;
+    bool ov_cp_has[8] = {false, false, false, false, false, false, false, false};
+    double ov_cp_pos[8][3] = {};
+    PropScript sc_ov_cp[8];
+    Mat2 cp_world_inv;
+    bool cp_world_valid = false;
     bool has_override_script() const {
-        return sc_ov_count.has() || sc_ov_rate.has() || sc_ov_lifetime.has() || sc_ov_size.has() ||
-               sc_ov_alpha.has() || sc_ov_speed.has() || sc_ov_color.has();
+        if (sc_ov_count.has() || sc_ov_rate.has() || sc_ov_lifetime.has() || sc_ov_size.has() ||
+            sc_ov_alpha.has() || sc_ov_speed.has() || sc_ov_color.has() || sc_ov_brightness.has())
+            return true;
+        for (int i = 0; i < 8; i++)
+            if (sc_ov_cp[i].has()) return true;
+        return false;
     }
 
     /* runtime (reset when scene time jumps backwards) */
@@ -15642,7 +15672,9 @@ static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const s
             if (fl < 0.0 || fl != std::floor(fl)) return refuse("bad control point flags");
             uint32_t uf = (uint32_t)fl;
             c.pointer = (uf & 1u) != 0u;
-            c.unknown = (uf & ~1u) != 0u;
+            /* M3.45: bit 1 (value 2) marks a control point whose position is driven externally
+             * (instanceoverride controlpointN / pointer); its JSON offset stays the fallback. */
+            c.unknown = (uf & ~3u) != 0u;
             bool lp = false;
             if (const Json *lt = cj.get("locktopointer"); lt && fb_json_bool(lt, lp) && lp) c.pointer = true;
             ps->controls[(size_t)(int)idv] = c;
@@ -16034,6 +16066,56 @@ static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const s
                     (void)fb_compile_script(&v, label, pn.c_str(), ps->sc_ov_color, diag, &vfs);
                 }
                 continue;
+            } else if (k == "brightness") {
+                /* M3.45: scalar (or scripted/user-bound {value}) colour multiplier clamped to the
+                 * layer brightness range 0..1, applied to spawned particle colours. */
+                double b = 1.0;
+                if (scripted) {
+                    double bv = 1.0;
+                    if (fb_json_num(&v, bv) && std::isfinite(bv)) b = std::clamp(bv, 0.0, 1.0);
+                } else {
+                    if (!fb_json_num(&v, b) || !std::isfinite(b) || b < 0.0) {
+                        diag.add("%s: particle layer skipped (override 'brightness' out of range)", label.c_str());
+                        return false;
+                    }
+                    b = std::clamp(b, 0.0, 1.0);
+                }
+                ps->ov_brightness = b;
+                if (scripted) {
+                    std::string pn = "instanceoverride.brightness";
+                    (void)fb_compile_script(&v, label, pn.c_str(), ps->sc_ov_brightness, diag, &vfs);
+                }
+                continue;
+            } else if (k.rfind("controlpoint", 0) == 0) {
+                /* M3.45: controlpointN (N = 0..7) sets control point id N to a scene-space Vec3
+                 * position (e.g. "143.449 634.745 0.000"; optionally {value, script} or {user, value}).
+                 * Invalid/unset values fall back to the particle JSON preset offset. */
+                const std::string suf = k.substr(12);
+                bool digits = !suf.empty() && suf.size() <= 2;
+                int id = 0;
+                for (char ch : suf) {
+                    if (ch < '0' || ch > '9') digits = false;
+                    else id = id * 10 + (ch - '0');
+                }
+                if (!digits || id < 0 || id > 7) {
+                    diag.add("%s: particle layer skipped (unsupported override '%s')", label.c_str(), k.c_str());
+                    return false;
+                }
+                double cp[3] = {0, 0, 0};
+                const int got = fb_json_vec(&v, cp, 3);
+                const bool ok = got == 3 && std::isfinite(cp[0]) && std::isfinite(cp[1]) && std::isfinite(cp[2]);
+                if (ok) {
+                    for (int c = 0; c < 3; c++) ps->ov_cp_pos[id][c] = cp[c];
+                    ps->ov_cp_has[id] = true;
+                } else if (!scripted) {
+                    diag.add("%s: override '%s' is not a 3-number position; using default control point",
+                             label.c_str(), k.c_str());
+                }
+                if (scripted) {
+                    std::string pn = "instanceoverride." + k;
+                    (void)fb_compile_script(&v, label, pn.c_str(), ps->sc_ov_cp[id], diag, &vfs);
+                }
+                continue;
             } else {
                 diag.add("%s: particle layer skipped (unsupported override '%s')", label.c_str(), k.c_str());
                 return false;
@@ -16060,6 +16142,9 @@ static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const s
 struct ParticleOv {
     double count = 1.0, rate = 1.0, lifetime = 1.0, size = 1.0, alpha = 1.0, speed = 1.0;
     double color[3] = {1.0, 1.0, 1.0};
+    double brightness = 1.0;
+    bool cp_has[8] = {false, false, false, false, false, false, false, false};
+    double cp_pos[8][3] = {};
 };
 
 static ParticleOv fb_p_eval_ov(const ParticleSystem &ps, double now) {
@@ -16096,8 +16181,47 @@ static ParticleOv fb_p_eval_ov(const ParticleSystem &ps, double now) {
                 for (int c = 0; c < 3; c++) o.color[c] = std::clamp(v[c], 0.0, 10.0);
         }
     }
+    o.brightness = std::clamp(ps.ov_brightness, 0.0, 1.0);
+    if (ps.sc_ov_brightness.has()) {
+        if (fb_script_eval(ps.sc_ov_brightness, ScriptValue::number(ps.ov_brightness), now, r, ctx)) {
+            double v = 0.0;
+            if (fb_script_to_num(r, v) && std::isfinite(v)) o.brightness = std::clamp(v, 0.0, 1.0);
+        }
+    }
+    for (int i = 0; i < 8; i++) {
+        o.cp_has[i] = ps.ov_cp_has[i];
+        for (int c = 0; c < 3; c++) o.cp_pos[i][c] = ps.ov_cp_pos[i][c];
+        if (ps.sc_ov_cp[i].has()) {
+            ScriptValue arg = ScriptValue::array({ScriptValue::number(ps.ov_cp_pos[i][0]),
+                                                  ScriptValue::number(ps.ov_cp_pos[i][1]),
+                                                  ScriptValue::number(ps.ov_cp_pos[i][2])});
+            if (fb_script_eval(ps.sc_ov_cp[i], arg, now, r, ctx)) {
+                double v[3];
+                if (fb_script_to_vec(r, v, 3) && std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2])) {
+                    o.cp_has[i] = true;
+                    for (int c = 0; c < 3; c++) o.cp_pos[i][c] = v[c];
+                }
+            }
+        }
+    }
     o.lifetime = std::clamp(o.lifetime, 0.001, 100.0);
     return o;
+}
+
+/* M3.45: effective control point offset in particle-local space. A controlpointN override is a
+ * scene-space (world) position; convert it to local space with the inverse of the layer's render
+ * world matrix (set before fb_p_advance_to by the CPU/GPU rasterizers); fall back to the JSON
+ * preset offset when the override is unset/invalid or the world matrix is singular. */
+static void fb_p_ctl_offset(const ParticleSystem &ps, int id, const ParticleOv &ov, double out[3]) {
+    const int ci = std::clamp(id, 0, 7);
+    if (ov.cp_has[ci] && ps.cp_world_valid) {
+        const double wx = ov.cp_pos[ci][0], wy = ov.cp_pos[ci][1];
+        out[0] = ps.cp_world_inv.a * wx + ps.cp_world_inv.b * wy + ps.cp_world_inv.tx;
+        out[1] = ps.cp_world_inv.c * wx + ps.cp_world_inv.d * wy + ps.cp_world_inv.ty;
+        out[2] = ov.cp_pos[ci][2];
+        return;
+    }
+    for (int c = 0; c < 3; c++) out[c] = ps.controls[(size_t)ci].offset[c];
 }
 
 static void fb_p_event_burst(ParticleSystem &child, double px, double py);
@@ -16161,9 +16285,12 @@ static bool fb_p_spawn_one(ParticleSystem &ps, int ei, bool at_pos = false, doub
     pt.size = std::max(0.0, fb_prange(ps.rng, ps.spawn.size.lo, ps.spawn.size.hi, ps.spawn.size.exponent) * ov.size);
     pt.alpha = std::clamp(fb_prange(ps.rng, ps.spawn.alpha.lo, ps.spawn.alpha.hi, ps.spawn.alpha.exponent) * ov.alpha,
                           0.0, 1.0);
-    pt.r = std::clamp(fb_prange(ps.rng, ps.spawn.color.lo[0], ps.spawn.color.hi[0], ps.spawn.color.exponent) * ov.color[0], 0.0, 1.0);
-    pt.g = std::clamp(fb_prange(ps.rng, ps.spawn.color.lo[1], ps.spawn.color.hi[1], ps.spawn.color.exponent) * ov.color[1], 0.0, 1.0);
-    pt.b = std::clamp(fb_prange(ps.rng, ps.spawn.color.lo[2], ps.spawn.color.hi[2], ps.spawn.color.exponent) * ov.color[2], 0.0, 1.0);
+    pt.r = std::clamp(fb_prange(ps.rng, ps.spawn.color.lo[0], ps.spawn.color.hi[0], ps.spawn.color.exponent) * ov.color[0] *
+                          ov.brightness, 0.0, 1.0);
+    pt.g = std::clamp(fb_prange(ps.rng, ps.spawn.color.lo[1], ps.spawn.color.hi[1], ps.spawn.color.exponent) * ov.color[1] *
+                          ov.brightness, 0.0, 1.0);
+    pt.b = std::clamp(fb_prange(ps.rng, ps.spawn.color.lo[2], ps.spawn.color.hi[2], ps.spawn.color.exponent) * ov.color[2] *
+                          ov.brightness, 0.0, 1.0);
     pt.rot = fb_prange(ps.rng, ps.spawn.rotation.lo, ps.spawn.rotation.hi, ps.spawn.rotation.exponent);
     pt.spin = fb_prange(ps.rng, ps.spawn.spin.lo, ps.spawn.spin.hi, ps.spawn.spin.exponent);
     if (ps.tex && !ps.tex->frames.empty())
@@ -16273,10 +16400,11 @@ static void fb_p_step(ParticleSystem &ps, double dt) {
                     pt.py += pt.vy * dt;
                 } else if (op.kind == ParticleOp::ControlPointAttract) {
                     /* M3.2f: pull toward control point + origin when within threshold. */
-                    const ParticleControl &ctl = ps.controls[(size_t)std::clamp(op.control, 0, 7)];
-                    const double tx = ctl.offset[0] + op.attract_origin[0] - pt.px;
-                    const double ty = ctl.offset[1] + op.attract_origin[1] - pt.py;
-                    const double tz = ctl.offset[2] + op.attract_origin[2];
+                    double ctl_off[3];
+                    fb_p_ctl_offset(ps, op.control, ov_step, ctl_off);
+                    const double tx = ctl_off[0] + op.attract_origin[0] - pt.px;
+                    const double ty = ctl_off[1] + op.attract_origin[1] - pt.py;
+                    const double tz = ctl_off[2] + op.attract_origin[2];
                     const double dist = std::sqrt(tx * tx + ty * ty + tz * tz);
                     if (dist > 1e-3 && dist < op.attract_threshold) {
                         const double pull = op.attract_scale * fb_pfade(u, op.blend) * dt / dist;
@@ -16297,9 +16425,10 @@ static void fb_p_step(ParticleSystem &ps, double dt) {
                     /* M3.27: tangential velocity force around control point + offset. Speed is
                      * clamped outside [distanceinner, distanceouter] and linearly blended inside;
                      * tangent = (-dy, dx)/dist * spin_sign (axis projected onto the view normal). */
-                    const ParticleControl &ctl = ps.controls[(size_t)std::clamp(op.vtx_control, 0, 7)];
-                    const double dx = pt.px - (ctl.offset[0] + op.vtx_origin[0]);
-                    const double dy = pt.py - (ctl.offset[1] + op.vtx_origin[1]);
+                    double ctl_off[3];
+                    fb_p_ctl_offset(ps, op.vtx_control, ov_step, ctl_off);
+                    const double dx = pt.px - (ctl_off[0] + op.vtx_origin[0]);
+                    const double dy = pt.py - (ctl_off[1] + op.vtx_origin[1]);
                     const double dist = std::sqrt(dx * dx + dy * dy);
                     if (dist > 1e-6) {
                         double sp;
@@ -21820,7 +21949,6 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
     auto raster_particles = [&](const Layer &L, ParticleSystem &ps, const LayerLook &look) {
         std::map<std::string, ScriptValue> ctx_lp, ctx_sp;
         ScriptCtx pctx = fb_make_script_ctx(sc, L, sc.anim_time, ctx_lp, ctx_sp);
-        fb_p_advance_to(ps, sc.anim_time, &pctx);
         double off_x = 0.0, off_y = 0.0;
         fb_parallax_offset(sc, L, cx, cy, off_x, off_y);
         Mat2 Wroot = L.world;
@@ -21828,6 +21956,8 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
         Wroot.ty += off_y;
         if (ps.world_space) Wroot = Mat2();
         if (!fb_mat_finite(Wroot)) return;
+        ps.cp_world_valid = fb_mat_inv(Wroot, ps.cp_world_inv);
+        fb_p_advance_to(ps, sc.anim_time, &pctx);
         const double lbr = std::clamp(L.brightness, 0.0, 1.0);
         const double lr = std::clamp(L.cr * lbr * look.tint_r, 0.0, 1.0);
         const double lg = std::clamp(L.cg * lbr * look.tint_g, 0.0, 1.0);
@@ -28183,6 +28313,74 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -462;
             }
         }
+        /* M3.45 particle instanceoverride brightness + controlpoint1. Fixture we-poverride:
+         * 64x36 clear 0.1 0.2 0.3 (R26 G51 B77). Brightness row (world y=29, pixel rows 5..8):
+         *   full @(8,29) -> 255, half @(22,29) brightness {user:"pbright",value:0.5} -> 128,
+         *   script @(36,29) brightness script value*0.25 -> 64.
+         * Attract layers scale (2,1), spawn local (6,0), controlpointattract cp1 scale 120
+         * threshold 100: t=0.5 default pulls toward origin (16,9) -> world (6.333,9), pixel
+         * block x2..9 y25..28 -> (5,26) white; override controlpoint1 "42 17 0" (world,
+         * converted via inverse layer matrix to local (0,8)) -> world (37.6,19.933), block
+         * x34..41 y14..17 -> (37,15) white, (32,12)/(31,12) bg. t=1.0 default -> world
+         * (18.933,9), block x15..22 y25..28 -> (18,26) white, (5,26) bg; override -> world
+         * (32.2,23.533), block x28..35 y10..13 -> (31,12) white, (32,15) bg. Expected values
+         * from independent node oracle calc_poverride.js. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-poverride";
+            char diag[4096];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "unsupported override") != nullptr || strstr(diag, "script ignored") != nullptr ||
+                    strstr(diag, "using default control point") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -466;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                    return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                           std::abs(at(x, y, 0) - B) <= tol;
+                };
+                fb_win_scene_set_time(fx, 0.5);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -467;
+                }
+                if (!near3(7, 6, 255, 255, 255, 3) || !near3(21, 6, 128, 128, 128, 3) ||
+                    !near3(35, 6, 64, 64, 64, 3) || !near3(5, 26, 255, 255, 255, 3) ||
+                    !near3(37, 15, 255, 255, 255, 3)) {
+                    fb_win_scene_close(fx);
+                    return -467;
+                }
+                if (!near3(2, 2, 26, 51, 77, 3) || !near3(32, 12, 26, 51, 77, 3) ||
+                    !near3(31, 12, 26, 51, 77, 3)) {
+                    fb_win_scene_close(fx);
+                    return -469;
+                }
+                fb_win_scene_set_time(fx, 1.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -468;
+                }
+                if (!near3(7, 6, 255, 255, 255, 3) || !near3(21, 6, 128, 128, 128, 3) ||
+                    !near3(35, 6, 64, 64, 64, 3) || !near3(18, 26, 255, 255, 255, 3) ||
+                    !near3(31, 12, 255, 255, 255, 3)) {
+                    fb_win_scene_close(fx);
+                    return -468;
+                }
+                if (!near3(5, 26, 26, 51, 77, 3) || !near3(32, 15, 26, 51, 77, 3) ||
+                    !near3(2, 2, 26, 51, 77, 3) || !near3(60, 2, 26, 51, 77, 3) ||
+                    !near3(2, 34, 26, 51, 77, 3) || !near3(60, 34, 26, 51, 77, 3)) {
+                    fb_win_scene_close(fx);
+                    return -469;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -466;
+            }
+        }
         return 0;
     }
     return 0;
@@ -30448,7 +30646,6 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 ParticleSystem &ps = *L.particle;
                 std::map<std::string, ScriptValue> ctx_lp, ctx_sp;
                 ScriptCtx pctx = fb_make_script_ctx(*scene, L, scene->anim_time, ctx_lp, ctx_sp);
-                fb_p_advance_to(ps, scene->anim_time, &pctx);
                 LayerLook plook;
                 fb_layer_look(*scene, L, scene->anim_time, plook);
                 double poff_x = 0.0, poff_y = 0.0;
@@ -30458,6 +30655,8 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 PWroot.ty += poff_y;
                 if (ps.world_space) PWroot = Mat2();
                 if (!fb_mat_finite(PWroot)) continue;
+                ps.cp_world_valid = fb_mat_inv(PWroot, ps.cp_world_inv);
+                fb_p_advance_to(ps, scene->anim_time, &pctx);
                 const double lbr = std::clamp(L.brightness, 0.0, 1.0);
                 const double lr = std::clamp(L.cr * lbr * plook.tint_r, 0.0, 1.0);
                 const double lg = std::clamp(L.cg * lbr * plook.tint_g, 0.0, 1.0);
@@ -35995,6 +36194,86 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(ral);
                 fb_win_scene_close(ral);
+            }
+        }
+        /* M3.45: particle instanceoverride fixture (we-poverride) GPU vs CPU at 256x144
+         * (4x the 64x36 fixture) at t=0.5 and t=1.0. Pixel checks (x4): full white (30,26),
+         * half brightness (86,26) 128, script brightness (142,26) 64; t=0.5 attract-default
+         * (22,106) white and attract-override (150,62) white, bg (130,50),(126,50),(10,10)
+         * R26 G51 B77; t=1.0 attract-default (74,106) white, attract-override (126,50)
+         * white, bg (22,106),(130,62),(10,10) R26 G51 B77. */
+        if (result == 0) {
+            const char *podir = "tests/fixtures/we-poverride";
+            FbScene *rpo = nullptr;
+            char podiag[4096];
+            podiag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)podir, strlen(podir), &rpo, podiag, sizeof(podiag)) != 0 ||
+                !rpo) {
+                result = -290;
+            } else {
+                if (strstr(podiag, "unsupported override") != nullptr || strstr(podiag, "script ignored") != nullptr ||
+                    strstr(podiag, "using default control point") != nullptr) {
+                    result = -290;
+                } else if (fb_win_scene_gpu_prepare(rpo, dev, ctx, nullptr, 0) != 0) {
+                    result = -290;
+                } else {
+                    for (int ppass = 0; ppass < 2 && result == 0; ppass++) {
+                        fb_win_scene_set_time(rpo, ppass == 0 ? 0.5 : 1.0);
+                        if (fb_win_scene_gpu_draw(rpo, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                            result = -291;
+                            break;
+                        }
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mPo = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mPo);
+                        if (FAILED(hr) || !mPo.pData) {
+                            result = -291;
+                        } else {
+                            if (fb_win_scene_compose(rpo, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -291;
+                            } else {
+                                size_t badPo = 0;
+                                int mdPo = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mPo.pData), mPo.RowPitch,
+                                                    cpu.data(), W, H, &badPo, &mdPo)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-poverride: %zu/%d pixels exceed "
+                                            "tolerance (max diff %d)\n",
+                                            badPo, W * H, mdPo);
+                                    result = -292;
+                                } else {
+                                    const uint8_t *g = reinterpret_cast<const uint8_t *>(mPo.pData);
+                                    const uint8_t *c = cpu.data();
+                                    auto gp = [&](int x, int y, int ch) {
+                                        return (int)g[(size_t)y * mPo.RowPitch + (size_t)x * 4 + ch];
+                                    };
+                                    auto cp = [&](int x, int y, int ch) { return (int)c[((size_t)y * W + x) * 4 + ch]; };
+                                    auto okp = [&](int x, int y, int R, int G, int B) {
+                                        return std::abs(gp(x, y, 0) - R) <= 7 && std::abs(gp(x, y, 1) - G) <= 7 &&
+                                               std::abs(gp(x, y, 2) - B) <= 7 && std::abs(cp(x, y, 2) - R) <= 7 &&
+                                               std::abs(cp(x, y, 1) - G) <= 7 && std::abs(cp(x, y, 0) - B) <= 7;
+                                    };
+                                    bool okpo;
+                                    if (ppass == 0) {
+                                        okpo = okp(30, 26, 255, 255, 255) && okp(86, 26, 128, 128, 128) &&
+                                               okp(142, 26, 64, 64, 64) && okp(22, 106, 255, 255, 255) &&
+                                               okp(150, 62, 255, 255, 255) && okp(10, 10, 26, 51, 77) &&
+                                               okp(130, 50, 26, 51, 77) && okp(126, 50, 26, 51, 77);
+                                    } else {
+                                        okpo = okp(30, 26, 255, 255, 255) && okp(86, 26, 128, 128, 128) &&
+                                               okp(142, 26, 64, 64, 64) && okp(74, 106, 255, 255, 255) &&
+                                               okp(126, 50, 255, 255, 255) && okp(22, 106, 26, 51, 77) &&
+                                               okp(130, 62, 26, 51, 77) && okp(10, 10, 26, 51, 77);
+                                    }
+                                    if (!okpo) result = -293;
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(rpo);
+                fb_win_scene_close(rpo);
             }
         }
     } while (0);

@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "full", "particle": "particles/burst.json", "origin": "8 29 0", "scale": "1 1 1", "angles": "0 0 0", "visible": true },
+    { "id": 2, "name": "half", "particle": "particles/burst.json", "origin": "22 29 0", "scale": "1 1 1", "angles": "0 0 0", "visible": true,
+      "instanceoverride": { "id": 2, "brightness": { "user": "pbright", "value": 0.5 } } },
+    { "id": 3, "name": "script", "particle": "particles/burst.json", "origin": "36 29 0", "scale": "1 1 1", "angles": "0 0 0", "visible": true,
+      "instanceoverride": { "id": 3, "brightness": { "value": 1.0, "script": "export function update(value) { return value * 0.25; }" } } },
+    { "id": 4, "name": "attract-default", "particle": "particles/attract.json", "origin": "16 9 0", "scale": "2 1 1", "angles": "0 0 0", "visible": true },
+    { "id": 5, "name": "attract-override", "particle": "particles/attract.json", "origin": "42 9 0", "scale": "2 1 1", "angles": "0 0 0", "visible": true,
+      "instanceoverride": { "id": 5, "controlpoint1": "42 17 0" } }
+  ]
+}
