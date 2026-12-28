@@ -3382,6 +3382,7 @@ struct ParticleChild {
     double origin[3] = {0.0, 0.0, 0.0};
     double scale[3] = {1.0, 1.0, 1.0};
     double angles[3] = {0.0, 0.0, 0.0};
+    double probability = 1.0; /* M3.51 let out by chance */
     std::shared_ptr<ParticleSystem> sys;
 };
 struct ParticleSystem {
@@ -3397,6 +3398,7 @@ struct ParticleSystem {
     /* M3.2g renderer: 0 = sprite facing the screen, 1 = spritetrail (velocity-stretched),
      * 2 = ropetrail (per-particle history ribbon), 3 = rope (M3.47: polyline between particles) */
     int renderer_kind = 0;
+    std::string sprite_orientation = "screen"; /* M3.51 sprite orientation (screen/upright/fixed/...) */
     double trail_length = 0.05, trail_min = 0.0, trail_max = 10.0;
     int rope_subdiv = 4; /* M3.47 rope: Catmull-Rom pieces per particle pair = subdivision + 1 */
     std::vector<ParticleEmitter> emitters;
@@ -3404,6 +3406,7 @@ struct ParticleSystem {
     std::vector<ParticleOp> ops;
     std::vector<ParticleChild> children; /* M3.2k child systems (static / event ties) */
     bool suppress_emission = false;      /* event-tied child: only parent events emit */
+    double emit_probability = 1.0;      /* M3.51 child system let out by chance (1.0 = always) */
     const ScriptCtx *script_ctx = nullptr; /* M3.2l transient script context during family step */
     const std::map<std::string, ScriptValue> *user_props = nullptr; /* M3.2l script context (scene) */
     std::array<ParticleControl, 8> controls;
@@ -15825,7 +15828,8 @@ static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const s
             else if (ctype == "eventspawn") tie = 2;
             else if (ctype == "eventdeath") tie = 3;
             else return refuse("child particle system type '" + ctype + "' unsupported");
-            if (fb_pj_num(&cj, "probability", 1.0) < 1.0) return refuse("child particle systems let out by chance unsupported");
+            double cprob = fb_pj_num(&cj, "probability", 1.0);
+            if (!std::isfinite(cprob) || cprob < 0.0) return refuse("bad child particle system probability");
             if (fb_pj_num(&cj, "flags", 0.0) != 0.0 || fb_pj_num(&cj, "controlpointstartindex", 0.0) != 0.0)
                 return refuse("child particle system flags/control points unsupported");
             std::string cfile;
@@ -15834,14 +15838,11 @@ static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const s
             double d_one[3] = {1.0, 1.0, 1.0}, d_zero[3] = {0.0, 0.0, 0.0};
             ParticleChild pc;
             pc.tie = tie;
+            pc.probability = cprob;
             fb_pj_vec(&cj, "origin", pc.origin, 3, d_zero);
             fb_pj_vec(&cj, "scale", pc.scale, 3, d_one);
             fb_pj_vec(&cj, "angles", pc.angles, 3, d_zero);
-            if (tie != 0) {
-                if (std::fabs(pc.scale[0] - 1.0) > 1e-9 || std::fabs(pc.scale[1] - 1.0) > 1e-9 ||
-                    std::fabs(pc.angles[0]) > 1e-9 || std::fabs(pc.angles[1]) > 1e-9 || std::fabs(pc.angles[2]) > 1e-9)
-                    return refuse("a scaled or turned child following particles is unsupported");
-            }
+            /* M3.51: scaled/turned children following particles are now supported. */
             std::string clabel = label + " child (" + cfile + ")";
             if (!fb_p_parse(vfs, cache, nullptr, clabel, pc.sys, diag, &cfile, depth + 1))
                 return refuse("child particle system '" + cfile + "' could not be loaded");
@@ -15849,6 +15850,7 @@ static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const s
                 pc.sys->max = (int)std::clamp(fb_pj_num(&cj, "maxcount", (double)pc.sys->max), 0.0, 2000.0);
             }
             if (tie != 0) pc.sys->suppress_emission = true;
+            pc.sys->emit_probability = std::clamp(pc.probability, 0.0, 1.0);
             ps->children.push_back(std::move(pc));
         }
     }
@@ -15879,7 +15881,8 @@ static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const s
         if (r.type == Json::Obj && r.get("name")) fb_json_str(r.get("name"), nm);
         if (nm == "sprite") {
             if (r.type == Json::Obj && r.get("orientation")) fb_json_str(r.get("orientation"), ori);
-            if (!ori.empty() && ori != "screen") return refuse("particle sprite orientation unsupported");
+            if (ori.empty()) ori = "screen";
+            ps->sprite_orientation = ori;
             ps->renderer_kind = 0;
         } else if (nm == "spritetrail") {
             ps->renderer_kind = 1;
@@ -16585,6 +16588,10 @@ static void fb_p_event_burst(ParticleSystem &child, double px, double py) {
     for (size_t e = 0; e < child.emitters.size(); e++) {
         const int n = child.emitters[e].burst;
         for (int k = 0; k < n; k++) {
+            if (child.emit_probability < 1.0) {
+                double _roll = fb_prng(child.rng);
+                if (_roll >= child.emit_probability) continue;
+            }
             if (!fb_p_spawn_one(child, (int)e, true, px, py)) break;
         }
     }
@@ -16623,6 +16630,10 @@ static void fb_p_step(ParticleSystem &ps, double dt) {
         if (!ps.suppress_emission) {
             for (size_t e = 0; e < ps.emitters.size(); e++) {
                 for (int k = 0; k < ps.emitters[e].burst; k++) {
+                        if (ps.emit_probability < 1.0) {
+                            double _roll = fb_prng(ps.rng);
+                            if (_roll >= ps.emit_probability) continue;
+                        }
                     if (!fb_p_spawn_one(ps, (int)e)) break;
                 }
             }
@@ -16641,6 +16652,10 @@ static void fb_p_step(ParticleSystem &ps, double dt) {
                 while (ps.emit_acc[e] >= 1.0 && guard < 256) {
                     ps.emit_acc[e] -= 1.0;
                     guard++;
+                    if (ps.emit_probability < 1.0) {
+                        double _roll = fb_prng(ps.rng);
+                        if (_roll >= ps.emit_probability) continue;
+                    }
                     if (!fb_p_spawn_one(ps, (int)e)) break;
                 }
                 if (ps.emit_acc[e] >= 1.0) ps.emit_acc[e] = 0.0;
@@ -16765,6 +16780,10 @@ static void fb_p_step(ParticleSystem &ps, double dt) {
                     size_t pick = (size_t)(fb_prng(cs.rng) * (double)alive.size());
                     if (pick >= alive.size()) pick = alive.size() - 1;
                     const ParticleAlive &pp = ps.parts[(size_t)alive[pick]];
+                    if (cs.emit_probability < 1.0) {
+                        double _roll = fb_prng(cs.rng);
+                        if (_roll >= cs.emit_probability) continue;
+                    }
                     if (!fb_p_spawn_one(cs, (int)e, true, pp.px, pp.py)) break;
                 }
                 if (cs.emit_acc[e] >= 1.0) cs.emit_acc[e] = 0.0;
@@ -16837,10 +16856,15 @@ static Mat2 fb_p_child_xf(const ParticleChild &c, const Mat2 &parent_xf) {
         L.ty = c.origin[1];
         return fb_mat_mul(parent_xf, L);
     }
-    Mat2 X = parent_xf;
-    X.tx += c.origin[0];
-    X.ty += c.origin[1];
-    return X;
+    const double cs = std::cos(c.angles[2]), sn = std::sin(c.angles[2]);
+    Mat2 L;
+    L.a = cs * c.scale[0];
+    L.b = -sn * c.scale[1];
+    L.c = sn * c.scale[0];
+    L.d = cs * c.scale[1];
+    L.tx = c.origin[0];
+    L.ty = c.origin[1];
+    return fb_mat_mul(parent_xf, L);
 }
 
 struct ParticleLook {
