@@ -132,7 +132,6 @@ function MdlAnimation {
         foreach ($f in $one) { $bw.Write([single]$f) }
     }
     $bw.Write([uint32]0)          # extra_track_count
-    for ($i = 0; $i -lt 30; $i++) { $bw.Write([byte]0) }
     # clip 2: "kick", mirror, fps 4, 2 frames (3 keys): hand x = 3,1,3 (additive delta -2 at frame 1)
     $bw.Write([uint32]2); $bw.Write([uint32]0)
     Put $ms ([Text.Encoding]::UTF8.GetBytes("kick")); $bw.Write([byte]0)
@@ -151,7 +150,6 @@ function MdlAnimation {
         foreach ($f in $one) { $bw.Write([single]$f) }
     }
     $bw.Write([uint32]0)
-    for ($i = 0; $i -lt 30; $i++) { $bw.Write([byte]0) }
     $bw.Flush()
     $bytes = $ms.ToArray()
     [BitConverter]::GetBytes([uint32]$bytes.Length).CopyTo($bytes, $endPos)

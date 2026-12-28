@@ -1550,6 +1550,8 @@ static bool fb_mdl_parse(const uint8_t *data, size_t size, const std::string &la
                 if (!r.f32(f)) return bad("truncated submesh bounds");
             }
             if (!r.u32(vflags)) return bad("truncated vertex flags");
+        } else if (ver >= 16) {
+            if (!r.u32(vflags)) return bad("truncated vertex flags");
         }
         if (vflags & ~kKnownFlags) {
             char buf[64];
@@ -1738,7 +1740,9 @@ static bool fb_mdl_parse(const uint8_t *data, size_t size, const std::string &la
                 out.bones[bi].bind_local = bind_local[bi];
             }
             uint8_t f0 = 0, f1 = 0, has_default = 0;
-            if (!r.u8(f0) || !r.u8(f1) || !r.u8(has_default)) return bad("truncated skeleton tail");
+            if (r.o + 3 <= sec_end) {
+                if (!r.u8(f0) || !r.u8(f1) || !r.u8(has_default)) return bad("truncated skeleton tail");
+            }
             for (uint32_t bi = 0; bi < bone_count; bi++) pose_local[bi] = bind_local[bi];
             if (has_default) {
                 for (uint32_t bi = 0; bi < bone_count; bi++)
@@ -1907,9 +1911,15 @@ static bool fb_mdl_parse(const uint8_t *data, size_t size, const std::string &la
                     for (size_t vi = 0; vi < nvals; vi++)
                         if (!r.f32(clip.extra_tracks[ei][vi])) return bad("truncated extra track");
                 }
-                for (int k = 0; k < 30; k++) {
-                    uint8_t tb = 0;
-                    if (!r.u8(tb)) return bad("truncated animation trailer");
+                if (r.o + 30 <= sec_end) {
+                    bool allzero = true;
+                    for (int z = 0; z < 30; z++) if (data[r.o + (size_t)z] != 0) { allzero = false; break; }
+                    if (allzero) {
+                        for (int k = 0; k < 30; k++) {
+                            uint8_t tb = 0;
+                            if (!r.u8(tb)) return bad("truncated animation trailer");
+                        }
+                    }
                 }
                 out.clips.push_back(std::move(clip));
             }
@@ -29424,6 +29434,38 @@ extern "C" int32_t fb_win_scene_selftest(void) {
             }
             fb_win_scene_close(fx);
         }
+        /* M3.54 puppet .mdl variant (MDLV0016 vflags field). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-mdlvar";
+            char diag[4096];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) != 0 || !fx) {
+                return -502;
+            }
+            if (strstr(diag, "puppet .mdl skipped") != nullptr) {
+                fb_win_scene_close(fx);
+                return -503;
+            }
+            const int W = 64, H = 36;
+            std::vector<uint8_t> img((size_t)W * H * 4);
+            auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+            fb_win_scene_set_time(fx, 0.0);
+            if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                fb_win_scene_close(fx);
+                return -504;
+            }
+            if (!(at(32, 18, 2) > 200 && at(32, 18, 1) < 40 && at(32, 18, 0) < 40)) {
+                fb_win_scene_close(fx);
+                return -504;
+            }
+            if (!(at(2, 2, 2) < 45 && at(2, 2, 1) < 75 && at(2, 2, 0) < 105)) {
+                fb_win_scene_close(fx);
+                return -505;
+            }
+            fb_win_scene_close(fx);
+        }
+
         return 0;
     }
     return 0;
@@ -38376,6 +38418,58 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 fb_win_scene_close(tls);
             }
         }
+        /* M3.54 puppet .mdl variant GPU vs CPU at 256x144. */
+        if (result == 0) {
+            const char *tdir = "tests/fixtures/we-mdlvar";
+            FbScene *tls = nullptr;
+            char tdiag[4096];
+            tdiag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)tdir, strlen(tdir), &tls, tdiag, sizeof(tdiag)) != 0 || !tls) {
+                result = -326;
+            } else {
+                if (strstr(tdiag, "puppet .mdl skipped") != nullptr) {
+                    result = -326;
+                } else if (fb_win_scene_gpu_prepare(tls, dev, ctx, nullptr, 0) != 0) {
+                    result = -326;
+                } else {
+                    if (fb_win_scene_gpu_draw(tls, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -327;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mt = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mt);
+                        if (FAILED(hr) || !mt.pData) {
+                            result = -327;
+                        } else {
+                            if (fb_win_scene_compose(tls, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                ctx->Unmap(staging, 0);
+                                result = -327;
+                            } else {
+                                size_t badT = 0;
+                                int mdT = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mt.pData), mt.RowPitch,
+                                                    cpu.data(), W, H, &badT, &mdT)) {
+                                    ctx->Unmap(staging, 0);
+                                    result = -328;
+                                } else {
+                                    const uint8_t *g = reinterpret_cast<const uint8_t *>(mt.pData);
+                                    auto gp = [&](int x, int y, int ch) {
+                                        return (int)g[(size_t)y * mt.RowPitch + (size_t)x * 4 + ch];
+                                    };
+                                    auto close_to = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                                    ctx->Unmap(staging, 0);
+                                    if (!close_to(gp(128, 72, 0), 255, 8) || !close_to(gp(128, 72, 1), 0, 8) ||
+                                        !close_to(gp(128, 72, 2), 0, 8)) result = -329;
+                                }
+                            }
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(tls);
+                fb_win_scene_close(tls);
+            }
+        }
+
     } while (0);
 
     if (staging) staging->Release();
