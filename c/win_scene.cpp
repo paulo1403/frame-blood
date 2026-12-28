@@ -2768,7 +2768,7 @@ struct LayerTween {
  * Built-in stock effect names recognised by path (effects/<kind>/effect.json) or by the
  * project-local effect definition/material text. Parameters are read from every pass's
  * constantshadervalues with the editor's ui_editor_properties_* uniforms. */
-enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26, WaterRipple = 27, WaterFlow = 28, Spin = 29, GodRays = 30, Shine = 31, Clouds = 32, Vhs = 33, Iris = 34, Perspective = 35, ColorKey = 36, Fisheye = 37, Reflection = 38, Nitro = 39, Fire = 40, DepthParallax = 41, EdgeDetection = 42, Swing = 43, WaterCaustics = 44, Twirl = 45, Transform = 46, Xray = 47 };
+enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26, WaterRipple = 27, WaterFlow = 28, Spin = 29, GodRays = 30, Shine = 31, Clouds = 32, Vhs = 33, Iris = 34, Perspective = 35, ColorKey = 36, Fisheye = 37, Reflection = 38, Nitro = 39, Fire = 40, DepthParallax = 41, EdgeDetection = 42, Swing = 43, WaterCaustics = 44, Twirl = 45, Transform = 46, Xray = 47, Blend = 48 };
 
 constexpr double kBlurPxPerScale = 8.0;
 constexpr int kMaxBlurRadiusPx = 64;
@@ -2779,6 +2779,13 @@ struct ColorXf {
     bool identity = true;
 };
 /* M3.2u/v: non-affine per-pixel color stages applied after the affine matrix. */
+/* M3.48 stock blend texture slot: either a static effect texture (null = util/white) or a
+ * cross-layer composite reference "_rt_imageLayerComposite_<id>_a" (pre-rendered layer id). */
+struct BlendTexRef {
+    std::shared_ptr<Texture> tex;
+    long long composite_id = 0;
+    bool composite = false;
+};
 struct ColorPost {
     double vibrance = 0.0; /* M3.2u: selective saturation boost (-1..4) */
     double posterize = 0.0; /* M3.2v: quantize levels 2..16 (0 = off) */
@@ -3188,6 +3195,21 @@ struct LayerEffect {
     int xr_blend = 0;
     bool xr_opmask_combo = false;
     std::shared_ptr<Texture> xr_blendtex, xr_sprite, xr_opmask;
+    /* M3.48 stock blend (blend.vert/frag): BLENDMODE (default 2), TRANSFORMUV (0), TRANSFORMREPEAT
+     * (0 clip / 1 repeat / 2 clamp_uvs), WRITEALPHA (0; parsed but WRITEALPHA=1 path ignored),
+     * NUMBLENDTEXTURES (1..6), OPACITYMASK (0); multiply/multiply2..6 (0..1), alpha (g_AlphaMultiply,
+     * unused by the stock frag, parsed and ignored), blendoffset vec2 (0 0), blendangle (0, 0..6.28),
+     * blendscale (1, 0.01..2). Blend textures 1..6 from passes[].textures[1..6] (defaults
+     * util/white) and opacity mask textures[7]; each slot may reference
+     * "_rt_imageLayerComposite_<id>_a" (composite of the layer with object id <id>). */
+    int bl_mode = 2;
+    int bl_transform = 0, bl_repeat = 0, bl_num = 1;
+    bool bl_writealpha = false, bl_opmask = false;
+    double bl_multiply[6] = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
+    double bl_alpha = 1.0;
+    double bl_offset[2] = {0.0, 0.0}, bl_angle = 0.0, bl_scale = 1.0;
+    BlendTexRef bl_tex[6];
+    BlendTexRef bl_opmask_tex;
     /* M3.18 stock godrays (half-res downsample/cast/gaussian/combine rays pipeline) */
     bool rays_noise = true;
     double rays_threshold = 0.5, rays_noise_amount = 0.4, rays_noise_smooth = 0.2;
@@ -9834,6 +9856,12 @@ static int fb_effect_kind_token(const std::string &text) {
     if (l.find("twirl") != std::string::npos) return (int)EffectKind::Twirl;
     if (l.find("transform") != std::string::npos) return (int)EffectKind::Transform;
     if (l.find("xray") != std::string::npos) return (int)EffectKind::Xray;
+    /* M3.48 stock blend only (effects/blend/effect.json); blendgradient and other workshop
+     * shaders containing "blend" stay unsupported. */
+    if (l.find("effects/blend/") != std::string::npos ||
+        l.find("/blend/effect.json") != std::string::npos ||
+        l.compare(0, 17, "blend/effect.json") == 0)
+        return (int)EffectKind::Blend;
     return -1;
 }
 
@@ -13045,6 +13073,26 @@ static void fb_load_shader_uniforms(ShaderFx &fx, const Json *inst_passes, const
     }
 }
 
+/* M3.48: recognises a scene render-target reference "_rt_imageLayerComposite_<digits>_a"
+ * (also accepts the alternate "_b" suffix as the same layer's composite). */
+static bool fb_parse_blend_composite_ref(const std::string &ref, long long &out_id) {
+    const char prefix[] = "_rt_imageLayerComposite_";
+    const size_t plen = sizeof(prefix) - 1;
+    if (ref.size() <= plen + 2 || ref.compare(0, plen, prefix) != 0) return false;
+    size_t p = plen;
+    while (p < ref.size() && std::isdigit((unsigned char)ref[p])) p++;
+    if (p == plen || p + 2 != ref.size()) return false;
+    if (ref[p] != '_' || (ref[p + 1] != 'a' && ref[p + 1] != 'A' && ref[p + 1] != 'b' && ref[p + 1] != 'B'))
+        return false;
+    long long id = 0;
+    for (size_t i = plen; i < p; i++) {
+        if (id > 900000000000000000LL) return false;
+        id = id * 10 + (ref[i] - '0');
+    }
+    out_id = id;
+    return true;
+}
+
 static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &texcache, const std::string &label,
                                    Layer &L, std::vector<std::string> &unsupported, int &unsupported_n, Diag &diag) {
     if (!fx || fx->type != Json::Arr) return;
@@ -15359,6 +15407,112 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &tex
                     if (!maskRef.empty()) le.xr_opmask = xrload(maskRef);
                 }
             }
+            break;
+        }
+        case EffectKind::Blend: {
+            /* M3.48 stock blend (blend.vert/frag): BLENDMODE default 2, TRANSFORMUV default 0,
+             * TRANSFORMREPEAT default 0, WRITEALPHA default 0 (WRITEALPHA=1 ignored), NUMBLENDTEXTURES
+             * default 1 (1..6), OPACITYMASK default 0; multiply/multiply2..6 default 1, alpha
+             * (g_AlphaMultiply, unused by the stock frag) default 1, blendoffset "0 0", blendangle 0,
+             * blendscale 1. Textures: slot k=1..6 at passes[].textures[k] (default util/white), opacity
+             * mask at passes[].textures[7]; "_rt_imageLayerComposite_<id>_a" is stored as a composite
+             * reference instead of loading a texture. */
+            auto blnum = [&](std::initializer_list<const char *> keys, double fallback) {
+                for (const char *k : keys) {
+                    double v = 0.0;
+                    if (fb_passes_const_num(inst_passes, k, v)) return v;
+                    if (fb_passes_const_num(def_passes, k, v)) return v;
+                }
+                return fallback;
+            };
+            auto blvec = [&](std::initializer_list<const char *> keys, double *out, int n) {
+                for (const char *k : keys) {
+                    if (fb_passes_const_vec(inst_passes, k, out, n)) return true;
+                    if (fb_passes_const_vec(def_passes, k, out, n)) return true;
+                }
+                return false;
+            };
+            auto blcombo = [&](const char *name, double fallback) {
+                for (int sel = 0; sel < 2; sel++) {
+                    const Json *ps = sel == 0 ? inst_passes : def_passes;
+                    if (!ps || ps->type != Json::Arr) continue;
+                    for (int pi = (int)ps->a.size() - 1; pi >= 0; pi--) {
+                        const Json &p = ps->a[(size_t)pi];
+                        if (p.type != Json::Obj) continue;
+                        const Json *cb = p.get("combos");
+                        if (!cb || cb->type != Json::Obj) continue;
+                        const Json *cv = cb->get(name);
+                        if (!cv) continue;
+                        const Json *dv = fb_dyn_value(cv);
+                        double v = 0.0;
+                        if (dv && fb_json_num(dv, v)) return v;
+                        bool b = false;
+                        if (dv && fb_json_bool(dv, b)) return b ? 1.0 : 0.0;
+                    }
+                }
+                return fallback;
+            };
+            le.bl_mode = std::clamp((int)std::llround(blcombo("BLENDMODE", 2.0)), 0, 32);
+            le.bl_transform = blcombo("TRANSFORMUV", 0.0) != 0.0 ? 1 : 0;
+            le.bl_repeat = std::clamp((int)std::llround(blcombo("TRANSFORMREPEAT", 0.0)), 0, 2);
+            le.bl_writealpha = blcombo("WRITEALPHA", 0.0) != 0.0;
+            le.bl_num = std::clamp((int)std::llround(blcombo("NUMBLENDTEXTURES", 1.0)), 1, 6);
+            le.bl_opmask = blcombo("OPACITYMASK", 0.0) != 0.0;
+            le.bl_multiply[0] = std::clamp(
+                blnum({"multiply", "Multiply", "ui_editor_properties_blend_amount", "ui_editor_properties_multiply"}, 1.0),
+                0.0, 1.0);
+            for (int k = 1; k < 6; k++) {
+                const int d = k + 1;
+                char k1[24], k2[24], k3[48], k4[48];
+                snprintf(k1, sizeof(k1), "multiply%d", d);
+                snprintf(k2, sizeof(k2), "Multiply%d", d);
+                snprintf(k3, sizeof(k3), "ui_editor_properties_blend_amount_%d", d);
+                snprintf(k4, sizeof(k4), "ui_editor_properties_multiply%d", d);
+                le.bl_multiply[k] = std::clamp(blnum({k1, k2, k3, k4}, 1.0), 0.0, 1.0);
+            }
+            le.bl_alpha =
+                std::clamp(blnum({"alpha", "Alpha", "ui_editor_properties_alpha"}, 1.0), 0.0, 1.0);
+            {
+                double off[2] = {0.0, 0.0};
+                blvec({"blendoffset", "BlendOffset", "ui_editor_properties_offset", "ui_editor_properties_blend_offset"},
+                      off, 2);
+                le.bl_offset[0] = std::isfinite(off[0]) ? off[0] : 0.0;
+                le.bl_offset[1] = std::isfinite(off[1]) ? off[1] : 0.0;
+            }
+            le.bl_angle =
+                std::clamp(blnum({"blendangle", "BlendAngle", "ui_editor_properties_angle"}, 0.0), 0.0, 6.283185307179586);
+            le.bl_scale =
+                std::clamp(blnum({"blendscale", "BlendScale", "ui_editor_properties_scale"}, 1.0), 0.01, 2.0);
+            auto blpass_tex = [&](int idx) -> std::string {
+                for (int sel = 0; sel < 2; sel++) {
+                    const Json *ps = sel == 0 ? inst_passes : def_passes;
+                    if (!ps || ps->type != Json::Arr) continue;
+                    for (int pi = (int)ps->a.size() - 1; pi >= 0; pi--) {
+                        const Json &p = ps->a[(size_t)pi];
+                        if (p.type != Json::Obj) continue;
+                        const Json *ts = p.get("textures");
+                        if (!ts || ts->type != Json::Arr || idx >= (int)ts->a.size()) continue;
+                        std::string ref;
+                        if (fb_json_str(&ts->a[(size_t)idx], ref) && !ref.empty() && ref != "null") return ref;
+                    }
+                }
+                return std::string();
+            };
+            auto blload = [&](int idx, BlendTexRef &dst) {
+                const std::string ref = blpass_tex(idx);
+                if (ref.empty()) return;
+                long long rid = 0;
+                if (fb_parse_blend_composite_ref(ref, rid)) {
+                    dst.composite = true;
+                    dst.composite_id = rid;
+                    return;
+                }
+                std::string terr;
+                auto tex = fb_load_texture(texcache, ref, file, terr);
+                if (tex && tex->valid_image(0)) dst.tex = tex;
+            };
+            for (int k = 0; k < le.bl_num && k < 6; k++) blload(k + 1, le.bl_tex[k]);
+            if (le.bl_opmask) blload(7, le.bl_opmask_tex);
             break;
         }
         case EffectKind::CustomShader: {
@@ -19325,6 +19479,144 @@ static void fb_xr_sample(const Texture *t, double u, double v, double &r, double
     if (!rgba || w <= 0 || h <= 0) return;
     fb_texel_raw(rgba, w, h, t->nearest, true, u, v, r, g, b, a);
 }
+/* M3.48 stock blend (blend.frag): sample one blend texture slot. Static textures are sampled
+ * raw RGBA wrap-linear (fb_texel_raw, missing -> white 1,1,1,1 like the stock util/white default);
+ * composite references sample the pre-rendered full-res premultiplied layer buffer bilinearly and
+ * decode straight rgb = rgb/a (0 when a == 0, matching the GPU composite target decode). */
+static void fb_blend_sample_cpu(const BlendTexRef &slot, const std::map<long long, std::vector<float>> &refs,
+                                int ow, int oh, double u, double v, bool clamp_uv,
+                                double &r, double &g, double &b, double &a) {
+    if (slot.composite) {
+        auto it = refs.find(slot.composite_id);
+        if (it == refs.end() || it->second.size() < (size_t)ow * (size_t)oh * 4) {
+            r = g = b = a = 0.0;
+            return;
+        }
+        const std::vector<float> &buf = it->second;
+        const double fx = u * ow - 0.5, fy = v * oh - 0.5;
+        const double flx = std::floor(fx), fly = std::floor(fy);
+        const double wx = fx - flx, wy = fy - fly;
+        int ix0 = (int)flx, iy0 = (int)fly, ix1 = ix0 + 1, iy1 = iy0 + 1;
+        if (clamp_uv) {
+            ix0 = std::clamp(ix0, 0, ow - 1);
+            ix1 = std::clamp(ix1, 0, ow - 1);
+            iy0 = std::clamp(iy0, 0, oh - 1);
+            iy1 = std::clamp(iy1, 0, oh - 1);
+        } else {
+            ix0 = ((ix0 % ow) + ow) % ow;
+            ix1 = ((ix1 % ow) + ow) % ow;
+            iy0 = ((iy0 % oh) + oh) % oh;
+            iy1 = ((iy1 % oh) + oh) % oh;
+        }
+        const float *p00 = &buf[((size_t)iy0 * (size_t)ow + (size_t)ix0) * 4];
+        const float *p10 = &buf[((size_t)iy0 * (size_t)ow + (size_t)ix1) * 4];
+        const float *p01 = &buf[((size_t)iy1 * (size_t)ow + (size_t)ix0) * 4];
+        const float *p11 = &buf[((size_t)iy1 * (size_t)ow + (size_t)ix1) * 4];
+        const double w00 = (1.0 - wx) * (1.0 - wy), w10 = wx * (1.0 - wy);
+        const double w01 = (1.0 - wx) * wy, w11 = wx * wy;
+        double pr = p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11;
+        double pg = p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11;
+        double pb = p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11;
+        double pa = p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11;
+        a = std::clamp(pa, 0.0, 1.0);
+        if (pa > 1e-6) {
+            r = std::clamp(pr / pa, 0.0, 1.0);
+            g = std::clamp(pg / pa, 0.0, 1.0);
+            b = std::clamp(pb / pa, 0.0, 1.0);
+        } else {
+            r = g = b = 0.0;
+        }
+        return;
+    }
+    if (!slot.tex) {
+        r = g = b = a = 1.0;
+        return;
+    }
+    const Texture *t = slot.tex.get();
+    const int w = t->image_w(0), h = t->image_h(0);
+    const uint8_t *rgba = t->image_rgba(0);
+    if (!rgba || w <= 0 || h <= 0) {
+        r = g = b = a = 1.0;
+        return;
+    }
+    fb_texel_raw(rgba, w, h, t->nearest, true, u, v, r, g, b, a);
+}
+/* M3.48: apply one stock blend effect stage to the straight layer albedo (ar,ag,ab); alpha is
+ * unchanged (WRITEALPHA=0 default path). Stock vert/frag: TRANSFORMUV=1 transforms only texture1's
+ * uv (v_TexCoord.zw = uv*Tex1.ratio; identity ratios for unpadded textures):
+ *   uvc -= ((blendoffset/1 - (T0.zw - T1.zw)*0.5) / T0.zw); uvc -= 0.5; rotate(angle);
+ *   uvc *= scaleA / blendscale; uvc += 0.5;  scaleA = T0.zw / T1.zw;
+ * T0 = layer quad screen pixel size (L.w*cover, L.h*cover) and T1 = slot 0 texture pixel size
+ * (composite buffers are output-sized). TRANSFORMREPEAT: 0 clip (GetUVBlend step mask + sample),
+ * 1 frac repeat, 2 clamp uv. Textures 2..6 sample frac(uv) = uv (no transform). OPACITYMASK
+ * multiplies every stage's blend amount by tex7(uv).r. Each slot: blendAlpha = uvBlend*mask*multiplyK
+ * *texA; albedo = clamp(ApplyBlending(BLENDMODE, albedo, blendColors.rgb, blendAlpha), 0, 1). */
+static void fb_blend_straight_cpu(const LayerEffect &ef, const std::map<long long, std::vector<float>> &refs,
+                                  double u, double v, double cover, double lw, double lh, int ow, int oh,
+                                  double &ar, double &ag, double &ab) {
+    if (ef.bl_num <= 0) return;
+    double blu = u, blv = v;
+    double mask = 1.0;
+    bool wrap1 = false;
+    if (ef.bl_transform) {
+        const BlendTexRef &t0 = ef.bl_tex[0];
+        double t1w = 1.0, t1h = 1.0;
+        if (t0.composite) {
+            t1w = (double)ow;
+            t1h = (double)oh;
+        } else if (t0.tex) {
+            const int iw = t0.tex->image_w(0), ih = t0.tex->image_h(0);
+            if (iw > 0 && ih > 0) {
+                t1w = (double)iw;
+                t1h = (double)ih;
+            }
+        }
+        const double t0w = std::max(lw * cover, 1e-9), t0h = std::max(lh * cover, 1e-9);
+        blu -= (ef.bl_offset[0] - (t0w - t1w) * 0.5) / t0w;
+        blv -= (ef.bl_offset[1] - (t0h - t1h) * 0.5) / t0h;
+        blu -= 0.5;
+        blv -= 0.5;
+        const double ca = std::cos(ef.bl_angle), sa = std::sin(ef.bl_angle);
+        const double rx = blu * ca - blv * sa, ry = blu * sa + blv * ca;
+        const double sc = std::max(ef.bl_scale, 1e-6);
+        const double sax = t0w / std::max(t1w, 1e-9), say = t0h / std::max(t1h, 1e-9);
+        blu = rx * sax / sc + 0.5;
+        blv = ry * say / sc + 0.5;
+        if (ef.bl_repeat == 1) {
+            blu -= std::floor(blu);
+            blv -= std::floor(blv);
+            wrap1 = true;
+        } else if (ef.bl_repeat == 0) {
+            if (!(blu >= 0.0 && blu <= 1.0 && blv >= 0.0 && blv <= 1.0)) mask = 0.0;
+        } else {
+            blu = std::clamp(blu, 0.0, 1.0);
+            blv = std::clamp(blv, 0.0, 1.0);
+        }
+    }
+    double opacity = 1.0;
+    if (ef.bl_opmask) {
+        double omr, omg, omb, oma;
+        fb_blend_sample_cpu(ef.bl_opmask_tex, refs, ow, oh, u, v, false, omr, omg, omb, oma);
+        opacity = omr;
+    }
+    const double bb = mask * opacity;
+    for (int k = 0; k < ef.bl_num && k < 6; k++) {
+        const double su = (k == 0) ? blu : (u - std::floor(u));
+        const double sv = (k == 0) ? blv : (v - std::floor(v));
+        const bool clampuv = (k == 0) ? !wrap1 : false;
+        double tr, tg, tb, ta;
+        fb_blend_sample_cpu(ef.bl_tex[k], refs, ow, oh, su, sv, clampuv, tr, tg, tb, ta);
+        const double ba = std::clamp(bb * ef.bl_multiply[k] * ta, 0.0, 1.0);
+        if (ba <= 0.0) continue;
+        const double A[3] = {ar, ag, ab};
+        const double B[3] = {tr, tg, tb};
+        double out[3];
+        fb_apply_blending3(ef.bl_mode, A, B, ba, out);
+        ar = std::clamp(out[0], 0.0, 1.0);
+        ag = std::clamp(out[1], 0.0, 1.0);
+        ab = std::clamp(out[2], 0.0, 1.0);
+    }
+}
 static inline void fb_xf_apply_d(double &r, double &g, double &b, const ColorXf &xf, const ColorPost &post,
                                  double u = -1.0, double v = -1.0) {
     double rr = r, gg = g, bb = b;
@@ -20392,6 +20684,8 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
             cp.xr_opmask_tex = ef.xr_opmask.get();
             break;
         }
+        case EffectKind::Blend:
+            break;
         case EffectKind::GodRays:
         case EffectKind::Shine: {
             RaysLook rl;
@@ -21134,9 +21428,12 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
     fb_build_eval(sc);
     fb_cursor_events(sc, sc.anim_time);
     const std::vector<Layer> &layers_now = sc.animated ? sc.eval_layers : sc.layers;
+    /* M3.48: pre-rendered full-res premultiplied buffers of layers referenced by blend effects
+     * ("_rt_imageLayerComposite_<id>_a"), keyed by the referenced layer's object id. */
+    std::map<long long, std::vector<float>> blend_refs;
 
     /* Rasterizes one layer (quad, sprite frame, tint/alpha, scroll) over dst_canvas. */
-    auto raster_layer = [&](const Layer &L, float *dst_canvas, const LayerLook &look) {
+    auto raster_layer = [&](const Layer &L, float *dst_canvas, const LayerLook &look, bool allow_blend = true) {
         /* Cursor parallax: shift the composed world translation for layers with a non-zero
          * parallaxDepth; layers without it (0, 0) never move. */
         double off_x = 0.0, off_y = 0.0;
@@ -21199,6 +21496,13 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
         const uint8_t *trgba = solid ? nullptr : tex->image_rgba(img_idx);
         if (!solid && (!trgba || tw <= 0 || th <= 0)) return;
         const bool nearest = solid ? true : tex->nearest;
+        /* M3.48: collect blend effects once per layer (empty for layers without blend, so no
+         * per-pixel overhead on existing fixtures). */
+        std::vector<const LayerEffect *> blend_fx;
+        if (allow_blend) {
+            for (const LayerEffect &ef : L.effects)
+                if (ef.kind == EffectKind::Blend && ef.bl_num > 0) blend_fx.push_back(&ef);
+        }
         const double br = std::clamp(L.brightness, 0.0, 1.0);
         const double cr = std::clamp(L.cr * br * look.tint_r, 0.0, 1.0);
         const double cg = std::clamp(L.cg * br * look.tint_g, 0.0, 1.0);
@@ -21217,9 +21521,15 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                 if (u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0) continue;
                 double sr, sg, sb, sa;
                 if (solid) {
-                    sr = cr * la;
-                    sg = cg * la;
-                    sb = cb * la;
+                    /* M3.48: solid layers present a white albedo premultiplied sample to the PS
+                     * (tex0 = white, tint in the vertex colour), so blend effects run on straight
+                     * (1,1,1) before the solid colour multiply; no blend keeps the exact old path. */
+                    double brr = 1.0, brg = 1.0, brb = 1.0;
+                    for (const LayerEffect *bep : blend_fx)
+                        fb_blend_straight_cpu(*bep, blend_refs, u, v, cover, L.w, L.h, ow, oh, brr, brg, brb);
+                    sr = brr * cr * la;
+                    sg = brg * cg * la;
+                    sb = brb * cb * la;
                     sa = la;
                     fb_xf_premul(look.xf, look.post, sr, sg, sb, sa, u, v);
                 } else {
@@ -21992,6 +22302,20 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                         pg = std::clamp(xrout[1], 0.0, 1.0) * pa;
                         pb = std::clamp(xrout[2], 0.0, 1.0) * pa;
                     }
+                    if (!blend_fx.empty()) {
+                        /* M3.48 stock blend: runs on the straight layer albedo after xray and
+                         * before the tint/alpha multiply (GPU mirrors this order). Multiple blend
+                         * effects on one layer apply sequentially in list order. */
+                        for (const LayerEffect *bep : blend_fx) {
+                            double brr = pa > 1e-6 ? pr / pa : 0.0;
+                            double brg = pa > 1e-6 ? pg / pa : 0.0;
+                            double brb = pa > 1e-6 ? pb / pa : 0.0;
+                            fb_blend_straight_cpu(*bep, blend_refs, u, v, cover, L.w, L.h, ow, oh, brr, brg, brb);
+                            pr = brr * pa;
+                            pg = brg * pa;
+                            pb = brb * pa;
+                        }
+                    }
                     sr = pr * cr * la;
                     sg = pg * cg * la;
                     sb = pb * cb * la;
@@ -22345,6 +22669,46 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
             }
         }
     };
+    /* M3.48: pre-render every layer referenced by a blend composite slot alone onto a
+     * transparent full-res premultiplied scratch (Image/Solid layers only, no blend recursion:
+     * referenced layers render with their blend effects disabled). The blend layer samples this
+     * buffer at its own quad uv (exact when referenced and blend layers share the screen/quad
+     * frame, e.g. fullscreen compositor layers; otherwise a documented uv approximation). */
+    {
+        std::vector<long long> ref_ids;
+        for (const Layer &L : layers_now) {
+            if (L.skip || L.w <= 0 || L.h <= 0) continue;
+            for (const LayerEffect &ef : L.effects) {
+                if (ef.kind != EffectKind::Blend) continue;
+                for (int k = 0; k < ef.bl_num && k < 6; k++) {
+                    const BlendTexRef &bt = ef.bl_tex[k];
+                    if (bt.composite &&
+                        std::find(ref_ids.begin(), ref_ids.end(), bt.composite_id) == ref_ids.end())
+                        ref_ids.push_back(bt.composite_id);
+                }
+                if (ef.bl_opmask && ef.bl_opmask_tex.composite &&
+                    std::find(ref_ids.begin(), ref_ids.end(), ef.bl_opmask_tex.composite_id) == ref_ids.end())
+                    ref_ids.push_back(ef.bl_opmask_tex.composite_id);
+            }
+        }
+        for (long long rid : ref_ids) {
+            const Layer *RL = nullptr;
+            for (const Layer &L : layers_now) {
+                if (L.has_id && L.id == rid) {
+                    RL = &L;
+                    break;
+                }
+            }
+            if (!RL || RL->skip || RL->placeholder || RL->w <= 0 || RL->h <= 0) continue;
+            if (RL->rt_snapshot) continue;
+            if (RL->kind != LayerKind::Image && RL->kind != LayerKind::Solid) continue;
+            std::vector<float> buf(npix * 4, 0.0f);
+            LayerLook refLook;
+            fb_layer_look(sc, *RL, sc.anim_time, refLook);
+            raster_layer(*RL, buf.data(), refLook, false);
+            blend_refs.emplace(rid, std::move(buf));
+        }
+    }
     for (const Layer &L : layers_now) {
         if (L.kind == LayerKind::Image && L.tex && L.tex->is_video) fb_video_tex_update(*L.tex, sc.anim_time);
         if (L.skip) continue;
@@ -28624,6 +28988,52 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -474;
             }
         }
+        /* M3.48 stock blend (blend.vert/frag PerformBlend + ApplyBlending): static effect
+         * textures and "_rt_imageLayerComposite_<id>_a" composite references (referenced layer
+         * pre-rendered alone at output size; blend layer samples it at its quad uv). Fixture
+         * we-blend: 64x36 clear 0.1 0.2 0.3 (R26 G51 B77); layer 10 fullscreen image alpha mask
+         * (top-left 8x8 transparent) color 0.6 0.3 0.8; layer 11 fullscreen comb image same mask
+         * with blend effect composite ref id 10, BLENDMODE=30 (Tint), multiply 1; layer 12 24x24
+         * block at world (40,18) (screen x28..52,y6..30) with blend static texture blendtex.tex,
+         * BLENDMODE=0 (normal), multiply 0.5. Expected values derived with calc_blend.js (independent
+         * node oracle of the stock formulas + clamp-bilinear sampling): clear bg (2,2) R26 G51 B77;
+         * composite ref (58,18) R153 G77 B204; static blend (34,18) R70 G145 B118 and (44,10)
+         * R165 G61 B119. */
+        {
+            FbScene *bls = nullptr;
+            const char *dir = "tests/fixtures/we-blend";
+            char diag[4096];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &bls, diag, sizeof(diag)) == 0 && bls) {
+                if (strstr(diag, "unsupported") != nullptr || strstr(diag, "ignored") != nullptr ||
+                    fb_win_scene_is_animated(bls)) {
+                    fb_win_scene_close(bls);
+                    return -478;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                    return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                           std::abs(at(x, y, 0) - B) <= tol;
+                };
+                if (fb_win_scene_compose(bls, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(bls);
+                    return -479;
+                }
+                if (!near3(2, 2, 26, 51, 77, 5) || !near3(58, 18, 153, 77, 204, 8)) {
+                    fb_win_scene_close(bls);
+                    return -480;
+                }
+                if (!near3(34, 18, 70, 145, 118, 8) || !near3(44, 10, 165, 61, 119, 8)) {
+                    fb_win_scene_close(bls);
+                    return -481;
+                }
+                fb_win_scene_close(bls);
+            } else {
+                return -478;
+            }
+        }
         return 0;
     }
     return 0;
@@ -28635,6 +29045,13 @@ extern "C" int32_t fb_win_scene_selftest(void) {
  * Textures are uploaded premultiplied so linear/point sampling matches the CPU's
  * premultiplied bilinear weights; the PS multiplies by the premultiplied tint
  * (color * alpha) and blends with ONE / INV_SRC_ALPHA (Add) into the caller's RTV. */
+/* M3.48 stock blend GPU limits: up to 4 active blend effects per layer, 6 blend textures +
+ * 1 opacity mask each, bound at texture registers t33..t60 (sampled with the shared wrap-linear
+ * smp15); cbuffer b1 gains 4 float4 rows per stage (16 rows = 64 floats). */
+constexpr int kMaxBlendStages = 4;
+constexpr int kBlendTexBase = 33;
+constexpr int kBlendTexPerStage = 7;
+constexpr int kBlendTexCount = kMaxBlendStages * kBlendTexPerStage;
 struct FbGpu {
     ID3D11Device *device = nullptr;
     ID3D11DeviceContext *context = nullptr;
@@ -28683,6 +29100,17 @@ struct FbGpu {
     ID3D11ShaderResourceView *white_srv = nullptr;
     ID3D11Buffer *vb = nullptr;
     UINT vb_verts = 0;
+    /* M3.48: transparent fallback SRV for missing composite references (samples as 0,0,0,0). */
+    ID3D11ShaderResourceView *zero_srv = nullptr;
+    /* M3.48: per-referenced-layer composite targets for blend effects (full output size, RGBA8,
+     * premultiplied; recreated when the output size changes). */
+    struct BlendSrc {
+        ID3D11Texture2D *tex = nullptr;
+        ID3D11RenderTargetView *rtv = nullptr;
+        ID3D11ShaderResourceView *srv = nullptr;
+        int w = 0, h = 0;
+    };
+    std::map<long long, BlendSrc> blend_srcs;
     std::map<std::pair<const Texture *, int>, ID3D11ShaderResourceView *> srvs;
     std::map<std::pair<const Texture *, int>, ID3D11Texture2D *> srv_tex; /* M3.4d video textures */
     std::map<const Texture *, uint64_t> video_uploaded;                  /* last uploaded frame id */
@@ -28703,7 +29131,7 @@ const char kFbGpuVS[] =
     "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.pos, 0.0, 1.0); o.uv = i.uv; o.col = i.col; return o; }\n";
 
 const char kFbGpuPS[] =
-    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; float4 rrow0; float4 rrow1; float4 rrow2; float4 wflow0; float4 wflow1; float4 wflow2; float4 spin0; float4 spin1; float4 spin2; float4 crow0; float4 crow1; float4 crow2; float4 crow3; float4 crow4; float4 crow5; float4 crow6; float4 crow7; float4 crow8; float4 crow9; float4 vhs0; float4 vhs1; float4 vhs2; float4 vhs3; float4 irow0; float4 irow1; float4 pxrow0; float4 pxrow1; float4 pxrow2; float4 ckrow0; float4 ckrow1; float4 ckrow2; float4 fsrow0; float4 fsrow1; float4 rfrow0; float4 rfrow1; float4 rfrow2; float4 rfrow3; float4 rfrow4; float4 nrow0; float4 nrow1; float4 nrow2; float4 nrow3; float4 nrow4; float4 nrow5; float4 frrow0; float4 frrow1; float4 frrow2; float4 frrow3; float4 frrow4; float4 dpr0; float4 dpr1; float4 dpr2; float4 erow0; float4 erow1; float4 erow2; float4 erow3; float4 swrow0; float4 swrow1; float4 swrow2; float4 swrow3; float4 wcrow0; float4 wcrow1; float4 wcrow2; float4 wcrow3; float4 wcrow4; float4 wcp0; float4 wcp1; float4 wcp2; float4 twrow0; float4 twrow1; float4 twrow2; float4 twrow3; float4 tfrow0; float4 tfrow1; float4 xrrow0; float4 xrrow1; float4 xrrow2; };\n"
+    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; float4 rrow0; float4 rrow1; float4 rrow2; float4 wflow0; float4 wflow1; float4 wflow2; float4 spin0; float4 spin1; float4 spin2; float4 crow0; float4 crow1; float4 crow2; float4 crow3; float4 crow4; float4 crow5; float4 crow6; float4 crow7; float4 crow8; float4 crow9; float4 vhs0; float4 vhs1; float4 vhs2; float4 vhs3; float4 irow0; float4 irow1; float4 pxrow0; float4 pxrow1; float4 pxrow2; float4 ckrow0; float4 ckrow1; float4 ckrow2; float4 fsrow0; float4 fsrow1; float4 rfrow0; float4 rfrow1; float4 rfrow2; float4 rfrow3; float4 rfrow4; float4 nrow0; float4 nrow1; float4 nrow2; float4 nrow3; float4 nrow4; float4 nrow5; float4 frrow0; float4 frrow1; float4 frrow2; float4 frrow3; float4 frrow4; float4 dpr0; float4 dpr1; float4 dpr2; float4 erow0; float4 erow1; float4 erow2; float4 erow3; float4 swrow0; float4 swrow1; float4 swrow2; float4 swrow3; float4 wcrow0; float4 wcrow1; float4 wcrow2; float4 wcrow3; float4 wcrow4; float4 wcp0; float4 wcp1; float4 wcp2; float4 twrow0; float4 twrow1; float4 twrow2; float4 twrow3; float4 tfrow0; float4 tfrow1; float4 xrrow0; float4 xrrow1; float4 xrrow2;__FB_BLEND_ROWS__ };\n"
     "Texture2D tex0 : register(t0);\n"
     "Texture2D tex1 : register(t1);\n"
     "Texture2D tex2 : register(t2);\n"
@@ -28737,6 +29165,7 @@ const char kFbGpuPS[] =
     "Texture2D tex30 : register(t30);\n"
     "Texture2D tex31 : register(t31);\n"
     "Texture2D tex32 : register(t32);\n"
+    "__FB_BLEND_TEX__"
     "SamplerState smp0 : register(s0);\n"
     "SamplerState smp1 : register(s1);\n"
     "SamplerState smp2 : register(s2);\n"
@@ -29274,6 +29703,7 @@ const char kFbGpuPS[] =
     "        float3 xrout = saturate(fb_ab((int)(xrrow2.y + 0.5), saturate(xralb), saturate(xrmask.rgb), xrblend));\n"
     "        fbase = float4(xrout * fbase.a, fbase.a);\n"
     "    }\n"
+    "__FB_BLEND_CODE__"
     "    float4 o = fbase * i.col;\n"
     "    float3 rgb = o.a > 1e-6 ? o.rgb / o.a : float3(0.0, 0.0, 0.0);\n"
     "    rgb = float3(dot(row0, float4(rgb, 1.0)), dot(row1, float4(rgb, 1.0)), dot(row2, float4(rgb, 1.0)));\n"
@@ -29785,6 +30215,140 @@ const char kFbGpuBlendPS[] =
     "    return float4(outc * oa, oa);\n"
     "}\n";
 
+/* M3.48 stock blend HLSL fragments injected into kFbGpuPS at prepare time: cbuffer rows
+ * (4 per stage: r0=(num,mode,mul0,mul1), r1=(mul2..mul5), r2=(flags,subx,suby,angle),
+ * r3=(scale,scaleAx,scaleAy,0); flags bit0 TRANSFORMUV, bits1-2 TRANSFORMREPEAT, bit3 OPACITYMASK,
+ * bits4-9 composite slot 0..5, bit11 composite opacity mask), texture declarations t33..t60 and
+ * the per-stage blend block (applied to fbase before the tint multiply, matching the CPU order).
+ * WRITEALPHA=1 is ignored (default WRITEALPHA=0 path only). */
+static std::string fb_ps_subst(std::string src, const char *marker, const std::string &rep) {
+    const size_t p = src.find(marker);
+    if (p != std::string::npos) src.replace(p, strlen(marker), rep);
+    return src;
+}
+static std::string fb_gpu_blend_rows_decl() {
+    std::string s;
+    for (int st = 0; st < kMaxBlendStages; st++)
+        for (int r = 0; r < 4; r++)
+            s += " float4 bl" + std::to_string(st) + "r" + std::to_string(r) + ";";
+    return s;
+}
+static std::string fb_gpu_blend_tex_decl() {
+    std::string s;
+    for (int i = 0; i < kBlendTexCount; i++) {
+        const int reg = kBlendTexBase + i;
+        s += "Texture2D tex" + std::to_string(reg) + " : register(t" + std::to_string(reg) + ");\n";
+    }
+    return s;
+}
+static std::string fb_gpu_blend_code() {
+    std::string s;
+    s += "    [loop] for (int fbl_s = 0; fbl_s < " + std::to_string(kMaxBlendStages) + "; fbl_s++) {\n";
+    s += "        float4 fbl_r0 = float4(0.0, 0.0, 0.0, 0.0);\n";
+    s += "        float4 fbl_r1 = fbl_r0, fbl_r2 = fbl_r0, fbl_r3 = fbl_r0;\n";
+    for (int st = 0; st < kMaxBlendStages; st++) {
+        const std::string p = "bl" + std::to_string(st) + "r";
+        s += (st == 0 ? "        if (fbl_s == 0) { " : "        else if (fbl_s == " + std::to_string(st) + ") { ");
+        s += "fbl_r0 = " + p + "0; fbl_r1 = " + p + "1; fbl_r2 = " + p + "2; fbl_r3 = " + p + "3; }\n";
+    }
+    s += "        if (fbl_r0.x > 0.5) {\n";
+    s += "            int fbl_n = (int)(fbl_r0.x + 0.5);\n";
+    s += "            int fbl_m = (int)(fbl_r0.y + 0.5);\n";
+    s += "            int fbl_fl = (int)(fbl_r2.x + 0.5);\n";
+    s += "            float2 fbl_uv = i.uv; float fbl_mk = 1.0;\n";
+    s += "            if ((fbl_fl & 1) != 0) {\n";
+    s += "                fbl_uv -= fbl_r2.yz; fbl_uv -= 0.5;\n";
+    s += "                float fbl_ca = cos(fbl_r2.w), fbl_sa = sin(fbl_r2.w);\n";
+    s += "                fbl_uv = float2(fbl_uv.x * fbl_ca - fbl_uv.y * fbl_sa, fbl_uv.x * fbl_sa + fbl_uv.y * fbl_ca);\n";
+    s += "                fbl_uv *= fbl_r3.yz / max(fbl_r3.x, 1e-6);\n";
+    s += "                fbl_uv += 0.5;\n";
+    s += "                int fbl_rp = (fbl_fl >> 1) & 3;\n";
+    s += "                if (fbl_rp == 1) fbl_uv = frac(fbl_uv);\n";
+    s += "                else if (fbl_rp == 0) { if (!(fbl_uv.x >= 0.0 && fbl_uv.x <= 1.0 && fbl_uv.y >= 0.0 && fbl_uv.y <= 1.0)) fbl_mk = 0.0; }\n";
+    s += "                else fbl_uv = saturate(fbl_uv);\n";
+    s += "            }\n";
+    s += "            float fbl_op = 1.0;\n";
+    s += "            if ((fbl_fl & 8) != 0) {\n";
+    s += "                float4 fbl_om = float4(1.0, 1.0, 1.0, 1.0);\n";
+    s += "                int fbl_oi = fbl_s * 7 + 6;\n";
+    for (int st = 0; st < kMaxBlendStages; st++) {
+        const std::string tx = "tex" + std::to_string(kBlendTexBase + st * kBlendTexPerStage + 6);
+        s += (st == 0 ? "                if (fbl_oi == 6) fbl_om = " : "                else if (fbl_oi == " + std::to_string(6 + st * 7) + ") fbl_om = ");
+        s += tx + ".Sample(smp15, i.uv);\n";
+    }
+    s += "                if ((fbl_fl & 2048) != 0) fbl_om.rgb = fbl_om.a > 1e-6 ? fbl_om.rgb / fbl_om.a : float3(0.0, 0.0, 0.0);\n";
+    s += "                fbl_op = saturate(fbl_om.r);\n";
+    s += "            }\n";
+    s += "            float3 fbl_a = fbase.a > 1e-6 ? fbase.rgb / fbase.a : float3(0.0, 0.0, 0.0);\n";
+    s += "            float fbl_b = fbl_mk * fbl_op;\n";
+    s += "            [loop] for (int fbl_k = 0; fbl_k < fbl_n; fbl_k++) {\n";
+    s += "                float2 fbl_kuv = (fbl_k == 0) ? fbl_uv : frac(i.uv);\n";
+    s += "                float4 fbl_c = float4(1.0, 1.0, 1.0, 1.0);\n";
+    s += "                int fbl_si = fbl_s * 7 + fbl_k;\n";
+    bool first = true;
+    for (int st = 0; st < kMaxBlendStages; st++) {
+        for (int k = 0; k < 6; k++) {
+            const int idx = st * 7 + k;
+            const std::string tx = "tex" + std::to_string(kBlendTexBase + idx);
+            s += (first ? "                if (fbl_si == " : "                else if (fbl_si == ") + std::to_string(idx) + ") fbl_c = ";
+            s += tx + ".Sample(smp15, fbl_kuv);\n";
+            first = false;
+        }
+    }
+    s += "                if (((fbl_fl >> (4 + fbl_k)) & 1) != 0) fbl_c.rgb = fbl_c.a > 1e-6 ? fbl_c.rgb / fbl_c.a : float3(0.0, 0.0, 0.0);\n";
+    s += "                fbl_c.rgb = saturate(fbl_c.rgb); fbl_c.a = saturate(fbl_c.a);\n";
+    s += "                float fbl_mul = fbl_k == 0 ? fbl_r0.z : (fbl_k == 1 ? fbl_r0.w : (fbl_k == 2 ? fbl_r1.x : (fbl_k == 3 ? fbl_r1.y : (fbl_k == 4 ? fbl_r1.z : fbl_r1.w))));\n";
+    s += "                fbl_a = saturate(fb_ab(fbl_m, saturate(fbl_a), fbl_c.rgb, fbl_b * fbl_mul * fbl_c.a));\n";
+    s += "            }\n";
+    s += "            fbase = float4(fbl_a * fbase.a, fbase.a);\n";
+    s += "        }\n";
+    s += "    }\n";
+    return s;
+}
+
+static void fb_gpu_blend_src_release(FbGpu::BlendSrc &bs) {
+    if (bs.srv) bs.srv->Release();
+    if (bs.rtv) bs.rtv->Release();
+    if (bs.tex) bs.tex->Release();
+    bs = FbGpu::BlendSrc();
+}
+/* M3.48: lazily creates (or resizes) the full-output composite target for referenced layer id. */
+static FbGpu::BlendSrc *fb_gpu_blend_src_ensure(FbGpu *g, long long id, int w, int h) {
+    if (!g || !g->device || w <= 0 || h <= 0) return nullptr;
+    FbGpu::BlendSrc &bs = g->blend_srcs[id];
+    if (bs.tex && bs.rtv && bs.srv && bs.w == w && bs.h == h) return &bs;
+    fb_gpu_blend_src_release(bs);
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = (UINT)w;
+    td.Height = (UINT)h;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    HRESULT hr = g->device->CreateTexture2D(&td, nullptr, &bs.tex);
+    if (FAILED(hr) || !bs.tex) {
+        bs = FbGpu::BlendSrc();
+        return nullptr;
+    }
+    hr = g->device->CreateRenderTargetView(bs.tex, nullptr, &bs.rtv);
+    if (FAILED(hr) || !bs.rtv) {
+        bs.tex->Release();
+        bs = FbGpu::BlendSrc();
+        return nullptr;
+    }
+    hr = g->device->CreateShaderResourceView(bs.tex, nullptr, &bs.srv);
+    if (FAILED(hr) || !bs.srv) {
+        bs.rtv->Release();
+        bs.tex->Release();
+        bs = FbGpu::BlendSrc();
+        return nullptr;
+    }
+    bs.w = w;
+    bs.h = h;
+    return &bs;
+}
 static void fb_gpu_blur_release(FbGpu *g) {
     if (!g) return;
     if (g->blur_srv_a) g->blur_srv_a->Release();
@@ -29819,6 +30383,10 @@ static void fb_gpu_destroy(FbGpu *g) {
     if (!g) return;
     fb_gpu_blur_release(g);
     fb_gpu_rays_release(g);
+    for (auto &kv : g->blend_srcs) fb_gpu_blend_src_release(kv.second);
+    g->blend_srcs.clear();
+    if (g->zero_srv) g->zero_srv->Release();
+    g->zero_srv = nullptr;
     if (g->rt_snap_srv) g->rt_snap_srv->Release();
     if (g->rt_snap) g->rt_snap->Release();
     g->rt_snap_srv = nullptr;
@@ -30151,13 +30719,41 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
             errb->Release();
             errb = nullptr;
         }
-        hr = D3DCompile(kFbGpuPS, sizeof(kFbGpuPS) - 1, "fb_scene_ps", nullptr, nullptr, "main", "ps_4_0", 0, 0,
-                        &psb, &errb);
-        if (FAILED(hr) || !psb) {
-            const char *msg = errb ? reinterpret_cast<const char *>(errb->GetBufferPointer()) : "unknown error";
-            d.add("pixel shader compile failed (0x%08lx): %.300s", (unsigned long)hr, msg);
+        /* M3.48: cache the compiled main PS bytecode across FbGpu instances. The GPU selftest and
+         * scene switches call gpu_prepare many times per process and the generated blend code made
+         * D3DCompile ~15 s per call; the compiled blob is device-independent and each FbGpu still
+         * creates its own ID3D11PixelShader from it. */
+        static ID3DBlob *s_ps_blob = nullptr;
+        static HRESULT s_ps_hr = E_FAIL;
+        static std::string s_ps_err;
+        static std::mutex s_ps_mutex;
+        {
+            std::lock_guard<std::mutex> ps_lock(s_ps_mutex);
+            if (!s_ps_blob) {
+                std::string psrc = kFbGpuPS;
+                psrc = fb_ps_subst(psrc, "__FB_BLEND_ROWS__", fb_gpu_blend_rows_decl());
+                psrc = fb_ps_subst(psrc, "__FB_BLEND_TEX__", fb_gpu_blend_tex_decl());
+                psrc = fb_ps_subst(psrc, "__FB_BLEND_CODE__", fb_gpu_blend_code());
+                ID3DBlob *perr = nullptr;
+                s_ps_hr = D3DCompile(psrc.c_str(), psrc.size(), "fb_scene_ps", nullptr, nullptr, "main", "ps_4_0",
+                                     0, 0, &s_ps_blob, &perr);
+                if (perr) {
+                    if (FAILED(s_ps_hr) || !s_ps_blob) {
+                        const char *msg = reinterpret_cast<const char *>(perr->GetBufferPointer());
+                        s_ps_err = msg ? msg : "unknown error";
+                    }
+                    perr->Release();
+                }
+            }
+        }
+        if (FAILED(s_ps_hr) || !s_ps_blob) {
+            d.add("pixel shader compile failed (0x%08lx): %.300s", (unsigned long)s_ps_hr,
+                  s_ps_err.empty() ? "unknown error" : s_ps_err.c_str());
             return fail(-2);
         }
+        s_ps_blob->AddRef();
+        psb = s_ps_blob;
+        hr = S_OK;
         if (errb) {
             errb->Release();
             errb = nullptr;
@@ -30344,7 +30940,7 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
         }
         {
             D3D11_BUFFER_DESC cbd = {};
-            cbd.ByteWidth = 1472; /* + iris (M3.22) + perspective (M3.23) + colorkey (M3.24) + fisheye (M3.25) + reflection (M3.26) + nitro (M3.28) + fire (M3.30) + depthparallax (M3.31) + edgedetection (M3.32) + swing (M3.33) + watercaustics (M3.34) + twirl (M3.36) + transform (M3.37) + xray (M3.38) */
+            cbd.ByteWidth = 1728; /* + iris (M3.22) + perspective (M3.23) + colorkey (M3.24) + fisheye (M3.25) + reflection (M3.26) + nitro (M3.28) + fire (M3.30) + depthparallax (M3.31) + edgedetection (M3.32) + swing (M3.33) + watercaustics (M3.34) + twirl (M3.36) + transform (M3.37) + xray (M3.38) + blend (M3.48: 432 floats = 108 float4 rows) */
             cbd.Usage = D3D11_USAGE_DYNAMIC;
             cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -30397,6 +30993,8 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
 
         const uint8_t white[4] = {255, 255, 255, 255};
         if (!fb_gpu_upload_texture(dev, white, 1, 1, &g->white_srv, "solid white", d)) return fail(-4);
+        const uint8_t zero_px[4] = {0, 0, 0, 0};
+        if (!fb_gpu_upload_texture(dev, zero_px, 1, 1, &g->zero_srv, "solid transparent", d)) return fail(-4);
 
         UINT active = 0;
         UINT particle_verts = 0;
@@ -30566,6 +31164,13 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
                     !upload_aux(ef.xr_blendtex.get(), false) || !upload_aux(ef.xr_sprite.get(), false) ||
                     !upload_aux(ef.xr_opmask.get(), false))
                     return fail(-4);
+                if (ef.kind == EffectKind::Blend) {
+                    /* M3.48 stock blend static textures are sampled raw (straight RGBA) via smp15,
+                     * like xray: upload unpremultiplied so GPU matches CPU fb_texel_raw. */
+                    for (int bk = 0; bk < 6; bk++)
+                        if (!upload_aux(ef.bl_tex[bk].tex.get(), false)) return fail(-4);
+                    if (!upload_aux(ef.bl_opmask_tex.tex.get(), false)) return fail(-4);
+                }
             }
             if (!t) continue;
             for (int img = 0; img < t->image_count(); img++) {
@@ -30587,7 +31192,36 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
                 g->srvs[key] = srv;
             }
         }
-        UINT cap = std::max<UINT>(1, active) * 6 + particle_verts + puppet_verts + model_verts + blur_quads * 6;
+        /* M3.48: one quad per unique drawable composite-referenced layer (pre-pass). */
+        UINT ref_quads = 0;
+        {
+            std::vector<long long> rids;
+            for (const Layer &L : scene->layers) {
+                if (L.skip || L.w <= 0 || L.h <= 0) continue;
+                for (const LayerEffect &ef : L.effects) {
+                    if (ef.kind != EffectKind::Blend) continue;
+                    for (int k = 0; k < ef.bl_num && k < 6; k++)
+                        if (ef.bl_tex[k].composite &&
+                            std::find(rids.begin(), rids.end(), ef.bl_tex[k].composite_id) == rids.end())
+                            rids.push_back(ef.bl_tex[k].composite_id);
+                    if (ef.bl_opmask && ef.bl_opmask_tex.composite &&
+                        std::find(rids.begin(), rids.end(), ef.bl_opmask_tex.composite_id) == rids.end())
+                        rids.push_back(ef.bl_opmask_tex.composite_id);
+                }
+            }
+            for (long long rid : rids) {
+                for (const Layer &RL : scene->layers) {
+                    if (RL.has_id && RL.id == rid && !RL.skip && !RL.placeholder && RL.w > 0 && RL.h > 0 &&
+                        !RL.rt_snapshot &&
+                        (RL.kind == LayerKind::Image || RL.kind == LayerKind::Solid)) {
+                        ref_quads++;
+                        break;
+                    }
+                }
+            }
+        }
+        UINT cap = std::max<UINT>(1, active) * 6 + particle_verts + puppet_verts + model_verts +
+                   blur_quads * 6 + ref_quads * 6;
         if (cap > 1200000) cap = 1200000; /* ponytail: rope particles reserve 32 quads each; cap ~38 MB */
         D3D11_BUFFER_DESC vbd = {};
         vbd.ByteWidth = cap * (UINT)sizeof(FbGpuVertex);
@@ -30747,12 +31381,45 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         ID3D11ShaderResourceView *aux32_srv = nullptr; /* M3.38 xray opacity mask bound at t32/s15 (raw) */
         std::vector<RaysLook> rays; /* M3.18 godrays chain (uses the shared fullscreen comp quad) */
         int cmode = 0; /* M3.41 object colorBlendMode composite (0 normal source-over) */
+        std::array<ID3D11ShaderResourceView *, kBlendTexCount> blend_srv{}; /* M3.48 t33..t60 */
+        std::array<float, kMaxBlendStages * 16> blend_rows{}; /* M3.48 cbuffer rows (4 per stage) */
     };
     try {
         fb_scene_set_view(*scene, (double)out_w, (double)out_h);
         fb_build_eval(*scene);
         fb_cursor_events(*scene, scene->anim_time);
         const std::vector<Layer> &layers_now = scene->animated ? scene->eval_layers : scene->layers;
+        /* M3.48 stock blend composite references: collect unique referenced layer ids, ensure
+         * their full-output targets exist (recreated on size change). */
+        std::vector<long long> ref_ids;
+        for (const Layer &L : layers_now) {
+            if (L.skip || L.w <= 0 || L.h <= 0) continue;
+            for (const LayerEffect &ef : L.effects) {
+                if (ef.kind != EffectKind::Blend) continue;
+                for (int k = 0; k < ef.bl_num && k < 6; k++) {
+                    if (ef.bl_tex[k].composite &&
+                        std::find(ref_ids.begin(), ref_ids.end(), ef.bl_tex[k].composite_id) == ref_ids.end())
+                        ref_ids.push_back(ef.bl_tex[k].composite_id);
+                }
+                if (ef.bl_opmask && ef.bl_opmask_tex.composite &&
+                    std::find(ref_ids.begin(), ref_ids.end(), ef.bl_opmask_tex.composite_id) == ref_ids.end())
+                    ref_ids.push_back(ef.bl_opmask_tex.composite_id);
+            }
+        }
+        std::vector<long long> drawable_ref_ids;
+        for (long long rid : ref_ids) {
+            bool drawable = false;
+            for (const Layer &RL : layers_now) {
+                if (RL.has_id && RL.id == rid && !RL.skip && !RL.placeholder && RL.w > 0 && RL.h > 0 &&
+                    !RL.rt_snapshot && (RL.kind == LayerKind::Image || RL.kind == LayerKind::Solid)) {
+                    drawable = true;
+                    break;
+                }
+            }
+            if (!drawable) continue;
+            if (!fb_gpu_blend_src_ensure(g, rid, out_w, out_h)) return -5;
+            drawable_ref_ids.push_back(rid);
+        }
         std::vector<DrawItem> items;
         items.reserve(layers_now.size());
         D3D11_MAPPED_SUBRESOURCE mapped = {};
@@ -30761,6 +31428,106 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         FbGpuVertex *verts = reinterpret_cast<FbGpuVertex *>(mapped.pData);
         UINT cursor = 0;
         bool overflow = false;
+        /* M3.48 pre-pass quads: referenced layers are emitted first (drawn alone into their
+         * composite targets after Unmap); the main pass follows in the unchanged layer order. */
+        struct RefDraw {
+            long long id;
+            UINT start;
+            ID3D11ShaderResourceView *srv;
+            bool point;
+            bool wrap;
+            ColorXf xf;
+            ColorPost post;
+        };
+        std::vector<RefDraw> ref_draws;
+        for (long long rid : drawable_ref_ids) {
+            const Layer *RL = nullptr;
+            for (const Layer &L : layers_now) {
+                if (L.has_id && L.id == rid) {
+                    RL = &L;
+                    break;
+                }
+            }
+            if (!RL) continue;
+            double off_x = 0.0, off_y = 0.0;
+            fb_parallax_offset(*scene, *RL, nx, ny, off_x, off_y);
+            Mat2 RW = RL->world;
+            RW.tx += off_x;
+            RW.ty += off_y;
+            if (!fb_mat_finite(RW)) continue;
+            const double rdet = RW.a * RW.d - RW.b * RW.c;
+            if (!std::isfinite(rdet) || std::fabs(rdet) < 1e-12) continue;
+            ID3D11ShaderResourceView *rsrv = g->white_srv;
+            bool rpoint = true;
+            double r_u0 = 0.0, r_v0 = 0.0, r_ax = 1.0, r_ay = 0.0, r_bx = 0.0, r_by = 1.0;
+            if (RL->kind == LayerKind::Image) {
+                const Texture *rt = RL->tex.get();
+                if (!rt) continue;
+                int img_idx = 0;
+                if (RL->sprite && !rt->frames.empty()) {
+                    int fi = fb_sprite_frame_at(*rt, scene->anim_time);
+                    if (fi >= 0 && fi < (int)rt->frames.size()) {
+                        const TexFrame &fr = rt->frames[(size_t)fi];
+                        if (rt->valid_image(fr.image)) {
+                            img_idx = fr.image;
+                            r_u0 = fr.u0;
+                            r_v0 = fr.v0;
+                            r_ax = fr.ax;
+                            r_ay = fr.ay;
+                            r_bx = fr.bx;
+                            r_by = fr.by;
+                        }
+                    }
+                }
+                auto sit = g->srvs.find(std::make_pair(rt, img_idx));
+                if (sit == g->srvs.end()) continue;
+                rsrv = sit->second;
+                rpoint = rt->nearest;
+            }
+            LayerLook rlook;
+            fb_layer_look(*scene, *RL, scene->anim_time, rlook);
+            const double rbr = std::clamp(RL->brightness, 0.0, 1.0);
+            const double rla = std::clamp(std::clamp(RL->alpha, 0.0, 1.0) * rlook.alpha_mul, 0.0, 1.0);
+            const double rrr = std::clamp(RL->cr * rbr * rlook.tint_r, 0.0, 1.0);
+            const double rrg = std::clamp(RL->cg * rbr * rlook.tint_g, 0.0, 1.0);
+            const double rrb = std::clamp(RL->cb * rbr * rlook.tint_b, 0.0, 1.0);
+            const float rcr = (float)(rrr * rla), rcg = (float)(rrg * rla);
+            const float rcb = (float)(rrb * rla), rca = (float)rla;
+            const double rhw = RL->w * 0.5, rhh = RL->h * 0.5;
+            const double rcdx[4] = {-rhw, rhw, rhw, -rhw};
+            const double rcdy[4] = {-rhh, -rhh, rhh, rhh};
+            const float ruu[4] = {0.0f, 1.0f, 1.0f, 0.0f};
+            const float rvv[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+            if (cursor + 6 > g->vb_verts) {
+                overflow = true;
+                break;
+            }
+            FbGpuVertex rcorner[4];
+            for (int k = 0; k < 4; k++) {
+                const double sx = RW.a * rcdx[k] + RW.b * rcdy[k] + RW.tx;
+                const double sy = RW.c * rcdx[k] + RW.d * rcdy[k] + RW.ty;
+                const double px = (sx - scene_left) * cover;
+                const double py = (scene_top - sy) * cover;
+                rcorner[k].x = (float)((px / (double)out_w) * 2.0 - 1.0);
+                rcorner[k].y = (float)(1.0 - (py / (double)out_h) * 2.0);
+                double tu = r_u0 + r_ax * ruu[k] + r_bx * rvv[k];
+                double tv = r_v0 + r_ay * ruu[k] + r_by * rvv[k];
+                if (rlook.has_scroll) {
+                    tu = tu * rlook.u_scale + rlook.u_add;
+                    tv = tv * rlook.v_scale + rlook.v_add;
+                }
+                rcorner[k].u = (float)tu;
+                rcorner[k].v = (float)tv;
+                rcorner[k].r = rcr;
+                rcorner[k].g = rcg;
+                rcorner[k].b = rcb;
+                rcorner[k].a = rca;
+            }
+            const int rorder[6] = {0, 1, 2, 0, 2, 3};
+            for (int k = 0; k < 6; k++) verts[cursor + k] = rcorner[rorder[k]];
+            ref_draws.push_back({rid, cursor, rsrv, rpoint, rlook.has_scroll, rlook.xf, rlook.post});
+            cursor += 6;
+        }
         for (const Layer &L : layers_now) {
             if (L.skip || L.w <= 0 || L.h <= 0) continue;
             if (L.rt_snapshot) {
@@ -31255,12 +32022,83 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
             const bool do_px = look.pixelate && (look.pixel_bx > 1 || look.pixel_by > 1);
             const bool do_chroma = look.chroma && look.chroma_strength > 0.0;
             const bool do_shader = look.shader && !look.shader_passes.empty();
+            /* M3.48 stock blend stages: collect up to kMaxBlendStages Blend effects in list order,
+             * resolve their aux SRVs (static textures uploaded raw in prepare, composite targets
+             * from blend_srcs, missing composite -> transparent zero_srv) and pack 4 cbuffer rows
+             * per stage. Layout: r0=(num,mode,mul0,mul1), r1=(mul2..mul5), r2=(flags,subx,suby,angle),
+             * r3=(scale,scaleAx,scaleAy,0); flags bit0 TRANSFORMUV, bits1-2 TRANSFORMREPEAT,
+             * bit3 OPACITYMASK, bits4-9 composite slot 0..5, bit11 composite opacity mask. */
+            std::array<ID3D11ShaderResourceView *, kBlendTexCount> bl_srvs{};
+            std::array<float, kMaxBlendStages * 16> bl_rows{};
+            {
+                int bstage = 0;
+                for (const LayerEffect &ef : L.effects) {
+                    if (ef.kind != EffectKind::Blend) continue;
+                    if (ef.bl_num <= 0) continue;
+                    if (bstage >= kMaxBlendStages) break;
+                    float *row = bl_rows.data() + (size_t)bstage * 16;
+                    unsigned int bflags = 0;
+                    if (ef.bl_transform) bflags |= 1u;
+                    bflags |= ((unsigned int)(ef.bl_repeat & 3)) << 1;
+                    if (ef.bl_opmask) bflags |= 8u;
+                    auto blpick = [&](const BlendTexRef &bt, unsigned int cbit) -> ID3D11ShaderResourceView * {
+                        if (bt.composite) {
+                            bflags |= cbit;
+                            auto itb = g->blend_srcs.find(bt.composite_id);
+                            if (itb != g->blend_srcs.end() && itb->second.srv) return itb->second.srv;
+                            return g->zero_srv;
+                        }
+                        if (!bt.tex) return g->white_srv;
+                        auto sit = g->srvs.find(std::make_pair(bt.tex.get(), 0));
+                        return sit != g->srvs.end() ? sit->second : g->white_srv;
+                    };
+                    for (int k = 0; k < 6; k++) {
+                        const int slot = bstage * kBlendTexPerStage + k;
+                        if (k < ef.bl_num) bl_srvs[(size_t)slot] = blpick(ef.bl_tex[k], 16u << k);
+                    }
+                    const int om_slot = bstage * kBlendTexPerStage + 6;
+                    if (ef.bl_opmask) bl_srvs[(size_t)om_slot] = blpick(ef.bl_opmask_tex, 2048u);
+                    double t1w = 1.0, t1h = 1.0;
+                    if (ef.bl_tex[0].composite) {
+                        t1w = (double)out_w;
+                        t1h = (double)out_h;
+                    } else if (ef.bl_tex[0].tex) {
+                        const int iw = ef.bl_tex[0].tex->image_w(0), ih = ef.bl_tex[0].tex->image_h(0);
+                        if (iw > 0 && ih > 0) {
+                            t1w = (double)iw;
+                            t1h = (double)ih;
+                        }
+                    }
+                    const double t0w = std::max(L.w * cover, 1e-9), t0h = std::max(L.h * cover, 1e-9);
+                    const double subx = (ef.bl_offset[0] - (t0w - t1w) * 0.5) / t0w;
+                    const double suby = (ef.bl_offset[1] - (t0h - t1h) * 0.5) / t0h;
+                    row[0] = (float)ef.bl_num;
+                    row[1] = (float)ef.bl_mode;
+                    row[2] = (float)ef.bl_multiply[0];
+                    row[3] = (float)ef.bl_multiply[1];
+                    row[4] = (float)ef.bl_multiply[2];
+                    row[5] = (float)ef.bl_multiply[3];
+                    row[6] = (float)ef.bl_multiply[4];
+                    row[7] = (float)ef.bl_multiply[5];
+                    row[8] = (float)bflags;
+                    row[9] = (float)subx;
+                    row[10] = (float)suby;
+                    row[11] = (float)ef.bl_angle;
+                    row[12] = (float)std::max(ef.bl_scale, 1e-6);
+                    row[13] = (float)(t0w / std::max(t1w, 1e-9));
+                    row[14] = (float)(t0h / std::max(t1h, 1e-9));
+                    row[15] = 0.0f;
+                    bstage++;
+                }
+            }
             items.push_back({cursor, srv, point, look.has_scroll, 0,
                              dir_blur || brx > 0 || bry > 0 || look.glow || do_px || do_chroma || do_shader, brx,
                              bry, 0, look.xf, look.post, dir_blur, dir_x, dir_y, dir_r, look.glow,
                              (float)look.glow_intensity, look.glow_bright_pass, (float)look.glow_threshold, do_px,
                              look.pixel_bx, look.pixel_by, do_chroma, (float)look.chroma_strength, do_shader,
                              look.shader_passes});
+            items.back().blend_srv = bl_srvs;
+            items.back().blend_rows = bl_rows;
             if (look.post.shake_on && look.post.shake_mask) {
                 auto mit = g->srvs.find(std::make_pair(look.post.shake_mask, 0));
                 if (mit != g->srvs.end()) items.back().aux_srv = mit->second;
@@ -31442,10 +32280,10 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         ctx->PSSetShader(g->ps, nullptr, 0);
         ctx->GSSetShader(nullptr, 0, 0);
         /* M3.2t: upload the per-draw 3x4 color transform into cbuffer b1. */
-        auto set_color_cb = [&](const ColorXf &xf, const ColorPost &post) {
+        auto set_color_cb = [&](const ColorXf &xf, const ColorPost &post, const float *bl_rows = nullptr) {
             D3D11_MAPPED_SUBRESOURCE cm = {};
             if (SUCCEEDED(ctx->Map(g->cb_color, 0, D3D11_MAP_WRITE_DISCARD, 0, &cm)) && cm.pData) {
-                const float rows[368] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
+                float rows[432] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
                                         (float)xf.m[1][0], (float)xf.m[1][1], (float)xf.m[1][2], (float)xf.m[1][3],
                                         (float)xf.m[2][0], (float)xf.m[2][1], (float)xf.m[2][2], (float)xf.m[2][3],
                                         (float)post.vibrance, (float)post.posterize, (float)post.threshold,
@@ -31617,12 +32455,48 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                                         (float)post.xr_puv[0], (float)post.xr_puv[1], (float)post.xr_puv[2],
                                         (float)post.xr_puvw,
                                         (float)post.xr_aspect, (float)post.xr_blend, 0.0f, 0.0f};
+                if (bl_rows)
+                    for (int bi = 0; bi < kMaxBlendStages * 16; bi++) rows[368 + bi] = bl_rows[bi];
                 memcpy(cm.pData, rows, sizeof(rows));
                 ctx->Unmap(g->cb_color, 0);
             }
             ID3D11Buffer *cbs[1] = {g->cb_color};
             ctx->PSSetConstantBuffers(1, 1, cbs);
         };
+        /* M3.48: pre-pass renders each referenced layer alone into its full-output RGBA composite
+         * target (transparent clear, premultiplied ONE/INV_SRC_ALPHA). The main pass then samples
+         * those targets at t33..t60. Complex referenced layers (particles/puppet/model/rt_snapshot
+         * or texture-dependent post effects) are not pre-rendered (target stays transparent). */
+        if (!drawable_ref_ids.empty()) {
+            ID3D11ShaderResourceView *nullv = nullptr;
+            for (int si = 0; si < kBlendTexBase + kBlendTexCount; si++)
+                ctx->PSSetShaderResources((UINT)si, 1, &nullv);
+            const float zclear[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            ctx->OMSetBlendState(g->blend, nullptr, 0xFFFFFFFFu);
+            ctx->PSSetShader(g->ps, nullptr, 0);
+            for (long long rid : drawable_ref_ids) {
+                auto bit = g->blend_srcs.find(rid);
+                if (bit == g->blend_srcs.end() || !bit->second.rtv) continue;
+                ctx->OMSetRenderTargets(1, &bit->second.rtv, nullptr);
+                ctx->ClearRenderTargetView(bit->second.rtv, zclear);
+                for (const RefDraw &rd : ref_draws) {
+                    if (rd.id != rid) continue;
+                    ID3D11SamplerState *rsmp;
+                    if (rd.wrap) rsmp = rd.point ? g->sampler_point_wrap : g->sampler_linear_wrap;
+                    else rsmp = rd.point ? g->sampler_point : g->sampler_linear;
+                    ctx->PSSetSamplers(0, 1, &rsmp);
+                    ctx->PSSetShaderResources(0, 1, &rd.srv);
+                    set_color_cb(rd.xf, rd.post, nullptr);
+                    ctx->Draw(6, rd.start);
+                    ID3D11ShaderResourceView *ns0 = nullptr;
+                    ctx->PSSetShaderResources(0, 1, &ns0);
+                }
+            }
+            ctx->OMSetRenderTargets(1, rtvs, nullptr);
+            ctx->OMSetBlendState(g->blend, nullptr, 0xFFFFFFFFu);
+            ctx->PSSetShader(g->ps, nullptr, 0);
+            ctx->RSSetViewports(1, &vp);
+        }
         /* M3.18: upload the per-pass godrays constants into cb_rays (b0). */
         auto upload_rays_cb = [&](const RaysLook &rl, bool horizontal, int hw, int hh) -> bool {
             D3D11_MAPPED_SUBRESOURCE rm = {};
@@ -31857,6 +32731,12 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 ctx->PSSetShaderResources(30, 1, &aux30);
                 ctx->PSSetShaderResources(31, 1, &aux31);
                 ctx->PSSetShaderResources(32, 1, &aux32);
+                /* M3.48: blend aux textures t33..t60 (static textures or composite targets; white
+                 * when unused), sampled with the shared wrap-linear smp15 bound below. */
+                ID3D11ShaderResourceView *bsrvs[kBlendTexCount];
+                for (int bi = 0; bi < kBlendTexCount; bi++)
+                    bsrvs[bi] = it.blend_srv[(size_t)bi] ? it.blend_srv[(size_t)bi] : g->white_srv;
+                ctx->PSSetShaderResources((UINT)kBlendTexBase, (UINT)kBlendTexCount, bsrvs);
                 ctx->PSSetSamplers(1, 1, &asmp);
                 ctx->PSSetSamplers(2, 1, &asmp);
                 ctx->PSSetSamplers(3, 1, &asmp);
@@ -31889,7 +32769,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                     ID3D11SamplerState *ssmp2 = g->sampler_linear;
                     ctx->PSSetSamplers(0, 1, &ssmp2);
                     ctx->PSSetShaderResources(0, 1, &g->rt_snap_srv);
-                    set_color_cb(it.xf, it.post);
+                    set_color_cb(it.xf, it.post, it.blend_rows.data());
                     ctx->Draw(it.count, it.start);
                     ID3D11ShaderResourceView *ns_s2 = nullptr;
                     ctx->PSSetShaderResources(0, 1, &ns_s2);
@@ -31902,7 +32782,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 ID3D11SamplerState *ssmp = g->sampler_linear;
                 ctx->PSSetSamplers(0, 1, &ssmp);
                 ctx->PSSetShaderResources(0, 1, &g->rt_snap_srv);
-                set_color_cb(it.xf, it.post);
+                set_color_cb(it.xf, it.post, it.blend_rows.data());
                 ctx->Draw(it.count, it.start);
                 ID3D11ShaderResourceView *ns_snap = nullptr;
                 ctx->PSSetShaderResources(0, 1, &ns_snap);
@@ -31930,7 +32810,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                     first_post.threshold = (double)it.bright_threshold;
                     first_post.threshold_on = false;
                 }
-                set_color_cb(it.xf, first_post);
+                set_color_cb(it.xf, first_post, it.blend_rows.data());
                 ctx->Draw(it.count, it.start);
                 ID3D11ShaderResourceView *ns = nullptr;
                 ctx->PSSetShaderResources(0, 1, &ns);
@@ -32168,7 +33048,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                         ctx->PSSetShader(g->ps, nullptr, 0);
                         ctx->PSSetSamplers(0, 1, &ismp);
                         ctx->PSSetShaderResources(0, 1, &it.srv);
-                        set_color_cb(it.xf, it.post);
+                        set_color_cb(it.xf, it.post, it.blend_rows.data());
                         ctx->Draw(it.count, it.start);
                         ID3D11ShaderResourceView *ns_rg = nullptr;
                         ctx->PSSetShaderResources(0, 1, &ns_rg);
@@ -32187,7 +33067,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                         ctx->PSSetShader(g->ps, nullptr, 0);
                         ctx->PSSetSamplers(0, 1, &gmp);
                         ctx->PSSetShaderResources(0, 1, &it.srv);
-                        set_color_cb(it.xf, it.post);
+                        set_color_cb(it.xf, it.post, it.blend_rows.data());
                         ctx->Draw(it.count, it.start);
                         ID3D11ShaderResourceView *ns_cm = nullptr;
                         ctx->PSSetShaderResources(0, 1, &ns_cm);
@@ -32200,7 +33080,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                                 : (it.point ? g->sampler_point : g->sampler_linear);
                     ctx->PSSetSamplers(0, 1, &ismp);
                     ctx->PSSetShaderResources(0, 1, &it.srv);
-                    set_color_cb(it.xf, it.post);
+                    set_color_cb(it.xf, it.post, it.blend_rows.data());
                     ctx->Draw(it.count, it.start);
                     ctx->PSSetShaderResources(0, 1, &ns);
                     continue;
@@ -32229,7 +33109,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
             else smp = it.point ? g->sampler_point : g->sampler_linear;
             ctx->PSSetSamplers(0, 1, &smp);
             ctx->PSSetShaderResources(0, 1, &it.srv);
-            set_color_cb(it.xf, it.post);
+            set_color_cb(it.xf, it.post, it.blend_rows.data());
             ctx->Draw(it.count, it.start);
         }
         ID3D11ShaderResourceView *null_srv = nullptr;
@@ -36721,6 +37601,73 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(rrope);
                 fb_win_scene_close(rrope);
+            }
+        }
+        /* M3.48: stock blend fixture (we-blend) GPU vs CPU at 256x144 (4x the 64x36 fixture).
+         * Pixel checks at 4x (chosen pixels away from alpha-mask edges): clear bg (8,8) R26 G51 B77;
+         * composite ref layer 10 -> layer 11 Tint blend (232,72) R153 G77 B204; static blend block
+         * (136,72) R66 G141 B114 and (176,40) R161 G57 B115 (calc_blend.js at 256x144). */
+        if (result == 0) {
+            const char *bdir = "tests/fixtures/we-blend";
+            FbScene *bls = nullptr;
+            char bdiag[4096];
+            bdiag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)bdir, strlen(bdir), &bls, bdiag, sizeof(bdiag)) != 0 || !bls) {
+                result = -302;
+            } else {
+                if (strstr(bdiag, "unsupported") != nullptr || strstr(bdiag, "ignored") != nullptr) {
+                    result = -302;
+                } else if (fb_win_scene_gpu_prepare(bls, dev, ctx, nullptr, 0) != 0) {
+                    result = -302;
+                } else {
+                    if (fb_win_scene_gpu_draw(bls, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -303;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mb = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mb);
+                        if (FAILED(hr) || !mb.pData) {
+                            result = -303;
+                        } else {
+                            if (fb_win_scene_compose(bls, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                ctx->Unmap(staging, 0);
+                                result = -303;
+                            } else {
+                                size_t badB = 0;
+                                int mdB = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mb.pData), mb.RowPitch,
+                                                    cpu.data(), W, H, &badB, &mdB)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-blend: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badB, W * H, mdB);
+                                    ctx->Unmap(staging, 0);
+                                    result = -304;
+                                } else {
+                                    const uint8_t *g = reinterpret_cast<const uint8_t *>(mb.pData);
+                                    const uint8_t *c = cpu.data();
+                                    auto gp = [&](int x, int y, int ch) {
+                                        return (int)g[(size_t)y * mb.RowPitch + (size_t)x * 4 + ch];
+                                    };
+                                    auto cp = [&](int x, int y, int ch) {
+                                        return (int)c[((size_t)y * W + x) * 4 + ch];
+                                    };
+                                    auto okp = [&](int x, int y, int R, int G, int B) {
+                                        return std::abs(gp(x, y, 0) - R) <= 7 && std::abs(gp(x, y, 1) - G) <= 7 &&
+                                               std::abs(gp(x, y, 2) - B) <= 7 && std::abs(cp(x, y, 2) - R) <= 7 &&
+                                               std::abs(cp(x, y, 1) - G) <= 7 && std::abs(cp(x, y, 0) - B) <= 7;
+                                    };
+                                    bool okl = okp(8, 8, 26, 51, 77) && okp(232, 72, 153, 77, 204) &&
+                                               okp(136, 72, 66, 141, 114) && okp(176, 40, 161, 57, 115);
+                                    ctx->Unmap(staging, 0);
+                                    if (!okl) result = -305;
+                                }
+                            }
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(bls);
+                fb_win_scene_close(bls);
             }
         }
     } while (0);

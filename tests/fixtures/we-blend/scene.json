@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 10, "name": "refsrc", "image": "models/src.json", "origin": "32 18 0", "size": "64 36",
+      "color": "0.6 0.3 0.8", "alpha": 1.0, "visible": true },
+    { "id": 11, "name": "combref", "image": "models/comb.json", "origin": "32 18 0", "size": "64 36",
+      "color": "1 1 1", "alpha": 1.0, "visible": true,
+      "effects": [ { "file": "effects/blend/effect.json", "passes": [ {
+        "combos": { "BLENDMODE": 30, "NUMBLENDTEXTURES": 1 },
+        "constantshadervalues": { "multiply": 1 },
+        "textures": [ null, "_rt_imageLayerComposite_10_a" ] } ] } ] },
+    { "id": 12, "name": "staticblend", "image": "models/pat.json", "origin": "40 18 0", "size": "24 24",
+      "color": "1 1 1", "alpha": 1.0, "visible": true,
+      "effects": [ { "file": "effects/blend/effect.json", "passes": [ {
+        "combos": { "BLENDMODE": 0, "NUMBLENDTEXTURES": 1 },
+        "constantshadervalues": { "multiply": 0.5 },
+        "textures": [ null, "materials/blendtex.tex" ] } ] } ] }
+  ]
+}
