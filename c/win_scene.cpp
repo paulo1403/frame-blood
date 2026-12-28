@@ -172,7 +172,22 @@ struct JsonParser {
     std::string err;
 
     void ws() {
-        while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) ++p;
+        for (;;) {
+            while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) ++p;
+            if (p + 1 < end && p[0] == '/' && p[1] == '/') {
+                p += 2;
+                while (p < end && *p != '\n' && *p != '\r') ++p;
+                continue;
+            }
+            if (p + 1 < end && p[0] == '/' && p[1] == '*') {
+                p += 2;
+                while (p + 1 < end && !(p[0] == '*' && p[1] == '/')) ++p;
+                if (p + 1 < end) p += 2;
+                else p = end;
+                continue;
+            }
+            break;
+        }
     }
     bool fail(const char *m) {
         if (err.empty()) err = m;
@@ -309,6 +324,11 @@ struct JsonParser {
             if (p >= end) return fail("unterminated array");
             if (*p == ',') {
                 ++p;
+                ws();
+                if (p < end && *p == ']') {
+                    ++p;
+                    return true;
+                }
                 continue;
             }
             if (*p == ']') {
@@ -341,6 +361,11 @@ struct JsonParser {
             if (p >= end) return fail("unterminated object");
             if (*p == ',') {
                 ++p;
+                ws();
+                if (p < end && *p == '}') {
+                    ++p;
+                    return true;
+                }
                 continue;
             }
             if (*p == '}') {
@@ -29034,6 +29059,38 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -478;
             }
         }
+        /* M3.49 tolerant JSON (BOM, line and block comments, trailing commas). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-badjson";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "invalid") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -483;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                    return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                           std::abs(at(x, y, 0) - B) <= tol;
+                };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -484;
+                }
+                if (!near3(2, 2, 26, 51, 77, 4)) {
+                    fb_win_scene_close(fx);
+                    return -485;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -482;
+            }
+        }
         return 0;
     }
     return 0;
@@ -37661,6 +37718,64 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                                                okp(136, 72, 66, 141, 114) && okp(176, 40, 161, 57, 115);
                                     ctx->Unmap(staging, 0);
                                     if (!okl) result = -305;
+                                }
+                            }
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(bls);
+                fb_win_scene_close(bls);
+            }
+        }
+        /* M3.49 tolerant JSON GPU vs CPU at 256x144. */
+        if (result == 0) {
+            const char *bdir = "tests/fixtures/we-badjson";
+            FbScene *bls = nullptr;
+            char bdiag[1024];
+            bdiag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)bdir, strlen(bdir), &bls, bdiag, sizeof(bdiag)) != 0 || !bls) {
+                result = -306;
+            } else {
+                if (strstr(bdiag, "invalid") != nullptr) {
+                    result = -306;
+                } else if (fb_win_scene_gpu_prepare(bls, dev, ctx, nullptr, 0) != 0) {
+                    result = -306;
+                } else {
+                    if (fb_win_scene_gpu_draw(bls, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -307;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mb = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mb);
+                        if (FAILED(hr) || !mb.pData) {
+                            result = -307;
+                        } else {
+                            if (fb_win_scene_compose(bls, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                ctx->Unmap(staging, 0);
+                                result = -307;
+                            } else {
+                                size_t badB = 0;
+                                int mdB = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mb.pData), mb.RowPitch,
+                                                    cpu.data(), W, H, &badB, &mdB)) {
+                                    ctx->Unmap(staging, 0);
+                                    result = -308;
+                                } else {
+                                    const uint8_t *g = reinterpret_cast<const uint8_t *>(mb.pData);
+                                    const uint8_t *c = cpu.data();
+                                    auto gp = [&](int x, int y, int ch) {
+                                        return (int)g[(size_t)y * mb.RowPitch + (size_t)x * 4 + ch];
+                                    };
+                                    auto cp = [&](int x, int y, int ch) {
+                                        return (int)c[((size_t)y * W + x) * 4 + ch];
+                                    };
+                                    auto okp = [&](int x, int y, int R, int G, int B) {
+                                        return std::abs(gp(x, y, 0) - R) <= 7 && std::abs(gp(x, y, 1) - G) <= 7 &&
+                                               std::abs(gp(x, y, 2) - B) <= 7 && std::abs(cp(x, y, 2) - R) <= 7 &&
+                                               std::abs(cp(x, y, 1) - G) <= 7 && std::abs(cp(x, y, 0) - B) <= 7;
+                                    };
+                                    ctx->Unmap(staging, 0);
+                                    if (!okp(8, 8, 26, 51, 77)) result = -309;
                                 }
                             }
                         }

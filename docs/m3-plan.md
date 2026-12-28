@@ -694,6 +694,7 @@ deferred (`docs/linux-status.md`).
   cutout_vignette 9, crt_scan_line 9, ...), track separado (traductor GLSL de WE). Restos de capa
   que no bloquean: shader aproximado 281, sound layers 144, particle shader REFRACT 77,
   emitter flags/duration 27, model JSON invalid 25, puppet .mdl 33, mapsequence initializers 22.
+- **M3.49 tolerant JSON parsing (0.111.0)**: `fb_parse_json` now tolerates a leading UTF-8 BOM, `//` and `/* */` comments outside strings and trailing commas before `}`/`]`; valid/minimal JSON and error strings unchanged. Fixture `tests/fixtures/we-badjson` + selftests CPU `-482`..`-485`, GPU `-306`..`-309`. Corpus 309/309 open+compose, 0 fail, 63 unsupported-effect scenes; `model JSON invalid` count unchanged at 25 (binary `.mdl` meshes, not JSON deviations).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

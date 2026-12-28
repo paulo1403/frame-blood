@@ -1,0 +1,6 @@
+﻿/* model wrapper */
+{
+  // loose json tolerated
+  "autosize": true,
+  "material": "materials/red.json",
+}
