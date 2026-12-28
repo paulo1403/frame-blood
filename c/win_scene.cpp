@@ -3905,6 +3905,7 @@ struct Layer {
     double sx = 1, sy = 1;
     double angle = 0;      /* z rotation, radians */
     double w = 0, h = 0;   /* box size in scene units */
+    double ax = 0, ay = 0; /* M3.44 alignment anchor: local-space box-centre offset from origin */
     double alpha = 1;
     double cr = 1, cg = 1, cb = 1; /* raw object color (brightness applied at draw) */
     double brightness = 1.0;
@@ -17493,8 +17494,6 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             }
             if (!added) continue;
 
-            if (!text_alignment_used && !alignment.empty() && alignment != "center" && alignment != "centre")
-                diag.add("%s: alignment '%s' ignored (box centered)", label.c_str(), alignment.c_str());
             if (const Json *cbm = obj.get("colorBlendMode")) {
                 double m = 0;
                 if (fb_json_num(cbm, m) && std::fabs(m) > 1e-9) {
@@ -17514,13 +17513,50 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                 diag.add("%s: non-positive size; layer skipped", label.c_str());
                 continue;
             }
+            /* M3.44: object `alignment` selects which point of the layer box is anchored at `origin`
+             * (the transform pivot). The anchor becomes a local-space box-centre offset (ax, ay),
+             * y-up scene: left (+w/2,0), right (-w/2,0), top (0,-h/2), bottom (0,+h/2), corner
+             * alignments combine the two; center/centre/empty = (0,0). local = T(origin) *
+             * R(angle) * S(sx,sy) * T(ax,ay), so rotation/scale pivot around the anchor and
+             * parent transforms compose as usual. Text layers keep using `alignment` for
+             * horizontal text rasterization (fb_raster_text) and stay box-centred. */
+            if (!text_alignment_used && !alignment.empty()) {
+                std::string al = alignment;
+                for (char &ch : al) ch = (char)std::tolower((unsigned char)ch);
+                const double hw = L.w * 0.5, hh = L.h * 0.5;
+                if (al == "center" || al == "centre") {
+                    /* centred (default) */
+                } else if (al == "left") {
+                    L.ax = hw;
+                } else if (al == "right") {
+                    L.ax = -hw;
+                } else if (al == "top") {
+                    L.ay = -hh;
+                } else if (al == "bottom") {
+                    L.ay = hh;
+                } else if (al == "topleft") {
+                    L.ax = hw;
+                    L.ay = -hh;
+                } else if (al == "topright") {
+                    L.ax = -hw;
+                    L.ay = -hh;
+                } else if (al == "bottomleft") {
+                    L.ax = hw;
+                    L.ay = hh;
+                } else if (al == "bottomright") {
+                    L.ax = -hw;
+                    L.ay = hh;
+                } else {
+                    diag.add("%s: alignment '%s' ignored (box centered)", label.c_str(), alignment.c_str());
+                }
+            }
             double cs = std::cos(L.angle), sn = std::sin(L.angle);
             L.local.a = cs * L.sx;
             L.local.b = -sn * L.sy;
             L.local.c = sn * L.sx;
             L.local.d = cs * L.sy;
-            L.local.tx = L.lx;
-            L.local.ty = L.ly;
+            L.local.tx = L.lx + L.local.a * L.ax + L.local.b * L.ay;
+            L.local.ty = L.ly + L.local.c * L.ax + L.local.d * L.ay;
             if (!fb_mat_finite(L.local)) {
                 diag.add("%s: non-finite transform; layer skipped", label.c_str());
                 continue;
@@ -18229,8 +18265,8 @@ static void fb_build_eval(FbScene &sc) {
         out.local.b = -sn * out.sy;
         out.local.c = sn * out.sx;
         out.local.d = cs * out.sy;
-        out.local.tx = out.lx;
-        out.local.ty = out.ly;
+        out.local.tx = out.lx + out.local.a * out.ax + out.local.b * out.ay;
+        out.local.ty = out.ly + out.local.c * out.ax + out.local.d * out.ay;
         if (!fb_mat_finite(out.local)) {
             out.skip = true;
             continue;
@@ -28092,6 +28128,61 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -458;
             }
         }
+        /* M3.44 object alignment anchors. Fixture we-alignment: 64x36 clear 0.1 0.2 0.3
+         * (R26 G51 B77). Box centre = origin + R(angle)*S(sx,sy)*(ax,ay):
+         *   center  id 1 origin (16,18) 6x4 red   -> box x13..19 y16..20, pixel (14,17) red
+         *   left    id 2 origin (16,18) 8x4 green -> box x16..24 y16..20, pixels (17,17),
+         *           (22,17) green (would be bg if box centred at origin)
+         *   topleft id 3 origin (16,18) 8x6 blue  -> box x16..24 y12..18, pixels (18,20),
+         *           (20,20) blue
+         *   bottom  id 5 origin (32,8)  8x4 magenta -> box x28..36 y8..12, (32,24),(32,25)
+         *           magenta; (32,23),(32,28) bg (centred box would cover (32,28))
+         *   left-rot id 4 origin (48,18) 8x4 yellow alignment left scale (2,1) angle pi/2:
+         *           centre (48,26), box x46..50 y18..34 -> (48,4),(48,14),(48,17) yellow;
+         *           (45,4),(51,4),(48,18),(48,20) bg (box-centred/unscaled-pivot would
+         *           cover (48,20)). Expected values from node oracle calc_alignment.js. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-alignment";
+            char diag[4096];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "alignment") != nullptr || fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -462;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                    return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                           std::abs(at(x, y, 0) - B) <= tol;
+                };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -463;
+                }
+                if (!near3(14, 17, 255, 0, 0, 7) || !near3(17, 17, 0, 255, 0, 7) ||
+                    !near3(22, 17, 0, 255, 0, 7) || !near3(18, 20, 0, 0, 255, 7) ||
+                    !near3(20, 20, 0, 0, 255, 7) || !near3(32, 25, 255, 0, 255, 7) ||
+                    !near3(32, 24, 255, 0, 255, 7) || !near3(48, 4, 255, 255, 0, 7) ||
+                    !near3(48, 14, 255, 255, 0, 7) || !near3(48, 17, 255, 255, 0, 7)) {
+                    fb_win_scene_close(fx);
+                    return -464;
+                }
+                if (!near3(32, 28, 26, 51, 77, 5) || !near3(32, 23, 26, 51, 77, 5) ||
+                    !near3(48, 18, 26, 51, 77, 5) || !near3(48, 20, 26, 51, 77, 5) ||
+                    !near3(45, 4, 26, 51, 77, 5) || !near3(51, 4, 26, 51, 77, 5) ||
+                    !near3(2, 2, 26, 51, 77, 5)) {
+                    fb_win_scene_close(fx);
+                    return -465;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -462;
+            }
+        }
         return 0;
     }
     return 0;
@@ -35806,6 +35897,104 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(rpf);
                 fb_win_scene_close(rpf);
+            }
+        }
+        /* M3.44: object alignment anchors fixture (we-alignment) GPU vs CPU at 256x144
+         * (4x the 64x36 fixture). Pixel checks: red center (56,68); green left (68,68),
+         * (88,68); blue topleft (72,80), (80,80); magenta bottom (128,96), (128,100);
+         * yellow rotated left (192,16), (192,56), (192,68); background (128,112),
+         * (128,92), (192,72), (192,80), (180,16), (204,16), (8,8) R26 G51 B77. */
+        if (result == 0) {
+            const char *aldir = "tests/fixtures/we-alignment";
+            FbScene *ral = nullptr;
+            char aldiag[4096];
+            aldiag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)aldir, strlen(aldir), &ral, aldiag, sizeof(aldiag)) != 0 ||
+                !ral) {
+                result = -286;
+            } else {
+                if (strstr(aldiag, "alignment") != nullptr) {
+                    result = -286;
+                } else if (fb_win_scene_gpu_prepare(ral, dev, ctx, nullptr, 0) != 0) {
+                    result = -286;
+                } else {
+                    fb_win_scene_set_time(ral, 0.0);
+                    if (fb_win_scene_gpu_draw(ral, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -287;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mAl = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mAl);
+                        if (FAILED(hr) || !mAl.pData) {
+                            result = -287;
+                        } else {
+                            if (fb_win_scene_compose(ral, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -287;
+                            } else {
+                                size_t badAl = 0;
+                                int mdAl = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mAl.pData), mAl.RowPitch,
+                                                    cpu.data(), W, H, &badAl, &mdAl)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-alignment: %zu/%d pixels exceed "
+                                            "tolerance (max diff %d)\n",
+                                            badAl, W * H, mdAl);
+                                    result = -288;
+                                } else {
+                                    const uint8_t *g = reinterpret_cast<const uint8_t *>(mAl.pData);
+                                    const uint8_t *c = cpu.data();
+                                    auto gp = [&](int x, int y, int ch) {
+                                        return (int)g[(size_t)y * mAl.RowPitch + (size_t)x * 4 + ch];
+                                    };
+                                    auto cp = [&](int x, int y, int ch) { return (int)c[((size_t)y * W + x) * 4 + ch]; };
+                                    auto okp = [&](int x, int y, int R, int G, int B) {
+                                        return std::abs(gp(x, y, 0) - R) <= 7 && std::abs(gp(x, y, 1) - G) <= 7 &&
+                                               std::abs(gp(x, y, 2) - B) <= 7 && std::abs(cp(x, y, 2) - R) <= 7 &&
+                                               std::abs(cp(x, y, 1) - G) <= 7 && std::abs(cp(x, y, 0) - B) <= 7;
+                                    };
+                                    if (!okp(56, 68, 255, 0, 0) || !okp(68, 68, 0, 255, 0) ||
+                                        !okp(88, 68, 0, 255, 0) || !okp(72, 80, 0, 0, 255) ||
+                                        !okp(80, 80, 0, 0, 255) || !okp(128, 96, 255, 0, 255) ||
+                                        !okp(128, 100, 255, 0, 255) || !okp(192, 16, 255, 255, 0) ||
+                                        !okp(192, 56, 255, 255, 0) || !okp(192, 68, 255, 255, 0) ||
+                                        !okp(128, 112, 26, 51, 77) || !okp(128, 92, 26, 51, 77) ||
+                                        !okp(192, 72, 26, 51, 77) || !okp(192, 80, 26, 51, 77) ||
+                                        !okp(180, 16, 26, 51, 77) || !okp(204, 16, 26, 51, 77) ||
+                                        !okp(8, 8, 26, 51, 77)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest alignment pixel: red=(%d,%d,%d) green=(%d,%d,%d) "
+                                                "green2=(%d,%d,%d) blue=(%d,%d,%d) blue2=(%d,%d,%d) "
+                                                "mag=(%d,%d,%d) mag2=(%d,%d,%d) yel=(%d,%d,%d) "
+                                                "yel2=(%d,%d,%d) yel3=(%d,%d,%d) bg1=(%d,%d,%d) "
+                                                "bg2=(%d,%d,%d) bg3=(%d,%d,%d) bg4=(%d,%d,%d) "
+                                                "bg5=(%d,%d,%d) bg6=(%d,%d,%d) bg=(%d,%d,%d)\n",
+                                                gp(56, 68, 0), gp(56, 68, 1), gp(56, 68, 2),
+                                                gp(68, 68, 0), gp(68, 68, 1), gp(68, 68, 2),
+                                                gp(88, 68, 0), gp(88, 68, 1), gp(88, 68, 2),
+                                                gp(72, 80, 0), gp(72, 80, 1), gp(72, 80, 2),
+                                                gp(80, 80, 0), gp(80, 80, 1), gp(80, 80, 2),
+                                                gp(128, 96, 0), gp(128, 96, 1), gp(128, 96, 2),
+                                                gp(128, 100, 0), gp(128, 100, 1), gp(128, 100, 2),
+                                                gp(192, 16, 0), gp(192, 16, 1), gp(192, 16, 2),
+                                                gp(192, 56, 0), gp(192, 56, 1), gp(192, 56, 2),
+                                                gp(192, 68, 0), gp(192, 68, 1), gp(192, 68, 2),
+                                                gp(128, 112, 0), gp(128, 112, 1), gp(128, 112, 2),
+                                                gp(128, 92, 0), gp(128, 92, 1), gp(128, 92, 2),
+                                                gp(192, 72, 0), gp(192, 72, 1), gp(192, 72, 2),
+                                                gp(192, 80, 0), gp(192, 80, 1), gp(192, 80, 2),
+                                                gp(180, 16, 0), gp(180, 16, 1), gp(180, 16, 2),
+                                                gp(204, 16, 0), gp(204, 16, 1), gp(204, 16, 2),
+                                                gp(8, 8, 0), gp(8, 8, 1), gp(8, 8, 2));
+                                        result = -289;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(ral);
+                fb_win_scene_close(ral);
             }
         }
     } while (0);
