@@ -1,0 +1,1 @@
+{ "passes": [ { "blending": "translucent", "shader": "genericparticle", "textures": ["materials/prefract.tex", "materials/prefract_normal.tex"], "combos": { "REFRACT": 1 }, "constantshadervalues": { "ui_editor_properties_overbright": 1.0, "ui_editor_properties_refract_amount": 0.05 } } ] }

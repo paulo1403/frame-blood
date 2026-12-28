@@ -3394,6 +3394,9 @@ struct ParticleSystem {
     double warmup = 0.0;
     bool additive = false;
     bool opaque = false;
+    bool refract = false; /* M3.53 particle REFRACT combo */
+    double refract_amount = 0.05;
+    std::shared_ptr<Texture> normal_tex; /* REFRACT/LIGHTING normal map (textures[1]) */
     bool world_space = false;
     bool animation_random = false;
     double sequence_mult = 1.0;
@@ -16191,8 +16194,13 @@ static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const s
     if (const Json *combos = p0.get("combos"); combos && combos->type == Json::Obj) {
         for (const auto &kv : combos->o) {
             double cv = 0.0;
-            if (fb_json_num(&kv.second, cv) && cv != 0.0)
+            if (!fb_json_num(&kv.second, cv)) cv = 0.0;
+            if (cv == 0.0) continue;
+            if (kv.first == "REFRACT") {
+                ps->refract = true;
+            } else {
                 return refuse("particle shader combo '" + kv.first + "' unsupported");
+            }
         }
     }
     std::string blending = "translucent";
@@ -16209,24 +16217,39 @@ static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const s
     }
     if (const Json *cs = p0.get("constantshadervalues"); cs && cs->type == Json::Obj) {
         for (const auto &kv : cs->o) {
-            if (kv.first == "ui_editor_properties_overbright") {
+            std::string kl = kv.first;
+            std::transform(kl.begin(), kl.end(), kl.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+            if (kv.first == "ui_editor_properties_overbright" || kl == "overbright" || kl == "g_overbright") {
                 double ob = 1.0;
                 if (fb_json_num(&kv.second, ob) && std::isfinite(ob)) ps->overbright = std::clamp(ob, 0.0, 100.0);
+            } else if (kl.find("refract") != std::string::npos) {
+                double ra = 0.05;
+                if (fb_json_num(&kv.second, ra) && std::isfinite(ra)) ps->refract_amount = std::clamp(ra, -1.0, 1.0);
             } else {
                 return refuse("particle material constant '" + kv.first + "' unsupported");
             }
         }
     }
     std::string tex_raw;
+    std::string normal_raw;
     const Json *textures = p0.get("textures");
     if (textures && textures->type == Json::Arr && !textures->a.empty()) {
         const Json *t0 = fb_dyn_value(&textures->a[0]);
         if (t0 && t0->type == Json::Str) tex_raw = t0->s;
+        if (textures->a.size() >= 2) {
+            const Json *t1 = fb_dyn_value(&textures->a[1]);
+            if (t1 && t1->type == Json::Str) normal_raw = t1->s;
+        }
     }
     if (tex_raw.empty() || tex_raw.rfind("_rt_", 0) == 0) return refuse("particle material needs one texture");
     std::string terr;
     ps->tex = fb_load_texture(cache, tex_raw, matfile, terr);
     if (!ps->tex) return refuse(terr);
+    if (!normal_raw.empty() && normal_raw.rfind("_rt_", 0) != 0) {
+        std::string nterr;
+        ps->normal_tex = fb_load_texture(cache, normal_raw, matfile, nterr);
+        /* normal map is optional; ignore load failure */
+    }
     if (!ps->tex->frames.empty()) {
         const TexFrame &f0 = ps->tex->frames[0];
         for (const TexFrame &f : ps->tex->frames) {
@@ -22612,6 +22635,76 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                                 double sr = pr * cr * calpha, sg = pg * cg * calpha, sb = pb * cb * calpha,
                                        sa2 = pa * calpha;
                                 if (sa2 <= 0.0) continue;
+                                if (sys.refract) {
+                                    double nx = 0.0, ny = 0.0, nmask = 1.0;
+                                    if (sys.normal_tex && sys.normal_tex->valid_image(0)) {
+                                        const Texture *nt = sys.normal_tex.get();
+                                        int ntw = nt->image_w(0), nth = nt->image_h(0);
+                                        const uint8_t *nrgba = nt->image_rgba(0);
+                                        bool nnearest = nt->nearest;
+                                        double nr = 0, ng = 0, nb = 0, na = 1;
+                                        if (nrgba && ntw > 0 && nth > 0) {
+                                            if (nnearest) {
+                                                int txp = std::clamp((int)std::floor(su * ntw), 0, ntw - 1);
+                                                int typ = std::clamp((int)std::floor(sv * nth), 0, nth - 1);
+                                                const uint8_t *p = nrgba + ((size_t)typ * (size_t)ntw + (size_t)txp) * 4;
+                                                nr = p[0] / 255.0; ng = p[1] / 255.0; nb = p[2] / 255.0; na = p[3] / 255.0;
+                                            } else {
+                                                const double fx = su * ntw - 0.5, fy = sv * nth - 0.5;
+                                                const double flx = std::floor(fx), fly = std::floor(fy);
+                                                const double wx = fx - flx, wy = fy - fly;
+                                                int ix0 = (int)flx, iy0 = (int)fly, ix1 = ix0 + 1, iy1 = iy0 + 1;
+                                                ix0 = std::clamp(ix0, 0, ntw - 1); ix1 = std::clamp(ix1, 0, ntw - 1);
+                                                iy0 = std::clamp(iy0, 0, nth - 1); iy1 = std::clamp(iy1, 0, nth - 1);
+                                                const uint8_t *p00 = nrgba + ((size_t)iy0 * (size_t)ntw + (size_t)ix0) * 4;
+                                                const uint8_t *p10 = nrgba + ((size_t)iy0 * (size_t)ntw + (size_t)ix1) * 4;
+                                                const uint8_t *p01 = nrgba + ((size_t)iy1 * (size_t)ntw + (size_t)ix0) * 4;
+                                                const uint8_t *p11 = nrgba + ((size_t)iy1 * (size_t)ntw + (size_t)ix1) * 4;
+                                                const double w00 = (1 - wx) * (1 - wy), w10 = wx * (1 - wy);
+                                                const double w01 = (1 - wx) * wy, w11 = wx * wy;
+                                                const double a00 = p00[3] / 255.0, a10 = p10[3] / 255.0;
+                                                const double a01 = p01[3] / 255.0, a11 = p11[3] / 255.0;
+                                                nr = (p00[0] * a00 * w00 + p10[0] * a10 * w10 + p01[0] * a01 * w01 + p11[0] * a11 * w11) / 255.0;
+                                                ng = (p00[1] * a00 * w00 + p10[1] * a10 * w10 + p01[1] * a01 * w01 + p11[1] * a11 * w11) / 255.0;
+                                                nb = (p00[2] * a00 * w00 + p10[2] * a10 * w10 + p01[2] * a01 * w01 + p11[2] * a11 * w11) / 255.0;
+                                                na = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
+                                            }
+                                        }
+                                        nx = na * 2.0 - 1.0;
+                                        ny = ng * 2.0 - 1.0;
+                                        nmask = nr;
+                                    }
+                                    double off_u = sys.refract_amount * nx * nmask * calpha;
+                                    double off_v = sys.refract_amount * ny * nmask * calpha;
+                                    double px_off = off_u * (double)ow;
+                                    double py_off = off_v * (double)oh;
+                                    double cpx = (double)x + 0.5 + px_off;
+                                    double cpy = (double)y + 0.5 + py_off;
+                                    double cfx = cpx - 0.5, cfy = cpy - 0.5;
+                                    int ix0 = (int)std::floor(cfx), iy0 = (int)std::floor(cfy);
+                                    double wx = cfx - (double)ix0, wy = cfy - (double)iy0;
+                                    int ix1 = ix0 + 1, iy1 = iy0 + 1;
+                                    ix0 = std::clamp(ix0, 0, ow - 1);
+                                    ix1 = std::clamp(ix1, 0, ow - 1);
+                                    iy0 = std::clamp(iy0, 0, oh - 1);
+                                    iy1 = std::clamp(iy1, 0, oh - 1);
+                                    float *q00 = canvas.data() + ((size_t)iy0 * (size_t)ow + (size_t)ix0) * 4;
+                                    float *q10 = canvas.data() + ((size_t)iy0 * (size_t)ow + (size_t)ix1) * 4;
+                                    float *q01 = canvas.data() + ((size_t)iy1 * (size_t)ow + (size_t)ix0) * 4;
+                                    float *q11 = canvas.data() + ((size_t)iy1 * (size_t)ow + (size_t)ix1) * 4;
+                                    double w00 = (1 - wx) * (1 - wy), w10 = wx * (1 - wy);
+                                    double w01 = (1 - wx) * wy, w11 = wx * wy;
+                                    double rsum = q00[0] * w00 + q10[0] * w10 + q01[0] * w01 + q11[0] * w11;
+                                    double gsum = q00[1] * w00 + q10[1] * w10 + q01[1] * w01 + q11[1] * w11;
+                                    double bsum = q00[2] * w00 + q10[2] * w10 + q01[2] * w01 + q11[2] * w11;
+                                    double asum = q00[3] * w00 + q10[3] * w10 + q01[3] * w01 + q11[3] * w11;
+                                    double bgr = (asum > 1e-6) ? (rsum / asum) : 0.0;
+                                    double bgg = (asum > 1e-6) ? (gsum / asum) : 0.0;
+                                    double bgb = (asum > 1e-6) ? (bsum / asum) : 0.0;
+                                    sr *= bgr;
+                                    sg *= bgg;
+                                    sb *= bgb;
+                                }
                                 fb_xf_premul(look.xf, look.post, sr, sg, sb, sa2);
                                 float *dst = row + (size_t)x * 4;
                                 if (sys.additive) {
@@ -29296,6 +29389,41 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -494;
             }
         }
+        /* M3.53 particle REFRACT combo. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-prefract";
+            char diag[4096];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) != 0 || !fx) {
+                return -498;
+            }
+            if (strstr(diag, "particle shader combo 'REFRACT' unsupported") != nullptr) {
+                fb_win_scene_close(fx);
+                return -498;
+            }
+            const int W = 64, H = 36;
+            std::vector<uint8_t> img((size_t)W * H * 4);
+            auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+            auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                       std::abs(at(x, y, 0) - B) <= tol;
+            };
+            fb_win_scene_set_time(fx, 0.0);
+            if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                fb_win_scene_close(fx);
+                return -499;
+            }
+            if (at(32, 18, 3) < 10) {
+                fb_win_scene_close(fx);
+                return -500;
+            }
+            if (!near3(2, 2, 26, 51, 77, 4)) {
+                fb_win_scene_close(fx);
+                return -501;
+            }
+            fb_win_scene_close(fx);
+        }
         return 0;
     }
     return 0;
@@ -29328,6 +29456,8 @@ struct FbGpu {
     ID3D11PixelShader *ps_rays_blur = nullptr;    /* M3.18 godrays pass 2/3 gaussian */
     ID3D11PixelShader *ps_rays_combine = nullptr; /* M3.18 godrays pass 4 combine */
     ID3D11PixelShader *ps_blend = nullptr;        /* M3.41 object colorBlendMode composite */
+    ID3D11PixelShader *ps_refract = nullptr;      /* M3.53 particle REFRACT dedicated PS */
+    ID3D11Buffer *cb_refract = nullptr;           /* M3.53 refract amount + inv size + overbright */
     ID3D11InputLayout *layout = nullptr;
     ID3D11BlendState *blend = nullptr;
     ID3D11BlendState *blend_add = nullptr; /* additive particle blending (ONE, ONE) */
@@ -30390,6 +30520,34 @@ const char kFbGpuRaysCombinePS[] =
  * background (tex1) using the object colorBlendMode stored in brow.x. Straight decode, stock
  * ApplyBlending(bg, fg, fa) (same table as CPU fb_apply_blending3/fb_ab), out alpha =
  * fa + ba*(1-fa), result premultiplied and written directly (blend state NONE). */
+const char kFbGpuRefractPS[] =
+    "cbuffer RefractParams : register(b0) { float4 rp; };\n"
+    "Texture2D tex0 : register(t0);\n"
+    "Texture2D tex1 : register(t1);\n"
+    "Texture2D tex2 : register(t2);\n"
+    "SamplerState smp0 : register(s0);\n"
+    "SamplerState smp1 : register(s1);\n"
+    "struct PSIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 col : COLOR0; };\n"
+    "float4 main(PSIn i) : SV_Target {\n"
+    "    float4 pc = tex0.Sample(smp0, i.uv);\n"
+    "    float4 nc = tex1.Sample(smp0, i.uv);\n"
+    "    float nx = nc.a * 2.0 - 1.0;\n"
+    "    float ny = nc.g * 2.0 - 1.0;\n"
+    "    float nmask = nc.r;\n"
+    "    float2 screenUV = i.pos.xy * float2(rp.y, rp.z);\n"
+    "    float2 off = rp.x * float2(nx, ny) * nmask * i.col.a;\n"
+    "    float2 refractUV = screenUV + off;\n"
+    "    refractUV = clamp(refractUV, 0.0, 1.0);\n"
+    "    float4 bg = tex2.Sample(smp1, refractUV);\n"
+    "    float bga = max(bg.a, 1e-6);\n"
+    "    float3 bgStraight = bg.rgb / bga;\n"
+    "    if (bg.a <= 1e-6) bgStraight = float3(0.0, 0.0, 0.0);\n"
+    "    float4 color = i.col * pc;\n"
+    "    color.rgb *= bgStraight;\n"
+    "    color.rgb *= rp.w;\n"
+    "    return color;\n"
+    "}\n";
+
 const char kFbGpuBlendPS[] =
     "cbuffer BlendParams : register(b0) { float4 brow; };\n"
     "Texture2D tex0 : register(t0);\n"
@@ -30656,6 +30814,7 @@ static void fb_gpu_destroy(FbGpu *g) {
     g->rt_snap_w = g->rt_snap_h = 0;
     g->rt_snap_fmt = DXGI_FORMAT_UNKNOWN;
     if (g->cb_blur) g->cb_blur->Release();
+    if (g->cb_refract) g->cb_refract->Release();
     if (g->cb_color) g->cb_color->Release();
     if (g->cb_shader) g->cb_shader->Release();
     if (g->cb_shader_vs) g->cb_shader_vs->Release();
@@ -30675,6 +30834,7 @@ static void fb_gpu_destroy(FbGpu *g) {
     if (g->ps_rays_blur) g->ps_rays_blur->Release();
     if (g->ps_rays_combine) g->ps_rays_combine->Release();
     if (g->ps_blend) g->ps_blend->Release();
+    if (g->ps_refract) g->ps_refract->Release();
     if (g->blend_none) g->blend_none->Release();
     if (g->vb) g->vb->Release();
     for (auto &kv : g->srvs)
@@ -31136,7 +31296,8 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
                                 &g->ps_rays_blur) ||
                 !compile_ray_ps(kFbGpuRaysCombinePS, sizeof(kFbGpuRaysCombinePS) - 1, "fb_scene_rays_combine_ps",
                                 &g->ps_rays_combine) ||
-                !compile_ray_ps(kFbGpuBlendPS, sizeof(kFbGpuBlendPS) - 1, "fb_scene_blend_ps", &g->ps_blend))
+                !compile_ray_ps(kFbGpuBlendPS, sizeof(kFbGpuBlendPS) - 1, "fb_scene_blend_ps", &g->ps_blend) ||
+                !compile_ray_ps(kFbGpuRefractPS, sizeof(kFbGpuRefractPS) - 1, "fb_scene_refract_ps", &g->ps_refract))
                 return fail(-3);
         }
 
@@ -31180,6 +31341,18 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
             hr = dev->CreateBuffer(&cbd, nullptr, &g->cb_blur);
             if (FAILED(hr) || !g->cb_blur) {
                 d.add("CreateBuffer (blur constants) failed (0x%08lx)", (unsigned long)hr);
+                return fail(-3);
+            }
+        }
+        {
+            D3D11_BUFFER_DESC cbd = {};
+            cbd.ByteWidth = 16;
+            cbd.Usage = D3D11_USAGE_DYNAMIC;
+            cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+            cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            hr = dev->CreateBuffer(&cbd, nullptr, &g->cb_refract);
+            if (FAILED(hr) || !g->cb_refract) {
+                d.add("CreateBuffer (refract constants) failed (0x%08lx)", (unsigned long)hr);
                 return fail(-3);
             }
         }
@@ -31589,6 +31762,10 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         bool point;
         bool wrap;
         int blend; /* 0 premultiplied alpha, 1 additive (particles) */
+        bool refract = false; /* M3.53 particle REFRACT */
+        float refract_amount = 0.05f;
+        float refract_overbright = 1.0f;
+        ID3D11ShaderResourceView *normal_srv = nullptr; /* M3.53 refract normal map */
         bool blur; /* M3.2d: render via offscreen ping-pong blur before compositing */
         int blur_x, blur_y; /* box radii in pixels (0..64) */
         UINT comp; /* vertex offset of the fullscreen composite quad */
@@ -31999,8 +32176,14 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                                     corner[k].a = ca;
                                 }
                                 for (int k = 0; k < 6; k++) verts[cursor + k] = corner[order[k]];
+                                ID3D11ShaderResourceView *normal_srv = g->white_srv;
+                                if (sys.normal_tex) {
+                                    auto nit = g->srvs.find(std::make_pair(sys.normal_tex.get(), 0));
+                                    if (nit != g->srvs.end()) normal_srv = nit->second;
+                                }
                                 items.push_back({cursor, tx.srv, tx.point, false,
-                                                 sys.additive ? 1 : 0, false, 0, 0, 0, plook.xf, plook.post});
+                                                 sys.additive ? 1 : 0, sys.refract, (float)sys.refract_amount,
+                                                 (float)sys.overbright, normal_srv, false, 0, 0, 0, plook.xf, plook.post});
                                 cursor += 6;
                             };
                             if (sys.renderer_kind == 3) {
@@ -32125,7 +32308,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                         corner[k].a = pca;
                     }
                     for (int k = 0; k < 6; k++) verts[cursor + k] = corner[order[k]];
-                    items.push_back({cursor, pit->second, ptx->nearest, false, 0, false, 0, 0, 0, plook.xf, plook.post});
+                    items.push_back({cursor, pit->second, ptx->nearest, false, 0, false, 0.05f, 1.0f, nullptr, false, 0, 0, 0, plook.xf, plook.post});
                     cursor += 6;
                 }
                 /* M3.2r: channel submeshes drawn after the primary mesh, alpha scaled by extra-track weight. */
@@ -32164,7 +32347,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                             c4[k].a = pca * cw_mul;
                         }
                         for (int k = 0; k < 6; k++) verts[cursor + k] = c4[order[k]];
-                        items.push_back({cursor, cit->second, ctx->nearest, false, 0, false, 0, 0, 0, plook.xf, plook.post});
+                        items.push_back({cursor, cit->second, ctx->nearest, false, 0, false, 0.05f, 1.0f, nullptr, false, 0, 0, 0, plook.xf, plook.post});
                         cursor += 6;
                     }
                     if (overflow) break;
@@ -32353,7 +32536,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                     bstage++;
                 }
             }
-            items.push_back({cursor, srv, point, look.has_scroll, 0,
+            items.push_back({cursor, srv, point, look.has_scroll, 0, false, 0.05f, 1.0f, nullptr,
                              dir_blur || brx > 0 || bry > 0 || look.glow || do_px || do_chroma || do_shader, brx,
                              bry, 0, look.xf, look.post, dir_blur, dir_x, dir_y, dir_r, look.glow,
                              (float)look.glow_intensity, look.glow_bright_pass, (float)look.glow_threshold, do_px,
@@ -33365,6 +33548,31 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 ctx->PSSetShaderResources(0, 1, &ns);
                 continue;
             }
+            if (it.refract) {
+                /* M3.53: capture destination, then draw refract particles with dedicated PS. */
+                ctx->OMSetRenderTargets(0, nullptr, nullptr);
+                (void)fb_gpu_snapshot_capture(g, ctx, view);
+                ctx->OMSetRenderTargets(1, rtvs, nullptr);
+                ctx->OMSetBlendState(it.blend == 1 ? g->blend_add : g->blend, nullptr, 0xFFFFFFFFu);
+                ID3D11SamplerState *smp = g->sampler_linear;
+                ctx->PSSetShader(g->ps_refract, nullptr, 0);
+                ctx->PSSetSamplers(0, 1, &smp);
+                ID3D11SamplerState *smp1 = g->sampler_linear;
+                ctx->PSSetSamplers(1, 1, &smp1);
+                ID3D11ShaderResourceView *rsrvs[3] = {it.srv, it.normal_srv ? it.normal_srv : g->white_srv, g->rt_snap_srv};
+                ctx->PSSetShaderResources(0, 3, rsrvs);
+                D3D11_MAPPED_SUBRESOURCE rm = {};
+                if (SUCCEEDED(ctx->Map(g->cb_refract, 0, D3D11_MAP_WRITE_DISCARD, 0, &rm)) && rm.pData) {
+                    float rows[4] = {it.refract_amount, 1.0f / (float)out_w, 1.0f / (float)out_h, it.refract_overbright};
+                    memcpy(rm.pData, rows, sizeof(rows));
+                    ctx->Unmap(g->cb_refract, 0);
+                }
+                ID3D11Buffer *rcb[1] = {g->cb_refract};
+                ctx->PSSetConstantBuffers(0, 1, rcb);
+                ctx->Draw(it.count, it.start);
+                ID3D11ShaderResourceView *ns[3] = {nullptr, nullptr, nullptr};
+                ctx->PSSetShaderResources(0, 3, ns);
+            } else {
             ctx->OMSetBlendState(it.blend == 1 ? g->blend_add : g->blend, nullptr, 0xFFFFFFFFu);
             ID3D11SamplerState *smp;
             if (it.wrap) smp = it.point ? g->sampler_point_wrap : g->sampler_linear_wrap;
@@ -33373,6 +33581,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
             ctx->PSSetShaderResources(0, 1, &it.srv);
             set_color_cb(it.xf, it.post, it.blend_rows.data());
             ctx->Draw(it.count, it.start);
+            }
         }
         ID3D11ShaderResourceView *null_srv = nullptr;
         ctx->PSSetShaderResources(0, 1, &null_srv);
@@ -38108,6 +38317,56 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                                     /* layer centre at (24,18) -> (96,72); GPU render target is RGBA. */
                                     if (!close_to(gp(96, 72, 0), 200, 9) || !close_to(gp(96, 72, 1), 80, 9) ||
                                         !close_to(gp(96, 72, 2), 40, 9)) result = -321;
+                                }
+                            }
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(tls);
+                fb_win_scene_close(tls);
+            }
+        }
+        /* M3.53 particle REFRACT GPU vs CPU at 256x144. */
+        if (result == 0) {
+            const char *tdir = "tests/fixtures/we-prefract";
+            FbScene *tls = nullptr;
+            char tdiag[4096];
+            tdiag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)tdir, strlen(tdir), &tls, tdiag, sizeof(tdiag)) != 0 || !tls) {
+                result = -322;
+            } else {
+                if (strstr(tdiag, "particle shader combo 'REFRACT' unsupported") != nullptr) {
+                    result = -322;
+                } else if (fb_win_scene_gpu_prepare(tls, dev, ctx, nullptr, 0) != 0) {
+                    result = -322;
+                } else {
+                    if (fb_win_scene_gpu_draw(tls, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -323;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mt = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mt);
+                        if (FAILED(hr) || !mt.pData) {
+                            result = -323;
+                        } else {
+                            if (fb_win_scene_compose(tls, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                ctx->Unmap(staging, 0);
+                                result = -323;
+                            } else {
+                                size_t badT = 0;
+                                int mdT = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mt.pData), mt.RowPitch,
+                                                    cpu.data(), W, H, &badT, &mdT)) {
+                                    ctx->Unmap(staging, 0);
+                                    result = -324;
+                                } else {
+                                    const uint8_t *g = reinterpret_cast<const uint8_t *>(mt.pData);
+                                    auto gp = [&](int x, int y, int ch) {
+                                        return (int)g[(size_t)y * mt.RowPitch + (size_t)x * 4 + ch];
+                                    };
+                                    auto close_to = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                                    ctx->Unmap(staging, 0);
+                                    if (gp(128, 72, 3) < 1) result = -325; /* center has particle */
                                 }
                             }
                         }
