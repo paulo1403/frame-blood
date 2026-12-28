@@ -2075,7 +2075,7 @@ struct LayerTween {
  * Built-in stock effect names recognised by path (effects/<kind>/effect.json) or by the
  * project-local effect definition/material text. Parameters are read from every pass's
  * constantshadervalues with the editor's ui_editor_properties_* uniforms. */
-enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26, WaterRipple = 27, WaterFlow = 28, Spin = 29, GodRays = 30, Shine = 31, Clouds = 32, Vhs = 33, Iris = 34, Perspective = 35, ColorKey = 36, Fisheye = 37, Reflection = 38, Nitro = 39, Fire = 40, DepthParallax = 41, EdgeDetection = 42, Swing = 43, WaterCaustics = 44 };
+enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26, WaterRipple = 27, WaterFlow = 28, Spin = 29, GodRays = 30, Shine = 31, Clouds = 32, Vhs = 33, Iris = 34, Perspective = 35, ColorKey = 36, Fisheye = 37, Reflection = 38, Nitro = 39, Fire = 40, DepthParallax = 41, EdgeDetection = 42, Swing = 43, WaterCaustics = 44, Twirl = 45 };
 
 constexpr double kBlurPxPerScale = 8.0;
 constexpr int kMaxBlurRadiusPx = 64;
@@ -2247,6 +2247,18 @@ struct ColorPost {
     double wc_persp_inv[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     const Texture *wc_mask_tex = nullptr, *wc_pattern_tex = nullptr, *wc_noise_tex = nullptr;
     const Texture *wc_offset_tex = nullptr, *wc_glow_tex = nullptr;
+    /* M3.36 stock twirl (twirl.vert/frag): radial swivel warp of the quad UV about center
+     * (aspect-scaled x, optional ELLIPTICAL axis/ratio, INNER inverse distance, NOISE
+     * modulation, REPEAT frac), feathered back to the plain uv; MASK samples the layer twice
+     * and mixes by the mask texture .r. tw_on gates the block; tw_noise/tw_mask_on are active
+     * only when their textures loaded; tw_aspect = L.w / L.h. */
+    bool tw_on = false, tw_elliptical = true, tw_noise = false, tw_repeat = true, tw_inner = false;
+    bool tw_mask_on = false;
+    double tw_aspect = 1.0, tw_time = 0.0, tw_amount = 1.0, tw_speed = 1.0, tw_phase = 0.0;
+    double tw_center[2] = {0.5, 0.5};
+    double tw_size = 0.5, tw_feather = 0.002, tw_ratio = 1.0, tw_angle = 0.0;
+    double tw_noise_speed = 0.15, tw_noise_amount = 0.5;
+    const Texture *tw_mask_tex = nullptr, *tw_noise_tex = nullptr;
 };
 
 struct ShaderFx;
@@ -2434,6 +2446,20 @@ struct LayerEffect {
     bool wc_mask_combo = false, wc_perspective = false;
     double wc_persp_inv[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     std::shared_ptr<Texture> wc_mask, wc_pattern, wc_noise, wc_offset, wc_glowtex;
+    /* M3.36 stock twirl (twirl.vert/frag): g_SpinCenter = "center" vec2 (default "0.5 0.5"),
+     * g_Size = "size" (0.5, 0..1), g_Feather = "feather" (0.002, 0..0.2), g_Ratio = "ratio"
+     * (1.0, 0..10), g_Axis = "angle" (0.0, 0..3.141 radians), g_Amount = "amount" (1.0, 0..2),
+     * g_Speed = "speed" (1.0, -5..5), g_Phase = "phase" (0.0, time offset; unclamped),
+     * g_NoiseSpeed = "noisespeed" (0.15, 0..0.2), g_NoiseAmount = "noiseamount" (0.5, 0..1);
+     * combos ELLIPTICAL (1), NOISE (0), REPEAT (1), INNER (0), MASK (0; also active when
+     * textures[1] holds a mask texture). Mask texture from passes[].textures[1], noise texture
+     * from passes[].textures[2] (default util/noise, loaded when NOISE is on). */
+    double tw_center[2] = {0.5, 0.5};
+    double tw_size = 0.5, tw_feather = 0.002, tw_ratio = 1.0, tw_angle = 0.0, tw_amount = 1.0;
+    double tw_speed = 1.0, tw_phase = 0.0, tw_noise_speed = 0.15, tw_noise_amount = 0.5;
+    bool tw_elliptical = true, tw_noise_combo = false, tw_repeat = true, tw_inner = false;
+    bool tw_mask_combo = false;
+    std::shared_ptr<Texture> tw_mask, tw_noise;
     /* M3.18 stock godrays (half-res downsample/cast/gaussian/combine rays pipeline) */
     bool rays_noise = true;
     double rays_threshold = 0.5, rays_noise_amount = 0.4, rays_noise_smooth = 0.2;
@@ -8681,6 +8707,7 @@ static int fb_effect_kind_token(const std::string &text) {
      * replacement key; the non-stock workshop "water_caustics" shader must stay unsupported. */
     if (l.find("watercaustics") != std::string::npos) return (int)EffectKind::WaterCaustics;
     if (l.find("effects/caustics") != std::string::npos) return (int)EffectKind::WaterCaustics;
+    if (l.find("twirl") != std::string::npos) return (int)EffectKind::Twirl;
     return -1;
 }
 
@@ -13959,6 +13986,118 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &tex
             }
             break;
         }
+        case EffectKind::Twirl: {
+            /* M3.36 stock twirl (twirl.vert/frag): g_SpinCenter = "center" vec2 (default
+             * "0.5 0.5"), g_Size = "size" (0.5, 0..1), g_Feather = "feather" (0.002, 0..0.2),
+             * g_Ratio = "ratio" (1.0, 0..10), g_Axis = "angle" (0.0, 0..3.141 radians),
+             * g_Amount = "amount" (1.0, 0..2), g_Speed = "speed" (1.0, -5..5), g_Phase = "phase"
+             * (0.0, time offset; unclamped), g_NoiseSpeed = "noisespeed" (0.15, 0..0.2),
+             * g_NoiseAmount = "noiseamount" (0.5, 0..1). Combos ELLIPTICAL (1), NOISE (0),
+             * REPEAT (1), INNER (0), MASK (0; also active when a mask texture is supplied at
+             * passes[].textures[1], as in corpus passes). Mask texture from passes[].textures[1],
+             * noise texture from passes[].textures[2] (default util/noise, loaded when NOISE is
+             * on). Accepts ui_editor_properties_*, label aliases, lowercase and capitalized
+             * spellings. */
+            auto twnum = [&](std::initializer_list<const char *> keys, double fallback) {
+                for (const char *k : keys) {
+                    double v = 0.0;
+                    if (fb_passes_const_num(inst_passes, k, v)) return v;
+                    if (fb_passes_const_num(def_passes, k, v)) return v;
+                }
+                return fallback;
+            };
+            auto twvec = [&](std::initializer_list<const char *> keys, double *out, int n) {
+                for (const char *k : keys) {
+                    if (fb_passes_const_vec(inst_passes, k, out, n)) return true;
+                    if (fb_passes_const_vec(def_passes, k, out, n)) return true;
+                }
+                return false;
+            };
+            auto twcombo = [&](const char *name, double fallback) {
+                for (int sel = 0; sel < 2; sel++) {
+                    const Json *ps = sel == 0 ? inst_passes : def_passes;
+                    if (!ps || ps->type != Json::Arr) continue;
+                    for (int pi = (int)ps->a.size() - 1; pi >= 0; pi--) {
+                        const Json &p = ps->a[(size_t)pi];
+                        if (p.type != Json::Obj) continue;
+                        const Json *cb = p.get("combos");
+                        if (!cb || cb->type != Json::Obj) continue;
+                        const Json *cv = cb->get(name);
+                        if (!cv) continue;
+                        const Json *dv = fb_dyn_value(cv);
+                        double v = 0.0;
+                        if (dv && fb_json_num(dv, v)) return v;
+                        bool b = false;
+                        if (dv && fb_json_bool(dv, b)) return b ? 1.0 : 0.0;
+                    }
+                }
+                return fallback;
+            };
+            {
+                double ctr[2] = {0.5, 0.5};
+                twvec({"ui_editor_properties_center", "center", "Center", "spincenter", "SpinCenter"}, ctr, 2);
+                for (int k = 0; k < 2; k++) le.tw_center[k] = std::isfinite(ctr[k]) ? ctr[k] : 0.5;
+            }
+            le.tw_size = std::clamp(twnum({"ui_editor_properties_size", "size", "Size"}, 0.5), 0.0, 1.0);
+            le.tw_feather =
+                std::clamp(twnum({"ui_editor_properties_feather", "feather", "Feather"}, 0.002), 0.0, 0.2);
+            le.tw_ratio = std::clamp(twnum({"ui_editor_properties_ratio", "ratio", "Ratio"}, 1.0), 0.0, 10.0);
+            le.tw_angle = std::clamp(twnum({"ui_editor_properties_angle", "angle", "Angle"}, 0.0), 0.0, 3.141);
+            le.tw_amount = std::clamp(twnum({"ui_editor_properties_amount", "amount", "Amount"}, 1.0), 0.0, 2.0);
+            le.tw_speed = std::clamp(twnum({"ui_editor_properties_speed", "speed", "Speed"}, 1.0), -5.0, 5.0);
+            {
+                const double ph = twnum({"ui_editor_properties_time_offset", "ui_editor_properties_phase", "phase",
+                                         "Phase", "timeoffset", "time_offset"},
+                                        0.0);
+                le.tw_phase = std::isfinite(ph) ? ph : 0.0;
+            }
+            le.tw_noise_speed = std::clamp(
+                twnum({"ui_editor_properties_noise_speed", "ui_editor_properties_noisespeed", "noisespeed",
+                       "NoiseSpeed", "noise_speed"},
+                      0.15),
+                0.0, 0.2);
+            le.tw_noise_amount = std::clamp(
+                twnum({"ui_editor_properties_noise_amount", "ui_editor_properties_noiseamount", "noiseamount",
+                       "NoiseAmount", "noise_amount"},
+                      0.5),
+                0.0, 1.0);
+            le.tw_elliptical = twcombo("ELLIPTICAL", 1.0) != 0.0;
+            le.tw_noise_combo = twcombo("NOISE", 0.0) != 0.0;
+            le.tw_repeat = twcombo("REPEAT", 1.0) != 0.0;
+            le.tw_inner = twcombo("INNER", 0.0) != 0.0;
+            le.tw_mask_combo = twcombo("MASK", 0.0) != 0.0;
+            auto twpass_tex = [&](int idx) -> std::string {
+                for (int sel = 0; sel < 2; sel++) {
+                    const Json *ps = sel == 0 ? inst_passes : def_passes;
+                    if (!ps || ps->type != Json::Arr) continue;
+                    for (int pi = (int)ps->a.size() - 1; pi >= 0; pi--) {
+                        const Json &p = ps->a[(size_t)pi];
+                        if (p.type != Json::Obj) continue;
+                        const Json *ts = p.get("textures");
+                        if (!ts || ts->type != Json::Arr || idx >= (int)ts->a.size()) continue;
+                        std::string ref;
+                        if (fb_json_str(&ts->a[(size_t)idx], ref) && !ref.empty() && ref != "null") return ref;
+                    }
+                }
+                return std::string();
+            };
+            {
+                const std::string maskRef = twpass_tex(1);
+                if (!maskRef.empty()) {
+                    std::string terr;
+                    auto mtex = fb_load_texture(texcache, maskRef, file, terr);
+                    if (mtex && mtex->valid_image(0)) le.tw_mask = mtex;
+                }
+            }
+            if (le.tw_noise_combo) {
+                std::string noiseRef = twpass_tex(2);
+                if (noiseRef.empty()) noiseRef = "util/noise";
+                std::string terr;
+                auto ntex = fb_load_texture(texcache, noiseRef, file, terr);
+                if (ntex && ntex->valid_image(0)) le.tw_noise = ntex;
+            }
+            break;
+        }
         case EffectKind::CustomShader: {
             /* M3.4a/c: project-local GLSL-subset post-effect passes chained (passes[].shader;
              * pass N>0 reads pass N-1 output as its primary sampler; passes[].textures maps
@@ -16536,6 +16675,11 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                 (ef.wc_pattern || ef.wc_noise || ef.wc_offset || ef.wc_glowtex) &&
                 std::fabs(ef.wc_speed) > 1e-12)
                 fx_playing = true;
+            /* M3.36 twirl: radial swivel animation / noise scroll is driven by time when speed != 0
+             * or (NOISE and noiseSpeed > 0). */
+            if (ef.kind == EffectKind::Twirl &&
+                (std::fabs(ef.tw_speed) > 1e-12 || (ef.tw_noise_combo && ef.tw_noise_speed > 1e-12)))
+                fx_playing = true;
             /* M3.31 depthparallax is cursor-driven, not time-driven: left out of fx_playing just like
              * parallaxDepth layers (the host recomposites on cursor movement, not on a clock). */
             auto animating = [](const Timeline &tl) { return tl.any() && !tl.paused; };
@@ -17307,6 +17451,97 @@ static void fb_swing_eval(const ColorPost &post, double u, double v, double *out
     if (outUV) {
         outUV[0] = u + (tcx - u) * mask;
         outUV[1] = v + (tcy - v) * mask;
+    }
+}
+
+/* M3.36 stock twirl (twirl.vert/frag): GPU vertex exports v_TexCoord = (u, v, aspect,
+ * sin(t*speed + phase*6.28318530718)*amount) with aspect = L.w / L.h; fragment:
+ * tc = (u, v) - center; tc.x *= aspect;
+ * ELLIPTICAL: tc = rotateVec2(tc, angle); tc.x *= ratio;
+ * feather = smoothstep(size + feather + 0.00001, size - feather, length(tc)) (literal GLSL
+ * clamp smoothstep, reversed edges included);
+ * dist = INNER ? (1 / length(tc)) * size : length(tc) / size (guards identical on CPU/GPU:
+ * INNER with length < 1e-9 -> dist 0; non-INNER with size < 1e-9 -> dist 0);
+ * anim = w * dist; NOISE: anim += sin(noise((t*0.08333333, t*0.02777777)*noiseSpeed).r *
+ * 3.141 * 2) * noiseAmount * dist (noise raw .r wrap-linear);
+ * tc = rotateVec2(tc, anim); ELLIPTICAL: tc.x /= ratio (|ratio| < 1e-9 -> divide by 1,
+ * identical CPU/GPU); tc = rotateVec2(tc, -angle); tc.x /= aspect; tc += center;
+ * REPEAT: tc = frac(tc); finalUV = mix((u, v), tc, feather). MASK: mask = maskTex(u, v).r
+ * (raw .r wrap-linear); stock samples the layer twice: mix(tex0(uv), tex0(finalUV), mask).
+ * Writes finalUV into outUV and the mask value into outMask when non-null. */
+static void fb_twirl_eval(const ColorPost &post, double u, double v, double *outUV, double *outMask) {
+    const double aspect = post.tw_aspect > 1e-9 ? post.tw_aspect : 1.0;
+    auto sstep = [](double e0, double e1, double x) {
+        const double d = e1 - e0;
+        if (std::fabs(d) < 1e-09) return x >= e0 ? 1.0 : 0.0;
+        double q = std::clamp((x - e0) / d, 0.0, 1.0);
+        return q * q * (3.0 - 2.0 * q);
+    };
+    double tx = (u - post.tw_center[0]) * aspect;
+    double ty = v - post.tw_center[1];
+    const double ca = std::cos(post.tw_angle), sa = std::sin(post.tw_angle);
+    if (post.tw_elliptical) {
+        const double rx = tx * ca - ty * sa;
+        const double ry = tx * sa + ty * ca;
+        tx = rx * post.tw_ratio;
+        ty = ry;
+    }
+    const double len = std::sqrt(tx * tx + ty * ty);
+    const double feather = sstep(post.tw_size + post.tw_feather + 0.00001, post.tw_size - post.tw_feather, len);
+    double dist;
+    if (post.tw_inner) {
+        dist = len < 1e-9 ? 0.0 : (1.0 / len) * post.tw_size;
+    } else {
+        dist = post.tw_size > 1e-9 ? len / post.tw_size : 0.0;
+    }
+    double anim = std::sin(post.tw_time * post.tw_speed + post.tw_phase * 6.28318530718) * post.tw_amount * dist;
+    if (post.tw_noise && post.tw_noise_tex) {
+        const Texture *nt = post.tw_noise_tex;
+        const int nw = nt->image_w(0), nh = nt->image_h(0);
+        const uint8_t *nrgba = nt->image_rgba(0);
+        if (nrgba && nw > 0 && nh > 0) {
+            double r = 0, g = 0, b = 0, a = 0;
+            fb_texel_raw(nrgba, nw, nh, nt->nearest, true,
+                         (post.tw_time * 0.08333333) * post.tw_noise_speed,
+                         (post.tw_time * 0.02777777) * post.tw_noise_speed, r, g, b, a);
+            anim += std::sin(r * 3.141 * 2.0) * post.tw_noise_amount * dist;
+        }
+    }
+    const double c2 = std::cos(anim), s2 = std::sin(anim);
+    double qx = tx * c2 - ty * s2;
+    double qy = tx * s2 + ty * c2;
+    if (post.tw_elliptical) {
+        const double rdiv = std::fabs(post.tw_ratio) > 1e-9 ? post.tw_ratio : 1.0;
+        qx /= rdiv;
+        const double ux = qx * ca + qy * sa;
+        const double uy = -qx * sa + qy * ca;
+        qx = ux;
+        qy = uy;
+    }
+    qx /= aspect;
+    qx += post.tw_center[0];
+    qy += post.tw_center[1];
+    if (post.tw_repeat) {
+        qx -= std::floor(qx);
+        qy -= std::floor(qy);
+    }
+    if (outUV) {
+        outUV[0] = u + (qx - u) * feather;
+        outUV[1] = v + (qy - v) * feather;
+    }
+    if (outMask) {
+        double m = 1.0;
+        if (post.tw_mask_on && post.tw_mask_tex) {
+            const Texture *mt = post.tw_mask_tex;
+            const int mw = mt->image_w(0), mh = mt->image_h(0);
+            const uint8_t *mrgba = mt->image_rgba(0);
+            if (mrgba && mw > 0 && mh > 0) {
+                double r = 0, g = 0, b = 0, a = 0;
+                fb_texel_raw(mrgba, mw, mh, mt->nearest, true, u, v, r, g, b, a);
+                m = r;
+            }
+        }
+        *outMask = m;
     }
 }
 
@@ -18431,6 +18666,31 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
             cp.wc_noise_tex = ef.wc_noise.get();
             cp.wc_offset_tex = ef.wc_offset.get();
             cp.wc_glow_tex = ef.wc_glowtex.get();
+            break;
+        }
+        case EffectKind::Twirl: {
+            ColorPost &cp = lk.post;
+            cp.tw_on = true;
+            cp.tw_elliptical = ef.tw_elliptical;
+            cp.tw_noise = ef.tw_noise_combo && ef.tw_noise != nullptr;
+            cp.tw_repeat = ef.tw_repeat;
+            cp.tw_inner = ef.tw_inner;
+            cp.tw_mask_on = ef.tw_mask != nullptr;
+            cp.tw_aspect = L.h > 1e-9 ? L.w / L.h : 1.0;
+            cp.tw_time = t;
+            cp.tw_amount = ef.tw_amount;
+            cp.tw_speed = ef.tw_speed;
+            cp.tw_phase = ef.tw_phase;
+            cp.tw_center[0] = ef.tw_center[0];
+            cp.tw_center[1] = ef.tw_center[1];
+            cp.tw_size = ef.tw_size;
+            cp.tw_feather = ef.tw_feather;
+            cp.tw_ratio = ef.tw_ratio;
+            cp.tw_angle = ef.tw_angle;
+            cp.tw_noise_speed = ef.tw_noise_speed;
+            cp.tw_noise_amount = ef.tw_noise_amount;
+            cp.tw_mask_tex = ef.tw_mask.get();
+            cp.tw_noise_tex = ef.tw_noise.get();
             break;
         }
         case EffectKind::GodRays:
@@ -19559,6 +19819,39 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                     };
                     double pr, pg, pb, pa;
                     sample_ltex(su, sv, pr, pg, pb, pa, look.has_scroll);
+                    if (look.post.tw_on) {
+                        /* M3.36 stock twirl: radial swivel warp of the quad UV (u,v). The warped
+                         * quad UV is mapped through the sprite-frame/scroll affine into
+                         * (t2u,t2v) and sampled like the primary sample; MASK samples the layer
+                         * twice and mixes the premultiplied samples by maskTex(u,v).r (pr.. is
+                         * already tex0(uv)), mirroring stock mix(tex0(uv), tex0(twirlUV), mask).
+                         * GPU runs the same block on its interpolated i.uv, exact for identity
+                         * frame/scroll (same caveat as swing/perspective). */
+                        double twuv[2] = {u, v};
+                        double twm = 1.0;
+                        fb_twirl_eval(look.post, u, v, twuv, &twm);
+                        double t2u = sp_u0 + sp_ax * twuv[0] + sp_bx * twuv[1];
+                        double t2v = sp_v0 + sp_ay * twuv[0] + sp_by * twuv[1];
+                        if (look.has_scroll) {
+                            t2u = t2u * look.u_scale + look.u_add;
+                            t2v = t2v * look.v_scale + look.v_add;
+                            t2u -= std::floor(t2u);
+                            t2v -= std::floor(t2v);
+                        }
+                        double tr, tg, tb, ta;
+                        sample_ltex(t2u, t2v, tr, tg, tb, ta, look.has_scroll);
+                        if (look.post.tw_mask_on) {
+                            pr += (tr - pr) * twm;
+                            pg += (tg - pg) * twm;
+                            pb += (tb - pb) * twm;
+                            pa += (ta - pa) * twm;
+                        } else {
+                            pr = tr;
+                            pg = tg;
+                            pb = tb;
+                            pa = ta;
+                        }
+                    }
                     if (look.post.edge_on) {
                         /* M3.32 stock edgedetection (edgedetection.vert/frag): 3x3 Sobel on the
                          * layer's straight RGB around the warped sample UV (su,sv). Stock
@@ -25868,6 +26161,62 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -426;
             }
         }
+        /* M3.36 stock twirl: radial swivel UV warp of the quad UV with feather blend back to
+         * the plain uv and MASK two-sample premultiplied mix (mask .r, wrap-linear raw).
+         * Fixture we-twirl: 64x36 clear 0.1 0.2 0.3, 16x16 block/gradient layer at (32,18)
+         * size 24x24 (aspect 1), 16x16 mask r=x*17, center "0.5 0.5", size 0.5, feather 0.05,
+         * ratio 1.0, angle 0.0, amount 1.0, speed 1.0, phase 0.0, ELLIPTICAL=1 NOISE=0
+         * REPEAT=0 INNER=0 MASK=1. Expected values from calc_twirl.js (independent node
+         * reference of twirl.vert/frag + clamp-bilinear layer / wrap-linear mask sampling):
+         * t=0 (anim 0 -> identity) (26,10) R198 G108 B144, (36,10) R40 G99 B92; t=1.5
+         * (37,13) R88 G80 B52, (38,15) R197 G175 B72, (38,14) R197 G142 B78, (39,8) R72 G113
+         * B95 (feather 0.435), (40,26) R207 G89 B125 (feather 0.487), (32,22) R154 G175 B94;
+         * clear bg (8,8) R26 G51 B77. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-twirl";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "unsupported") != nullptr || strstr(diag, "ignored") != nullptr ||
+                    !fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -430;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto inr = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -431;
+                }
+                if (!inr(at(26, 10, 0), 144, 9) || !inr(at(26, 10, 1), 108, 9) || !inr(at(26, 10, 2), 198, 9) ||
+                    !inr(at(36, 10, 0), 92, 9) || !inr(at(36, 10, 1), 99, 9) || !inr(at(36, 10, 2), 40, 9)) {
+                    fb_win_scene_close(fx);
+                    return -432;
+                }
+                fb_win_scene_set_time(fx, 1.5);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -433;
+                }
+                if (!inr(at(37, 13, 0), 52, 9) || !inr(at(37, 13, 1), 80, 9) || !inr(at(37, 13, 2), 88, 9) ||
+                    !inr(at(38, 15, 0), 72, 9) || !inr(at(38, 15, 1), 175, 9) || !inr(at(38, 15, 2), 197, 9) ||
+                    !inr(at(38, 14, 0), 78, 9) || !inr(at(38, 14, 1), 142, 9) || !inr(at(38, 14, 2), 197, 9) ||
+                    !inr(at(39, 8, 0), 95, 9) || !inr(at(39, 8, 1), 113, 9) || !inr(at(39, 8, 2), 72, 9) ||
+                    !inr(at(40, 26, 0), 125, 9) || !inr(at(40, 26, 1), 89, 9) || !inr(at(40, 26, 2), 207, 9) ||
+                    !inr(at(32, 22, 0), 94, 9) || !inr(at(32, 22, 1), 175, 9) || !inr(at(32, 22, 2), 154, 9) ||
+                    !inr(at(8, 8, 0), 77, 4) || !inr(at(8, 8, 1), 51, 4) || !inr(at(8, 8, 2), 26, 4)) {
+                    fb_win_scene_close(fx);
+                    return -433;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -430;
+            }
+        }
         return 0;
     }
     return 0;
@@ -25946,7 +26295,7 @@ const char kFbGpuVS[] =
     "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.pos, 0.0, 1.0); o.uv = i.uv; o.col = i.col; return o; }\n";
 
 const char kFbGpuPS[] =
-    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; float4 rrow0; float4 rrow1; float4 rrow2; float4 wflow0; float4 wflow1; float4 wflow2; float4 spin0; float4 spin1; float4 spin2; float4 crow0; float4 crow1; float4 crow2; float4 crow3; float4 crow4; float4 crow5; float4 crow6; float4 crow7; float4 crow8; float4 crow9; float4 vhs0; float4 vhs1; float4 vhs2; float4 vhs3; float4 irow0; float4 irow1; float4 pxrow0; float4 pxrow1; float4 pxrow2; float4 ckrow0; float4 ckrow1; float4 ckrow2; float4 fsrow0; float4 fsrow1; float4 rfrow0; float4 rfrow1; float4 rfrow2; float4 rfrow3; float4 rfrow4; float4 nrow0; float4 nrow1; float4 nrow2; float4 nrow3; float4 nrow4; float4 nrow5; float4 frrow0; float4 frrow1; float4 frrow2; float4 frrow3; float4 frrow4; float4 dpr0; float4 dpr1; float4 dpr2; float4 erow0; float4 erow1; float4 erow2; float4 erow3; float4 swrow0; float4 swrow1; float4 swrow2; float4 swrow3; float4 wcrow0; float4 wcrow1; float4 wcrow2; float4 wcrow3; float4 wcrow4; float4 wcp0; float4 wcp1; float4 wcp2; };\n"
+    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; float4 rrow0; float4 rrow1; float4 rrow2; float4 wflow0; float4 wflow1; float4 wflow2; float4 spin0; float4 spin1; float4 spin2; float4 crow0; float4 crow1; float4 crow2; float4 crow3; float4 crow4; float4 crow5; float4 crow6; float4 crow7; float4 crow8; float4 crow9; float4 vhs0; float4 vhs1; float4 vhs2; float4 vhs3; float4 irow0; float4 irow1; float4 pxrow0; float4 pxrow1; float4 pxrow2; float4 ckrow0; float4 ckrow1; float4 ckrow2; float4 fsrow0; float4 fsrow1; float4 rfrow0; float4 rfrow1; float4 rfrow2; float4 rfrow3; float4 rfrow4; float4 nrow0; float4 nrow1; float4 nrow2; float4 nrow3; float4 nrow4; float4 nrow5; float4 frrow0; float4 frrow1; float4 frrow2; float4 frrow3; float4 frrow4; float4 dpr0; float4 dpr1; float4 dpr2; float4 erow0; float4 erow1; float4 erow2; float4 erow3; float4 swrow0; float4 swrow1; float4 swrow2; float4 swrow3; float4 wcrow0; float4 wcrow1; float4 wcrow2; float4 wcrow3; float4 wcrow4; float4 wcp0; float4 wcp1; float4 wcp2; float4 twrow0; float4 twrow1; float4 twrow2; float4 twrow3; };\n"
     "Texture2D tex0 : register(t0);\n"
     "Texture2D tex1 : register(t1);\n"
     "Texture2D tex2 : register(t2);\n"
@@ -25975,6 +26324,8 @@ const char kFbGpuPS[] =
     "Texture2D tex25 : register(t25);\n"
     "Texture2D tex26 : register(t26);\n"
     "Texture2D tex27 : register(t27);\n"
+    "Texture2D tex28 : register(t28);\n"
+    "Texture2D tex29 : register(t29);\n"
     "SamplerState smp0 : register(s0);\n"
     "SamplerState smp1 : register(s1);\n"
     "SamplerState smp2 : register(s2);\n"
@@ -26264,6 +26615,49 @@ const char kFbGpuPS[] =
     "        swtc.x /= swasp;\n"
     "        wwuv = lerp(i.uv, swtc, swmask);\n"
     "    }\n"
+    "    // M3.36 stock twirl (twirl.vert/frag): twrow0=(on,aspect,time,amount), twrow1=(speed,phase,size,feather),\n"
+    "    // twrow2=(ratio,angle,center.x,center.y), twrow3=(noiseSpeed,noiseAmount,flags) with flags bit0=ELLIPTICAL,\n"
+    "    // bit1=NOISE (noise texture loaded), bit2=REPEAT, bit3=INNER, bit4=MASK (mask texture loaded). Mask tex28\n"
+    "    // and noise tex29 are read raw .r via the shared wrap-linear smp15. Replaces wwuv before tex0.Sample;\n"
+    "    // for MASK the plain uv sample is mixed back in after tex0.Sample: lerp(tex0(i.uv), fbase, twmask).\n"
+    "    float twmask = 1.0;\n"
+    "    if (twrow0.x > 0.5) {\n"
+    "        float twasp = max(twrow0.y, 1e-9);\n"
+    "        float twt = twrow0.z;\n"
+    "        float twratio = twrow2.x;\n"
+    "        float twrdiv = abs(twratio) > 1e-9 ? twratio : 1.0;\n"
+    "        float2 twcen = twrow2.zw;\n"
+    "        float2 twtc = i.uv - twcen;\n"
+    "        twtc.x *= twasp;\n"
+    "        int twflags = (int)(twrow3.z + 0.5);\n"
+    "        float twca = cos(twrow2.y), twsa = sin(twrow2.y);\n"
+    "        if ((twflags & 1) != 0) {\n"
+    "            float2 twr = float2(twtc.x * twca - twtc.y * twsa, twtc.x * twsa + twtc.y * twca);\n"
+    "            twtc = float2(twr.x * twratio, twr.y);\n"
+    "        }\n"
+    "        float twlen = length(twtc);\n"
+    "        float twfe = fb_ss(twrow1.z + twrow1.w + 0.00001, twrow1.z - twrow1.w, twlen);\n"
+    "        float twdist;\n"
+    "        if ((twflags & 8) != 0) twdist = twlen < 1e-9 ? 0.0 : (1.0 / twlen) * twrow1.z;\n"
+    "        else twdist = twrow1.z > 1e-9 ? twlen / twrow1.z : 0.0;\n"
+    "        float twanim = sin(twt * twrow1.x + twrow1.y * 6.28318530718) * twrow0.w * twdist;\n"
+    "        if ((twflags & 2) != 0) {\n"
+    "            float twn = tex29.Sample(smp15, float2(twt * 0.08333333, twt * 0.02777777) * twrow3.x).r;\n"
+    "            twanim += sin(twn * 3.141 * 2.0) * twrow3.y * twdist;\n"
+    "        }\n"
+    "        float twc = cos(twanim), tws = sin(twanim);\n"
+    "        twtc = float2(twtc.x * twc - twtc.y * tws, twtc.x * tws + twtc.y * twc);\n"
+    "        if ((twflags & 1) != 0) {\n"
+    "            twtc.x /= twrdiv;\n"
+    "            twtc = float2(twtc.x * twca + twtc.y * twsa, -twtc.x * twsa + twtc.y * twca);\n"
+    "        }\n"
+    "        twtc.x /= twasp;\n"
+    "        twtc += twcen;\n"
+    "        if ((twflags & 4) != 0) twtc = frac(twtc);\n"
+    "        twtc = lerp(i.uv, twtc, twfe);\n"
+    "        if ((twflags & 16) != 0) twmask = tex28.Sample(smp15, i.uv).r;\n"
+    "        wwuv = twtc;\n"
+    "    }\n"
     "    float2 idisp = float2(0.0, 0.0);\n"
     "    if (irow0.x > 0.5) {\n"
     "        float im0 = irow0.w > 0.5 ? tex13.Sample(smp13, i.uv).r : 1.0;\n"
@@ -26271,6 +26665,10 @@ const char kFbGpuPS[] =
     "        wwuv += idisp;\n"
     "    }\n"
     "    float4 fbase = tex0.Sample(smp0, wwuv);\n"
+    "    if (twrow0.x > 0.5 && (((int)(twrow3.z + 0.5)) & 16) != 0) {\n"
+    "        float4 tworig = tex0.Sample(smp0, i.uv);\n"
+    "        fbase = lerp(tworig, fbase, twmask);\n"
+    "    }\n"
     "    // M3.32 stock edgedetection (edgedetection.vert/frag): 3x3 Sobel on the straight layer RGB around wwuv.\n"
     "    // erow0=(on,blendmode,alpha,brightness), erow1=(outlinecolor.rgb,threshold),\n"
     "    // erow2=(outlinecolorbg.rgb,multiply), erow3=(texel.x,texel.y,0,0). The 8 neighbour taps use smp0\n"
@@ -27411,7 +27809,7 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
         }
         {
             D3D11_BUFFER_DESC cbd = {};
-            cbd.ByteWidth = 1328; /* + iris (M3.22) + perspective (M3.23) + colorkey (M3.24) + fisheye (M3.25) + reflection (M3.26) + nitro (M3.28) + fire (M3.30) + depthparallax (M3.31) + edgedetection (M3.32) + swing (M3.33) + watercaustics (M3.34) */
+            cbd.ByteWidth = 1392; /* + iris (M3.22) + perspective (M3.23) + colorkey (M3.24) + fisheye (M3.25) + reflection (M3.26) + nitro (M3.28) + fire (M3.30) + depthparallax (M3.31) + edgedetection (M3.32) + swing (M3.33) + watercaustics (M3.34) + twirl (M3.36) */
             cbd.Usage = D3D11_USAGE_DYNAMIC;
             cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -27621,7 +28019,8 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
                      * so GPU matches CPU fb_texel_raw (stock uniform_256/perlin_256 carry alpha < 255). */
                     !upload_aux(ef.wc_mask.get(), false) || !upload_aux(ef.wc_pattern.get(), false) ||
                     !upload_aux(ef.wc_noise.get(), false) || !upload_aux(ef.wc_offset.get(), false) ||
-                    !upload_aux(ef.wc_glowtex.get(), false))
+                    !upload_aux(ef.wc_glowtex.get(), false) ||
+                    !upload_aux(ef.tw_mask.get()) || !upload_aux(ef.tw_noise.get()))
                     return fail(-4);
             }
             if (!t) continue;
@@ -27797,6 +28196,8 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         ID3D11ShaderResourceView *aux25_srv = nullptr; /* M3.34 watercaustics perlin noise bound at t25/s15 */
         ID3D11ShaderResourceView *aux26_srv = nullptr; /* M3.34 watercaustics offset noise bound at t26/s15 */
         ID3D11ShaderResourceView *aux27_srv = nullptr; /* M3.34 watercaustics glow pattern bound at t27/s15 */
+        ID3D11ShaderResourceView *aux28_srv = nullptr; /* M3.36 twirl mask bound at t28/s15 (shared wrap sampler) */
+        ID3D11ShaderResourceView *aux29_srv = nullptr; /* M3.36 twirl noise bound at t29/s15 (shared wrap sampler) */
         std::vector<RaysLook> rays; /* M3.18 godrays chain (uses the shared fullscreen comp quad) */
     };
     try {
@@ -28366,6 +28767,14 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 items.back().aux26_srv = wcsrv(look.post.wc_offset_tex);
                 items.back().aux27_srv = wcsrv(look.post.wc_glow_tex);
             }
+            if (look.post.tw_on && look.post.tw_mask_on && look.post.tw_mask_tex) {
+                auto tmt = g->srvs.find(std::make_pair(look.post.tw_mask_tex, 0));
+                if (tmt != g->srvs.end()) items.back().aux28_srv = tmt->second;
+            }
+            if (look.post.tw_on && look.post.tw_noise && look.post.tw_noise_tex) {
+                auto tnt = g->srvs.find(std::make_pair(look.post.tw_noise_tex, 0));
+                if (tnt != g->srvs.end()) items.back().aux29_srv = tnt->second;
+            }
             if (!look.rays.empty()) {
                 items.back().blur = true; /* render offscreen, then run the rays chain */
                 items.back().rays = look.rays;
@@ -28428,7 +28837,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         auto set_color_cb = [&](const ColorXf &xf, const ColorPost &post) {
             D3D11_MAPPED_SUBRESOURCE cm = {};
             if (SUCCEEDED(ctx->Map(g->cb_color, 0, D3D11_MAP_WRITE_DISCARD, 0, &cm)) && cm.pData) {
-                const float rows[332] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
+                const float rows[348] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
                                         (float)xf.m[1][0], (float)xf.m[1][1], (float)xf.m[1][2], (float)xf.m[1][3],
                                         (float)xf.m[2][0], (float)xf.m[2][1], (float)xf.m[2][2], (float)xf.m[2][3],
                                         (float)post.vibrance, (float)post.posterize, (float)post.threshold,
@@ -28579,7 +28988,18 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                                         (float)post.wc_persp_inv[3], (float)post.wc_persp_inv[4],
                                         (float)post.wc_persp_inv[5], 0.0f,
                                         (float)post.wc_persp_inv[6], (float)post.wc_persp_inv[7],
-                                        (float)post.wc_persp_inv[8], 0.0f};
+                                        (float)post.wc_persp_inv[8], 0.0f,
+                                        post.tw_on ? 1.0f : 0.0f, (float)post.tw_aspect, (float)post.tw_time,
+                                        (float)post.tw_amount,
+                                        (float)post.tw_speed, (float)post.tw_phase, (float)post.tw_size,
+                                        (float)post.tw_feather,
+                                        (float)post.tw_ratio, (float)post.tw_angle, (float)post.tw_center[0],
+                                        (float)post.tw_center[1],
+                                        (float)post.tw_noise_speed, (float)post.tw_noise_amount,
+                                        (post.tw_elliptical ? 1.0f : 0.0f) + (post.tw_noise ? 2.0f : 0.0f) +
+                                            (post.tw_repeat ? 4.0f : 0.0f) + (post.tw_inner ? 8.0f : 0.0f) +
+                                            (post.tw_mask_on ? 16.0f : 0.0f),
+                                        0.0f};
                 memcpy(cm.pData, rows, sizeof(rows));
                 ctx->Unmap(g->cb_color, 0);
             }
@@ -28756,6 +29176,8 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 ID3D11ShaderResourceView *aux25 = it.aux25_srv ? it.aux25_srv : g->white_srv;
                 ID3D11ShaderResourceView *aux26 = it.aux26_srv ? it.aux26_srv : g->white_srv;
                 ID3D11ShaderResourceView *aux27 = it.aux27_srv ? it.aux27_srv : g->white_srv;
+                ID3D11ShaderResourceView *aux28 = it.aux28_srv ? it.aux28_srv : g->white_srv;
+                ID3D11ShaderResourceView *aux29 = it.aux29_srv ? it.aux29_srv : g->white_srv;
                 ID3D11SamplerState *asmp = g->sampler_linear_wrap;
                 ctx->PSSetShaderResources(1, 1, &aux);
                 ctx->PSSetShaderResources(2, 1, &aux2);
@@ -28784,6 +29206,8 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 ctx->PSSetShaderResources(25, 1, &aux25);
                 ctx->PSSetShaderResources(26, 1, &aux26);
                 ctx->PSSetShaderResources(27, 1, &aux27);
+                ctx->PSSetShaderResources(28, 1, &aux28);
+                ctx->PSSetShaderResources(29, 1, &aux29);
                 ctx->PSSetSamplers(1, 1, &asmp);
                 ctx->PSSetSamplers(2, 1, &asmp);
                 ctx->PSSetSamplers(3, 1, &asmp);
@@ -32667,6 +33091,77 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(e3);
                 fb_win_scene_close(e3);
+            }
+        }
+        /* M3.36: stock twirl GPU vs CPU at 256x144 (t=1.5), plus pixel spot checks
+         * (expected values from calc_twirl.js at 256x144). */
+        if (result == 0) {
+            const char *tdir = "tests/fixtures/we-twirl";
+            FbScene *tws = nullptr;
+            if (fb_win_scene_open((const uint8_t *)tdir, strlen(tdir), &tws, nullptr, 0) != 0 || !tws) {
+                result = -254;
+            } else {
+                if (fb_win_scene_gpu_prepare(tws, dev, ctx, nullptr, 0) != 0) {
+                    result = -254;
+                } else {
+                    fb_win_scene_set_time(tws, 1.5);
+                    if (fb_win_scene_gpu_draw(tws, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -255;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mTw = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mTw);
+                        if (FAILED(hr) || !mTw.pData) {
+                            result = -255;
+                        } else {
+                            if (fb_win_scene_compose(tws, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -255;
+                            } else {
+                                size_t badTw = 0;
+                                int mdTw = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mTw.pData), mTw.RowPitch,
+                                                    cpu.data(), W, H, &badTw, &mdTw)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-twirl: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badTw, W * H, mdTw);
+                                    result = -256;
+                                } else {
+                                    const uint8_t *g = reinterpret_cast<const uint8_t *>(mTw.pData);
+                                    const uint8_t *c = cpu.data();
+                                    auto gp = [&](int x, int y, int ch) {
+                                        return (int)g[(size_t)y * mTw.RowPitch + (size_t)x * 4 + ch];
+                                    };
+                                    auto cp = [&](int x, int y, int ch) { return (int)c[((size_t)y * W + x) * 4 + ch]; };
+                                    auto okp = [&](int x, int y, int R, int G, int B) {
+                                        return std::abs(gp(x, y, 0) - R) <= 9 && std::abs(gp(x, y, 1) - G) <= 9 &&
+                                               std::abs(gp(x, y, 2) - B) <= 9 && std::abs(cp(x, y, 2) - R) <= 9 &&
+                                               std::abs(cp(x, y, 1) - G) <= 9 && std::abs(cp(x, y, 0) - B) <= 9;
+                                    };
+                                    /* GPU readback is RGBA, CPU compose is BGRA: (142,26) R166 G179 B156,
+                                     * (154,62) R194 G184 B75, (150,52) R80 G89 B60, (174,86) R88 G52 B167,
+                                     * clear bg (32,32) R26 G51 B77. */
+                                    if (!okp(142, 26, 166, 179, 156) || !okp(154, 62, 194, 184, 75) ||
+                                        !okp(150, 52, 80, 89, 60) || !okp(174, 86, 88, 52, 167) ||
+                                        !okp(32, 32, 26, 51, 77)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest twirl pixel: (%d,%d,%d) (%d,%d,%d) (%d,%d,%d) "
+                                                "(%d,%d,%d) bg=(%d,%d,%d)\n",
+                                                gp(142, 26, 0), gp(142, 26, 1), gp(142, 26, 2),
+                                                gp(154, 62, 0), gp(154, 62, 1), gp(154, 62, 2),
+                                                gp(150, 52, 0), gp(150, 52, 1), gp(150, 52, 2),
+                                                gp(174, 86, 0), gp(174, 86, 1), gp(174, 86, 2),
+                                                gp(32, 32, 0), gp(32, 32, 1), gp(32, 32, 2));
+                                        result = -257;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(tws);
+                fb_win_scene_close(tws);
             }
         }
     } while (0);
