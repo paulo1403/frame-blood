@@ -363,7 +363,7 @@ fn draw_view(s: Model, mut v: ui.View<Msg>) {
                 hero.hero_icon(mut v, "logo", .Sparkles, 22.0, t.accent, "frame-blood")
                 hero.heading(mut v, "title", "frame-blood", t, .H2)
                 v.spacer("space", .Fill, .Hug)
-                hero.chip(mut v, "version", "v0.102.0", t, hero.Chip {})
+                hero.chip(mut v, "version", "v0.103.0", t, hero.Chip {})
                 hero.button(mut v, "mode", if t.is_dark() { "Light" } else { "Dark" }, t, hero.Button { variant: .Outline, icon: .Some(.SunMoon), icon_only: narrow }, .ToggleMode)
             }
             hero.description(mut v, "tagline", "Live wallpapers, videos and Wallpaper Engine scenes on your desktop.", t)
