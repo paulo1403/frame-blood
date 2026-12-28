@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "sheet", "image": "models/ramp.json", "origin": "32 18 0", "size": "24 24", "color": "1 1 1", "alpha": 1.0, "visible": true,
+      "effects": [ { "file": "effects/transform/effect.json", "passes": [ {
+        "combos": { "CLAMP": 0 },
+        "constantshadervalues": { "offset": "0.1 -0.05", "scale": "0.8 1.2", "angle": 0.3 } } ] } ] }
+  ]
+}
