@@ -3337,9 +3337,11 @@ struct ParticleSystem {
     bool animation_random = false;
     double sequence_mult = 1.0;
     double overbright = 1.0;
-    /* M3.2g renderer: 0 = sprite facing the screen, 1 = spritetrail (velocity-stretched) */
+    /* M3.2g renderer: 0 = sprite facing the screen, 1 = spritetrail (velocity-stretched),
+     * 2 = ropetrail (per-particle history ribbon), 3 = rope (M3.47: polyline between particles) */
     int renderer_kind = 0;
     double trail_length = 0.05, trail_min = 0.0, trail_max = 10.0;
+    int rope_subdiv = 4; /* M3.47 rope: Catmull-Rom pieces per particle pair = subdivision + 1 */
     std::vector<ParticleEmitter> emitters;
     ParticleSpawn spawn;
     std::vector<ParticleOp> ops;
@@ -15700,6 +15702,11 @@ static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const s
         } else if (nm == "ropetrail") {
             ps->renderer_kind = 2;
             ps->trail_length = std::clamp(fb_pj_num(&r, "length", 1.0), 0.0, 60.0);
+        } else if (nm == "rope") {
+            /* M3.47: distinct from ropetrail - draws a subdivided polyline connecting consecutive
+             * particles (no length field; subdivision defaults to 4, clamped 0..32 like WE). */
+            ps->renderer_kind = 3;
+            ps->rope_subdiv = (int)std::clamp(std::trunc(fb_pj_num(&r, "subdivision", 4.0)), 0.0, 32.0);
         } else {
             return refuse("particle renderer '" + (nm.empty() ? std::string("?") : nm) + "' unsupported");
         }
@@ -16702,6 +16709,59 @@ static void fb_p_look(const ParticleSystem &ps, const ParticleAlive &pt, Particl
         } else {
             int f = (int)std::floor(u * ps.sequence_mult * (double)n);
             out.frame = ((f % n) + n) % n;
+        }
+    }
+}
+
+/* M3.47 rope renderer: connects consecutive alive particles (pool order = emission order) with
+ * a uniform Catmull-Rom spline, `subdivision` extra points per pair (pieces = subdivision + 1).
+ * Width/colour/alpha are linearly interpolated across each pair; WE's flags/axis/orientation
+ * (only used by one corpus preset: orientation "fixed" in a 2D layer) are accepted and ignored. */
+struct ParticleRopeNode {
+    double x = 0.0, y = 0.0, size = 0.0, alpha = 0.0, r = 0.0, g = 0.0, b = 0.0;
+    int frame = 0;
+};
+struct ParticleRopePiece {
+    double x0 = 0.0, y0 = 0.0, x1 = 0.0, y1 = 0.0;
+    double size = 0.0, r = 0.0, g = 0.0, b = 0.0, alpha = 0.0;
+    int frame = 0;
+};
+static void fb_p_rope_build(const std::vector<ParticleRopeNode> &pts, int subdiv,
+                            std::vector<ParticleRopePiece> &out) {
+    out.clear();
+    const int n = (int)pts.size();
+    if (n < 2) return;
+    const int steps = std::clamp(subdiv, 0, 32) + 1;
+    for (int i = 0; i + 1 < n; i++) {
+        const ParticleRopeNode &p0 = pts[(size_t)(i > 0 ? i - 1 : i)];
+        const ParticleRopeNode &p1 = pts[(size_t)i];
+        const ParticleRopeNode &p2 = pts[(size_t)i + 1];
+        const ParticleRopeNode &p3 = pts[(size_t)(i + 2 < n ? i + 2 : i + 1)];
+        const double P[4][2] = {{p0.x, p0.y}, {p1.x, p1.y}, {p2.x, p2.y}, {p3.x, p3.y}};
+        double ax = p1.x, ay = p1.y;
+        for (int s = 1; s <= steps; s++) {
+            const double t = (double)s / (double)steps;
+            double bx = p2.x, by = p2.y;
+            if (s < steps) {
+                const double t2 = t * t, t3 = t2 * t;
+                bx = 0.5 * (2.0 * P[1][0] + (-P[0][0] + P[2][0]) * t +
+                            (2.0 * P[0][0] - 5.0 * P[1][0] + 4.0 * P[2][0] - P[3][0]) * t2 +
+                            (-P[0][0] + 3.0 * P[1][0] - 3.0 * P[2][0] + P[3][0]) * t3);
+                by = 0.5 * (2.0 * P[1][1] + (-P[0][1] + P[2][1]) * t +
+                            (2.0 * P[0][1] - 5.0 * P[1][1] + 4.0 * P[2][1] - P[3][1]) * t2 +
+                            (-P[0][1] + 3.0 * P[1][1] - 3.0 * P[2][1] + P[3][1]) * t3);
+            }
+            const double tm = ((double)s - 0.5) / (double)steps;
+            ParticleRopePiece pc;
+            pc.x0 = ax; pc.y0 = ay; pc.x1 = bx; pc.y1 = by;
+            pc.size = p1.size + (p2.size - p1.size) * tm;
+            pc.r = p1.r + (p2.r - p1.r) * tm;
+            pc.g = p1.g + (p2.g - p1.g) * tm;
+            pc.b = p1.b + (p2.b - p1.b) * tm;
+            pc.alpha = p1.alpha + (p2.alpha - p1.alpha) * tm;
+            pc.frame = p1.frame;
+            out.push_back(pc);
+            ax = bx; ay = by;
         }
     }
 }
@@ -21981,116 +22041,167 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                     const double ic = -W.c * inv_det, id = W.a * inv_det;
                     const double itx = -(ia * W.tx + ib * W.ty);
                     const double ity = -(ic * W.tx + id * W.ty);
-                    for (const ParticleAlive &pt : sys.parts) {
+                    struct CpuQuadTex {
+                        int tw = 0, th = 0;
+                        const uint8_t *trgba = nullptr;
+                        bool nearest = false;
+                        double fu0 = 0, fv0 = 0, fax = 1, fay = 0, fbx = 0, fby = 1;
+                    };
+                    auto quad_tex = [&](int frame, CpuQuadTex &tx) -> bool {
+                        int img_idx = 0;
+                        tx = CpuQuadTex();
+                        if (!sys.tex->frames.empty()) {
+                            const TexFrame &fr =
+                                sys.tex->frames[(size_t)std::clamp(frame, 0, (int)sys.tex->frames.size() - 1)];
+                            if (!sys.tex->valid_image(fr.image)) return false;
+                            img_idx = fr.image;
+                            tx.fu0 = fr.u0;
+                            tx.fv0 = fr.v0;
+                            tx.fax = fr.ax;
+                            tx.fay = fr.ay;
+                            tx.fbx = fr.bx;
+                            tx.fby = fr.by;
+                        }
+                        tx.tw = sys.tex->image_w(img_idx);
+                        tx.th = sys.tex->image_h(img_idx);
+                        tx.trgba = sys.tex->image_rgba(img_idx);
+                        tx.nearest = sys.tex->nearest;
+                        return tx.trgba && tx.tw > 0 && tx.th > 0;
+                    };
+                    auto draw_quad = [&](const CpuQuadTex &tx, double qx, double qy, double qw, double ql,
+                                         double qrot, double cr, double cg, double cb, double calpha) {
+                        if (qw <= 0.0 || ql <= 0.0) return;
+                        const double half_w = qw * 0.5, half_h = ql * 0.5;
+                        const double ca = std::cos(qrot), sa = std::sin(qrot);
+                        double minx = 1e300, maxx = -1e300, miny = 1e300, maxy = -1e300;
+                        for (int k = 0; k < 4; k++) {
+                            double ddx = ((k == 0 || k == 3) ? -half_w : half_w);
+                            double ddy = (k < 2) ? half_h : -half_h;
+                            double lx = qx + ca * ddx - sa * ddy;
+                            double ly = qy + sa * ddx + ca * ddy;
+                            double sx = W.a * lx + W.b * ly + W.tx;
+                            double sy = W.c * lx + W.d * ly + W.ty;
+                            double pxf = (sx - scene_left) * cover, pyf = (scene_top - sy) * cover;
+                            minx = std::min(minx, pxf);
+                            maxx = std::max(maxx, pxf);
+                            miny = std::min(miny, pyf);
+                            maxy = std::max(maxy, pyf);
+                        }
+                        int px0 = std::max(0, (int)std::floor(minx) - 1), px1 = std::min(ow, (int)std::ceil(maxx) + 1);
+                        int py0 = std::max(0, (int)std::floor(miny) - 1), py1 = std::min(oh, (int)std::ceil(maxy) + 1);
+                        if (px0 >= px1 || py0 >= py1) return;
+                        const int tw = tx.tw, th = tx.th;
+                        const uint8_t *trgba = tx.trgba;
+                        const bool nearest = tx.nearest;
+                        const double fu0 = tx.fu0, fv0 = tx.fv0, fax = tx.fax, fay = tx.fay;
+                        const double fbx = tx.fbx, fby = tx.fby;
+                        for (int y = py0; y < py1; y++) {
+                            const double sy_s = scene_top - (y + 0.5) / cover;
+                            float *row = canvas.data() + ((size_t)y * (size_t)ow) * 4;
+                            for (int x = px0; x < px1; x++) {
+                                const double sx_s = scene_left + (x + 0.5) / cover;
+                                const double lx = ia * sx_s + ib * sy_s + itx;
+                                const double ly = ic * sx_s + id * sy_s + ity;
+                                const double dxl = lx - qx, dyl = ly - qy;
+                                const double rx = ca * dxl + sa * dyl;
+                                const double ry = -sa * dxl + ca * dyl;
+                                const double u = rx / qw + 0.5;
+                                const double v = 0.5 - ry / ql;
+                                if (u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0) continue;
+                                const double su = fu0 + fax * u + fbx * v;
+                                const double sv = fv0 + fay * u + fby * v;
+                                double pr, pg, pb, pa;
+                                if (nearest) {
+                                    int txp = std::clamp((int)std::floor(su * tw), 0, tw - 1);
+                                    int typ = std::clamp((int)std::floor(sv * th), 0, th - 1);
+                                    const uint8_t *p = trgba + ((size_t)typ * (size_t)tw + (size_t)txp) * 4;
+                                    pa = p[3] / 255.0;
+                                    pr = (p[0] / 255.0) * pa;
+                                    pg = (p[1] / 255.0) * pa;
+                                    pb = (p[2] / 255.0) * pa;
+                                } else {
+                                    const double fx = su * tw - 0.5, fy = sv * th - 0.5;
+                                    const double flx = std::floor(fx), fly = std::floor(fy);
+                                    const double wx = fx - flx, wy = fy - fly;
+                                    int ix0 = (int)flx, iy0 = (int)fly, ix1 = ix0 + 1, iy1 = iy0 + 1;
+                                    ix0 = std::clamp(ix0, 0, tw - 1);
+                                    ix1 = std::clamp(ix1, 0, tw - 1);
+                                    iy0 = std::clamp(iy0, 0, th - 1);
+                                    iy1 = std::clamp(iy1, 0, th - 1);
+                                    const uint8_t *p00 = trgba + ((size_t)iy0 * (size_t)tw + (size_t)ix0) * 4;
+                                    const uint8_t *p10 = trgba + ((size_t)iy0 * (size_t)tw + (size_t)ix1) * 4;
+                                    const uint8_t *p01 = trgba + ((size_t)iy1 * (size_t)tw + (size_t)ix0) * 4;
+                                    const uint8_t *p11 = trgba + ((size_t)iy1 * (size_t)tw + (size_t)ix1) * 4;
+                                    const double w00 = (1 - wx) * (1 - wy), w10 = wx * (1 - wy);
+                                    const double w01 = (1 - wx) * wy, w11 = wx * wy;
+                                    const double a00 = p00[3] / 255.0, a10 = p10[3] / 255.0;
+                                    const double a01 = p01[3] / 255.0, a11 = p11[3] / 255.0;
+                                    pr = (p00[0] * a00 * w00 + p10[0] * a10 * w10 + p01[0] * a01 * w01 +
+                                          p11[0] * a11 * w11) / 255.0;
+                                    pg = (p00[1] * a00 * w00 + p10[1] * a10 * w10 + p01[1] * a01 * w01 +
+                                          p11[1] * a11 * w11) / 255.0;
+                                    pb = (p00[2] * a00 * w00 + p10[2] * a10 * w10 + p01[2] * a01 * w01 +
+                                          p11[2] * a11 * w11) / 255.0;
+                                    pa = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
+                                }
+                                double sr = pr * cr * calpha, sg = pg * cg * calpha, sb = pb * cb * calpha,
+                                       sa2 = pa * calpha;
+                                if (sa2 <= 0.0) continue;
+                                fb_xf_premul(look.xf, look.post, sr, sg, sb, sa2);
+                                float *dst = row + (size_t)x * 4;
+                                if (sys.additive) {
+                                    dst[0] += (float)sr;
+                                    dst[1] += (float)sg;
+                                    dst[2] += (float)sb;
+                                } else {
+                                    const float inv = (float)(1.0 - sa2);
+                                    dst[0] = (float)(sr + dst[0] * inv);
+                                    dst[1] = (float)(sg + dst[1] * inv);
+                                    dst[2] = (float)(sb + dst[2] * inv);
+                                    dst[3] = (float)(sa2 + dst[3] * inv);
+                                }
+                            }
+                        }
+                    };
+                    if (sys.renderer_kind == 3) {
+                        std::vector<ParticleRopeNode> rnodes;
+                        for (const ParticleAlive &pt : sys.parts) {
+                            if (!pt.alive) continue;
+                            ParticleLook pl;
+                            fb_p_look(sys, pt, pl);
+                            const double alpha = pl.alpha * la;
+                            if (alpha <= 0.0 || pl.size <= 0.0) continue;
+                            ParticleRopeNode nd;
+                            nd.x = pt.px + pl.dx;
+                            nd.y = pt.py + pl.dy;
+                            nd.size = pl.size;
+                            nd.alpha = alpha;
+                            nd.r = pl.r * lr;
+                            nd.g = pl.g * lg;
+                            nd.b = pl.b * lb;
+                            nd.frame = pl.frame;
+                            rnodes.push_back(nd);
+                        }
+                        std::vector<ParticleRopePiece> rpieces;
+                        fb_p_rope_build(rnodes, sys.rope_subdiv, rpieces);
+                        for (const ParticleRopePiece &pc : rpieces) {
+                            const double dx = pc.x1 - pc.x0, dy = pc.y1 - pc.y0;
+                            const double len = std::hypot(dx, dy);
+                            if (len < 1e-9) continue;
+                            CpuQuadTex tx;
+                            if (!quad_tex(pc.frame, tx)) continue;
+                            draw_quad(tx, (pc.x0 + pc.x1) * 0.5, (pc.y0 + pc.y1) * 0.5, pc.size, len,
+                                      std::atan2(-dx, dy), pc.r, pc.g, pc.b, pc.alpha);
+                        }
+                    } else for (const ParticleAlive &pt : sys.parts) {
                         if (!pt.alive) continue;
                         ParticleLook pl;
                         fb_p_look(sys, pt, pl);
                         const double alpha = pl.alpha * la;
                         if (alpha <= 0.0 || pl.size <= 0.0) continue;
                         const double r = pl.r * lr, g = pl.g * lg, b = pl.b * lb;
-                        int img_idx = 0;
-                        double fu0 = 0, fv0 = 0, fax = 1, fay = 0, fbx = 0, fby = 1;
-                        if (!sys.tex->frames.empty()) {
-                            const TexFrame &fr = sys.tex->frames[(size_t)pl.frame];
-                            if (!sys.tex->valid_image(fr.image)) continue;
-                            img_idx = fr.image;
-                            fu0 = fr.u0;
-                            fv0 = fr.v0;
-                            fax = fr.ax;
-                            fay = fr.ay;
-                            fbx = fr.bx;
-                            fby = fr.by;
-                        }
-                        const int tw = sys.tex->image_w(img_idx), th = sys.tex->image_h(img_idx);
-                        const uint8_t *trgba = sys.tex->image_rgba(img_idx);
-                        if (!trgba || tw <= 0 || th <= 0) continue;
-                        const bool nearest = sys.tex->nearest;
-                        auto draw_quad = [&](double qx, double qy, double qw, double ql, double qrot) {
-                            if (qw <= 0.0 || ql <= 0.0) return;
-                            const double half_w = qw * 0.5, half_h = ql * 0.5;
-                            const double ca = std::cos(qrot), sa = std::sin(qrot);
-                            double minx = 1e300, maxx = -1e300, miny = 1e300, maxy = -1e300;
-                            for (int k = 0; k < 4; k++) {
-                                double ddx = ((k == 0 || k == 3) ? -half_w : half_w);
-                                double ddy = (k < 2) ? half_h : -half_h;
-                                double lx = qx + ca * ddx - sa * ddy;
-                                double ly = qy + sa * ddx + ca * ddy;
-                                double sx = W.a * lx + W.b * ly + W.tx;
-                                double sy = W.c * lx + W.d * ly + W.ty;
-                                double pxf = (sx - scene_left) * cover, pyf = (scene_top - sy) * cover;
-                                minx = std::min(minx, pxf);
-                                maxx = std::max(maxx, pxf);
-                                miny = std::min(miny, pyf);
-                                maxy = std::max(maxy, pyf);
-                            }
-                            int px0 = std::max(0, (int)std::floor(minx) - 1), px1 = std::min(ow, (int)std::ceil(maxx) + 1);
-                            int py0 = std::max(0, (int)std::floor(miny) - 1), py1 = std::min(oh, (int)std::ceil(maxy) + 1);
-                            if (px0 >= px1 || py0 >= py1) return;
-                            for (int y = py0; y < py1; y++) {
-                                const double sy_s = scene_top - (y + 0.5) / cover;
-                                float *row = canvas.data() + ((size_t)y * (size_t)ow) * 4;
-                                for (int x = px0; x < px1; x++) {
-                                    const double sx_s = scene_left + (x + 0.5) / cover;
-                                    const double lx = ia * sx_s + ib * sy_s + itx;
-                                    const double ly = ic * sx_s + id * sy_s + ity;
-                                    const double dxl = lx - qx, dyl = ly - qy;
-                                    const double rx = ca * dxl + sa * dyl;
-                                    const double ry = -sa * dxl + ca * dyl;
-                                    const double u = rx / qw + 0.5;
-                                    const double v = 0.5 - ry / ql;
-                                    if (u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0) continue;
-                                    const double su = fu0 + fax * u + fbx * v;
-                                    const double sv = fv0 + fay * u + fby * v;
-                                    double pr, pg, pb, pa;
-                                    if (nearest) {
-                                        int tx = std::clamp((int)std::floor(su * tw), 0, tw - 1);
-                                        int ty = std::clamp((int)std::floor(sv * th), 0, th - 1);
-                                        const uint8_t *p = trgba + ((size_t)ty * (size_t)tw + (size_t)tx) * 4;
-                                        pa = p[3] / 255.0;
-                                        pr = (p[0] / 255.0) * pa;
-                                        pg = (p[1] / 255.0) * pa;
-                                        pb = (p[2] / 255.0) * pa;
-                                    } else {
-                                        const double fx = su * tw - 0.5, fy = sv * th - 0.5;
-                                        const double flx = std::floor(fx), fly = std::floor(fy);
-                                        const double wx = fx - flx, wy = fy - fly;
-                                        int ix0 = (int)flx, iy0 = (int)fly, ix1 = ix0 + 1, iy1 = iy0 + 1;
-                                        ix0 = std::clamp(ix0, 0, tw - 1);
-                                        ix1 = std::clamp(ix1, 0, tw - 1);
-                                        iy0 = std::clamp(iy0, 0, th - 1);
-                                        iy1 = std::clamp(iy1, 0, th - 1);
-                                        const uint8_t *p00 = trgba + ((size_t)iy0 * (size_t)tw + (size_t)ix0) * 4;
-                                        const uint8_t *p10 = trgba + ((size_t)iy0 * (size_t)tw + (size_t)ix1) * 4;
-                                        const uint8_t *p01 = trgba + ((size_t)iy1 * (size_t)tw + (size_t)ix0) * 4;
-                                        const uint8_t *p11 = trgba + ((size_t)iy1 * (size_t)tw + (size_t)ix1) * 4;
-                                        const double w00 = (1 - wx) * (1 - wy), w10 = wx * (1 - wy);
-                                        const double w01 = (1 - wx) * wy, w11 = wx * wy;
-                                        const double a00 = p00[3] / 255.0, a10 = p10[3] / 255.0;
-                                        const double a01 = p01[3] / 255.0, a11 = p11[3] / 255.0;
-                                        pr = (p00[0] * a00 * w00 + p10[0] * a10 * w10 + p01[0] * a01 * w01 + p11[0] * a11 * w11) / 255.0;
-                                        pg = (p00[1] * a00 * w00 + p10[1] * a10 * w10 + p01[1] * a01 * w01 + p11[1] * a11 * w11) / 255.0;
-                                        pb = (p00[2] * a00 * w00 + p10[2] * a10 * w10 + p01[2] * a01 * w01 + p11[2] * a11 * w11) / 255.0;
-                                        pa = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
-                                    }
-                                    double sr = pr * r * alpha, sg = pg * g * alpha, sb = pb * b * alpha,
-                                           sa2 = pa * alpha;
-                                    if (sa2 <= 0.0) continue;
-                                    fb_xf_premul(look.xf, look.post, sr, sg, sb, sa2);
-                                    float *dst = row + (size_t)x * 4;
-                                    if (sys.additive) {
-                                        dst[0] += (float)sr;
-                                        dst[1] += (float)sg;
-                                        dst[2] += (float)sb;
-                                    } else {
-                                        const float inv = (float)(1.0 - sa2);
-                                        dst[0] = (float)(sr + dst[0] * inv);
-                                        dst[1] = (float)(sg + dst[1] * inv);
-                                        dst[2] = (float)(sb + dst[2] * inv);
-                                        dst[3] = (float)(sa2 + dst[3] * inv);
-                                    }
-                                }
-                            }
-                        };
+                        CpuQuadTex tx;
+                        if (!quad_tex(pl.frame, tx)) continue;
                         if (sys.renderer_kind == 2) {
                             const double cutoff = pt.age - sys.trail_length;
                             int first = 0;
@@ -22101,11 +22212,11 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                                 const double dx = x1 - x0, dy = y1 - y0;
                                 const double len = std::hypot(dx, dy);
                                 if (len < 1e-9) continue;
-                                draw_quad((x0 + x1) * 0.5 + pl.dx, (y0 + y1) * 0.5 + pl.dy, pl.size, len,
-                                          std::atan2(-dx, dy));
+                                draw_quad(tx, (x0 + x1) * 0.5 + pl.dx, (y0 + y1) * 0.5 + pl.dy, pl.size, len,
+                                          std::atan2(-dx, dy), r, g, b, alpha);
                             }
                         } else {
-                            draw_quad(pt.px + pl.dx, pt.py + pl.dy, pl.size, pl.len, pl.rot);
+                            draw_quad(tx, pt.px + pl.dx, pt.py + pl.dy, pl.size, pl.len, pl.rot, r, g, b, alpha);
                         }
                     }
                 }
@@ -28444,6 +28555,75 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -470;
             }
         }
+        /* M3.47 particle `rope` renderer (distinct from ropetrail): connects consecutive alive
+         * particles in pool/emission order with a Catmull-Rom polyline (subdivision default 4,
+         * 0..32 extra points -> subdivision+1 ribbon pieces per pair), width/color interpolated
+         * across each pair. Fixture we-rope: parent rope boxrandom rate 10 @(6,8) size 3.4
+         * color 255 170 60 velocity (18,12) gravity (0,-24) subdivision 6; static child
+         * @(38,26) rate 8 size 3.0 color 90 220 255 velocity (14,10) subdivision 0. Expected
+         * pixels from calc_rope.js: t=0.5 parent (11,25),(8,26),(12,25),(10,25) R255 G170 B60;
+         * child (40,8),(41,8),(42,8),(42,7) R90 G220 B255; t=1.0 parent adds (18,25),(17,25),
+         * (20,26), child adds (46,8),(48,9),(50,10); bg R26 G51 B77 at (2,2),(32,18),(62,34),
+         * (30,30), and at t=0.5 where only future rope pixels appear (18,25),(46,8). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-rope";
+            char diag[4096];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "particle renderer 'rope' unsupported") != nullptr ||
+                    strstr(diag, "child particle system") != nullptr || strstr(diag, "unsupported") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -474;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                    return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                           std::abs(at(x, y, 0) - B) <= tol;
+                };
+                fb_win_scene_set_time(fx, 0.5);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -475;
+                }
+                if (!near3(11, 25, 255, 170, 60, 4) || !near3(8, 26, 255, 170, 60, 4) ||
+                    !near3(12, 25, 255, 170, 60, 4) || !near3(10, 25, 255, 170, 60, 4) ||
+                    !near3(40, 8, 90, 220, 255, 4) || !near3(41, 8, 90, 220, 255, 4) ||
+                    !near3(42, 8, 90, 220, 255, 4) || !near3(42, 7, 90, 220, 255, 4)) {
+                    fb_win_scene_close(fx);
+                    return -476;
+                }
+                if (!near3(2, 2, 26, 51, 77, 4) || !near3(32, 18, 26, 51, 77, 4) ||
+                    !near3(62, 34, 26, 51, 77, 4) || !near3(30, 30, 26, 51, 77, 4) ||
+                    !near3(18, 25, 26, 51, 77, 4) || !near3(46, 8, 26, 51, 77, 4)) {
+                    fb_win_scene_close(fx);
+                    return -477;
+                }
+                fb_win_scene_set_time(fx, 1.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -475;
+                }
+                if (!near3(11, 25, 255, 170, 60, 4) || !near3(18, 25, 255, 170, 60, 4) ||
+                    !near3(8, 26, 255, 170, 60, 4) || !near3(17, 25, 255, 170, 60, 4) ||
+                    !near3(20, 26, 255, 170, 60, 4) || !near3(46, 8, 90, 220, 255, 4) ||
+                    !near3(48, 9, 90, 220, 255, 4) || !near3(40, 8, 90, 220, 255, 4) ||
+                    !near3(50, 10, 90, 220, 255, 4)) {
+                    fb_win_scene_close(fx);
+                    return -476;
+                }
+                if (!near3(2, 2, 26, 51, 77, 4) || !near3(32, 18, 26, 51, 77, 4) ||
+                    !near3(62, 34, 26, 51, 77, 4)) {
+                    fb_win_scene_close(fx);
+                    return -477;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -474;
+            }
+        }
         return 0;
     }
     return 0;
@@ -29794,7 +29974,7 @@ static void fb_p_collect_textures(const ParticleSystem &ps, std::vector<const Te
 }
 
 static UINT fb_p_family_quads(const ParticleSystem &ps) {
-    const UINT per = (ps.renderer_kind == 2 ? 32u : 1u) * 6u;
+    const UINT per = (ps.renderer_kind == 2 ? 32u : (ps.renderer_kind == 3 ? 33u : 1u)) * 6u;
     UINT total = (UINT)std::clamp(ps.max, 0, 2000) * per;
     for (const ParticleChild &c : ps.children)
         if (c.sys) total += fb_p_family_quads(*c.sys);
@@ -30737,64 +30917,109 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                         const double pdet = PW.a * PW.d - PW.b * PW.c;
                         if (std::isfinite(pdet) && std::fabs(pdet) >= 1e-12) {
                             const Texture *ptex = sys.tex.get();
-                            for (const ParticleAlive &pt : sys.parts) {
+                            struct GpuQuadTex {
+                                ID3D11ShaderResourceView *srv = nullptr;
+                                bool point = false;
+                                float u0 = 0, v0 = 0, ax = 1, ay = 0, bx = 0, by = 1;
+                            };
+                            auto quad_tex = [&](int frame, GpuQuadTex &tx) -> bool {
+                                int img_idx = 0;
+                                tx = GpuQuadTex();
+                                if (!ptex->frames.empty()) {
+                                    const TexFrame &fr =
+                                        ptex->frames[(size_t)std::clamp(frame, 0, (int)ptex->frames.size() - 1)];
+                                    if (!ptex->valid_image(fr.image)) return false;
+                                    img_idx = fr.image;
+                                    tx.u0 = (float)fr.u0;
+                                    tx.v0 = (float)fr.v0;
+                                    tx.ax = (float)fr.ax;
+                                    tx.ay = (float)fr.ay;
+                                    tx.bx = (float)fr.bx;
+                                    tx.by = (float)fr.by;
+                                }
+                                auto sit = g->srvs.find(std::make_pair(ptex, img_idx));
+                                if (sit == g->srvs.end()) return false;
+                                tx.srv = sit->second;
+                                tx.point = ptex->nearest;
+                                return true;
+                            };
+                            auto emit_quad = [&](const GpuQuadTex &tx, double qx, double qy, double qw, double ql,
+                                                 double qrot, float cr, float cg, float cb, float ca) {
+                                if (qw <= 0.0 || ql <= 0.0) return;
+                                if (cursor + 6 > g->vb_verts) {
+                                    overflow = true;
+                                    return;
+                                }
+                                const double half_w = qw * 0.5, half_h = ql * 0.5;
+                                const double pca = std::cos(qrot), psa = std::sin(qrot);
+                                FbGpuVertex corner[4];
+                                for (int k = 0; k < 4; k++) {
+                                    const double lx = qx + pca * (dxs[k] * half_w) - psa * (dys[k] * half_h);
+                                    const double ly = qy + psa * (dxs[k] * half_w) + pca * (dys[k] * half_h);
+                                    const double sx = PW.a * lx + PW.b * ly + PW.tx;
+                                    const double sy = PW.c * lx + PW.d * ly + PW.ty;
+                                    const double px = (sx - scene_left) * cover;
+                                    const double py = (scene_top - sy) * cover;
+                                    corner[k].x = (float)((px / (double)out_w) * 2.0 - 1.0);
+                                    corner[k].y = (float)(1.0 - (py / (double)out_h) * 2.0);
+                                    corner[k].u = tx.u0 + tx.ax * uu[k] + tx.bx * vv[k];
+                                    corner[k].v = tx.v0 + tx.ay * uu[k] + tx.by * vv[k];
+                                    corner[k].r = cr;
+                                    corner[k].g = cg;
+                                    corner[k].b = cb;
+                                    corner[k].a = ca;
+                                }
+                                for (int k = 0; k < 6; k++) verts[cursor + k] = corner[order[k]];
+                                items.push_back({cursor, tx.srv, tx.point, false,
+                                                 sys.additive ? 1 : 0, false, 0, 0, 0, plook.xf, plook.post});
+                                cursor += 6;
+                            };
+                            if (sys.renderer_kind == 3) {
+                                std::vector<ParticleRopeNode> rnodes;
+                                std::vector<GpuQuadTex> rtexs;
+                                for (const ParticleAlive &pt : sys.parts) {
+                                    if (!pt.alive) continue;
+                                    ParticleLook pl;
+                                    fb_p_look(sys, pt, pl);
+                                    const double alpha = pl.alpha * pla;
+                                    if (alpha <= 0.0 || pl.size <= 0.0) continue;
+                                    GpuQuadTex tx;
+                                    if (!quad_tex(pl.frame, tx)) continue;
+                                    ParticleRopeNode nd;
+                                    nd.x = pt.px + pl.dx;
+                                    nd.y = pt.py + pl.dy;
+                                    nd.size = pl.size;
+                                    nd.alpha = alpha;
+                                    nd.r = pl.r * lr;
+                                    nd.g = pl.g * lg;
+                                    nd.b = pl.b * lb;
+                                    nd.frame = (int)rtexs.size();
+                                    rnodes.push_back(nd);
+                                    rtexs.push_back(tx);
+                                }
+                                std::vector<ParticleRopePiece> rpieces;
+                                fb_p_rope_build(rnodes, sys.rope_subdiv, rpieces);
+                                for (const ParticleRopePiece &pc : rpieces) {
+                                    if (overflow) break;
+                                    if (pc.frame < 0 || (size_t)pc.frame >= rtexs.size()) continue;
+                                    const double dx = pc.x1 - pc.x0, dy = pc.y1 - pc.y0;
+                                    const double len = std::hypot(dx, dy);
+                                    if (len < 1e-9) continue;
+                                    const float cr = (float)(pc.r * pc.alpha), cg = (float)(pc.g * pc.alpha);
+                                    const float cb = (float)(pc.b * pc.alpha), ca = (float)pc.alpha;
+                                    emit_quad(rtexs[(size_t)pc.frame], (pc.x0 + pc.x1) * 0.5, (pc.y0 + pc.y1) * 0.5,
+                                              pc.size, len, std::atan2(-dx, dy), cr, cg, cb, ca);
+                                }
+                            } else for (const ParticleAlive &pt : sys.parts) {
                                 if (!pt.alive) continue;
                                 ParticleLook pl;
                                 fb_p_look(sys, pt, pl);
                                 const double alpha = pl.alpha * pla;
                                 if (alpha <= 0.0 || pl.size <= 0.0) continue;
-                                if (cursor + 6 > g->vb_verts) {
-                                    overflow = true;
-                                    break;
-                                }
-                                int img_idx = 0;
-                                double fu0 = 0, fv0 = 0, fax = 1, fay = 0, fbx = 0, fby = 1;
-                                if (!ptex->frames.empty()) {
-                                    const TexFrame &fr = ptex->frames[(size_t)pl.frame];
-                                    if (!ptex->valid_image(fr.image)) continue;
-                                    img_idx = fr.image;
-                                    fu0 = fr.u0;
-                                    fv0 = fr.v0;
-                                    fax = fr.ax;
-                                    fay = fr.ay;
-                                    fbx = fr.bx;
-                                    fby = fr.by;
-                                }
-                                auto sit = g->srvs.find(std::make_pair(ptex, img_idx));
-                                if (sit == g->srvs.end()) continue;
+                                GpuQuadTex tx;
+                                if (!quad_tex(pl.frame, tx)) continue;
                                 const float cr = (float)(pl.r * lr * alpha), cg = (float)(pl.g * lg * alpha);
                                 const float cb = (float)(pl.b * lb * alpha), ca = (float)alpha;
-                                const double ppx = pt.px + pl.dx, ppy = pt.py + pl.dy;
-                                auto emit_quad = [&](double qx, double qy, double qw, double ql, double qrot) {
-                                    if (qw <= 0.0 || ql <= 0.0) return;
-                                    if (cursor + 6 > g->vb_verts) {
-                                        overflow = true;
-                                        return;
-                                    }
-                                    const double half_w = qw * 0.5, half_h = ql * 0.5;
-                                    const double pca = std::cos(qrot), psa = std::sin(qrot);
-                                    FbGpuVertex corner[4];
-                                    for (int k = 0; k < 4; k++) {
-                                        const double lx = qx + pca * (dxs[k] * half_w) - psa * (dys[k] * half_h);
-                                        const double ly = qy + psa * (dxs[k] * half_w) + pca * (dys[k] * half_h);
-                                        const double sx = PW.a * lx + PW.b * ly + PW.tx;
-                                        const double sy = PW.c * lx + PW.d * ly + PW.ty;
-                                        const double px = (sx - scene_left) * cover;
-                                        const double py = (scene_top - sy) * cover;
-                                        corner[k].x = (float)((px / (double)out_w) * 2.0 - 1.0);
-                                        corner[k].y = (float)(1.0 - (py / (double)out_h) * 2.0);
-                                        corner[k].u = (float)(fu0 + fax * uu[k] + fbx * vv[k]);
-                                        corner[k].v = (float)(fv0 + fay * uu[k] + fby * vv[k]);
-                                        corner[k].r = cr;
-                                        corner[k].g = cg;
-                                        corner[k].b = cb;
-                                        corner[k].a = ca;
-                                    }
-                                    for (int k = 0; k < 6; k++) verts[cursor + k] = corner[order[k]];
-                                    items.push_back({cursor, sit->second, ptex->nearest, false,
-                                                     sys.additive ? 1 : 0, false, 0, 0, 0, plook.xf, plook.post});
-                                    cursor += 6;
-                                };
                                 if (sys.renderer_kind == 2) {
                                     const double cutoff = pt.age - sys.trail_length;
                                     int first = 0;
@@ -30805,12 +31030,12 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                                         const double dx = x1 - x0, dy = y1 - y0;
                                         const double len = std::hypot(dx, dy);
                                         if (len < 1e-9) continue;
-                                        emit_quad((x0 + x1) * 0.5 + pl.dx, (y0 + y1) * 0.5 + pl.dy, pl.size, len,
-                                                  std::atan2(-dx, dy));
+                                        emit_quad(tx, (x0 + x1) * 0.5 + pl.dx, (y0 + y1) * 0.5 + pl.dy, pl.size,
+                                                  len, std::atan2(-dx, dy), cr, cg, cb, ca);
                                     }
                                     if (overflow) break;
                                 } else {
-                                    emit_quad(ppx, ppy, pl.size, pl.len, pl.rot);
+                                    emit_quad(tx, pt.px + pl.dx, pt.py + pl.dy, pl.size, pl.len, pl.rot, cr, cg, cb, ca);
                                 }
                             }
                         }
@@ -36410,6 +36635,92 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(rlight);
                 fb_win_scene_close(rlight);
+            }
+        }
+        /* M3.47: particle rope renderer fixture (we-rope) GPU vs CPU at 256x144 (4x the 64x36
+         * fixture), drawn at t=0.5 and t=1.0. Pixel checks (x4): t=0.5 parent (44,100),(32,104),
+         * (48,100),(40,100) R255 G170 B60; child (160,32),(164,32),(168,32),(168,28) R90 G220
+         * B255; bg (8,8),(128,72),(248,136),(72,100),(184,32) R26 G51 B77. t=1.0 parent adds
+         * (72,100),(68,100),(80,104); child adds (184,32),(192,36),(200,40); bg corners. */
+        if (result == 0) {
+            const char *rdir = "tests/fixtures/we-rope";
+            FbScene *rrope = nullptr;
+            char rdiag[4096];
+            rdiag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)rdir, strlen(rdir), &rrope, rdiag, sizeof(rdiag)) != 0 || !rrope) {
+                result = -298;
+            } else {
+                if (strstr(rdiag, "particle renderer 'rope' unsupported") != nullptr ||
+                    strstr(rdiag, "child particle system") != nullptr || strstr(rdiag, "unsupported") != nullptr) {
+                    result = -298;
+                } else if (fb_win_scene_gpu_prepare(rrope, dev, ctx, nullptr, 0) != 0) {
+                    result = -298;
+                } else {
+                    const double rtimes[2] = {0.5, 1.0};
+                    for (int ri = 0; ri < 2 && result == 0; ri++) {
+                        fb_win_scene_set_time(rrope, rtimes[ri]);
+                        if (fb_win_scene_gpu_draw(rrope, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                            result = -299;
+                            break;
+                        }
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mr = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mr);
+                        if (FAILED(hr) || !mr.pData) {
+                            result = -299;
+                            break;
+                        }
+                        if (fb_win_scene_compose(rrope, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                            ctx->Unmap(staging, 0);
+                            result = -299;
+                            break;
+                        }
+                        size_t badR = 0;
+                        int mdR = 0;
+                        if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mr.pData), mr.RowPitch, cpu.data(),
+                                            W, H, &badR, &mdR)) {
+                            fprintf(stderr,
+                                    "fb_win_scene_gpu_selftest: we-rope t=%.1f: %zu/%d pixels exceed tolerance "
+                                    "(max diff %d)\n",
+                                    rtimes[ri], badR, W * H, mdR);
+                            ctx->Unmap(staging, 0);
+                            result = -300;
+                            break;
+                        }
+                        const uint8_t *g = reinterpret_cast<const uint8_t *>(mr.pData);
+                        const uint8_t *c = cpu.data();
+                        auto gp = [&](int x, int y, int ch) {
+                            return (int)g[(size_t)y * mr.RowPitch + (size_t)x * 4 + ch];
+                        };
+                        auto cp = [&](int x, int y, int ch) { return (int)c[((size_t)y * W + x) * 4 + ch]; };
+                        auto okp = [&](int x, int y, int R, int G, int B) {
+                            return std::abs(gp(x, y, 0) - R) <= 7 && std::abs(gp(x, y, 1) - G) <= 7 &&
+                                   std::abs(gp(x, y, 2) - B) <= 7 && std::abs(cp(x, y, 2) - R) <= 7 &&
+                                   std::abs(cp(x, y, 1) - G) <= 7 && std::abs(cp(x, y, 0) - B) <= 7;
+                        };
+                        bool okr;
+                        if (ri == 0) {
+                            okr = okp(44, 100, 255, 170, 60) && okp(32, 104, 255, 170, 60) &&
+                                  okp(48, 100, 255, 170, 60) && okp(40, 100, 255, 170, 60) &&
+                                  okp(160, 32, 90, 220, 255) && okp(164, 32, 90, 220, 255) &&
+                                  okp(168, 32, 90, 220, 255) && okp(168, 28, 90, 220, 255) &&
+                                  okp(8, 8, 26, 51, 77) && okp(128, 72, 26, 51, 77) &&
+                                  okp(248, 136, 26, 51, 77) && okp(72, 100, 26, 51, 77) &&
+                                  okp(184, 32, 26, 51, 77);
+                        } else {
+                            okr = okp(44, 100, 255, 170, 60) && okp(72, 100, 255, 170, 60) &&
+                                  okp(32, 104, 255, 170, 60) && okp(68, 100, 255, 170, 60) &&
+                                  okp(80, 104, 255, 170, 60) && okp(184, 32, 90, 220, 255) &&
+                                  okp(192, 36, 90, 220, 255) && okp(160, 32, 90, 220, 255) &&
+                                  okp(200, 40, 90, 220, 255) && okp(8, 8, 26, 51, 77) &&
+                                  okp(128, 72, 26, 51, 77) && okp(248, 136, 26, 51, 77);
+                        }
+                        ctx->Unmap(staging, 0);
+                        if (!okr) result = -301;
+                    }
+                }
+                fb_win_scene_gpu_release(rrope);
+                fb_win_scene_close(rrope);
             }
         }
     } while (0);

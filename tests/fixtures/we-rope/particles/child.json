@@ -1,0 +1,20 @@
+{
+  "material": "materials/rope.json",
+  "maxcount": 16,
+  "starttime": 0.0,
+  "flags": 0,
+  "emitter": [
+    { "name": "boxrandom", "rate": 8, "instantaneous": 0, "origin": "0 0 0", "distancemin": "0 0 0", "distancemax": "0 0 0", "directions": "1 1 0" }
+  ],
+  "initializer": [
+    { "name": "lifetimerandom", "min": 5.0, "max": 5.0 },
+    { "name": "sizerandom", "min": 3.0, "max": 3.0 },
+    { "name": "colorrandom", "min": "90 220 255", "max": "90 220 255" },
+    { "name": "rotationrandom", "min": "0 0 0", "max": "0 0 0" },
+    { "name": "velocityrandom", "min": "14 10 0", "max": "14 10 0" }
+  ],
+  "operator": [
+    { "name": "movement", "gravity": "0 -24 0", "drag": 0.0 }
+  ],
+  "renderer": [ { "id": 1, "name": "rope", "subdivision": 0 } ]
+}
