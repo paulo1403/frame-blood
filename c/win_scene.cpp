@@ -1903,16 +1903,654 @@ struct Timeline {
     }
 };
 
+/* ---- M3.40 minimal deterministic regex engine for SceneScript regex literals ----
+ * Backtracking VM over compiled instructions: literals, ., shorthands \d\D\s\S\w\W,
+ * character classes (ranges/negation), anchors ^ $ (m), \b/\B, alternation |, capturing and
+ * non-capturing groups, greedy/lazy quantifiers * + ? {m} {m,} {m,n}, escapes, i flag (ASCII
+ * case fold). Unsupported syntax (lookaround, backreferences, named groups, unicode classes)
+ * fails compilation cleanly. ponytail: 1e6 step / 500k backtrack-state caps bound pathological
+ * patterns; swap in a Thompson NFA if long inputs ever need guaranteed linear time. */
+struct JsRegex {
+    struct Cls {
+        bool neg = false;
+        std::vector<std::pair<unsigned char, unsigned char>> ranges;
+        std::string shorthands; /* d D s S w W */
+    };
+    struct Inst {
+        enum Op { Char, Any, Cls, Bol, Eol, WordB, NotWordB, Save, Split, Jmp, Match } op = Match;
+        unsigned char ch = 0;
+        int x = 0, y = 0;
+        struct Cls cls;
+    };
+    std::string pattern, flags;
+    bool icase = false, global = false, multiline = false;
+    int ncap = 1; /* capture groups incl. group 0 */
+    std::vector<Inst> prog;
+};
+
+static bool fb_re_is_word(unsigned char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+static bool fb_re_is_space(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+}
+static bool fb_re_cls_raw(const JsRegex::Cls &cl, unsigned char c) {
+    for (const auto &r : cl.ranges)
+        if (c >= r.first && c <= r.second) return true;
+    for (char sh : cl.shorthands) {
+        switch (sh) {
+        case 'd': if (c >= '0' && c <= '9') return true; break;
+        case 'D': if (!(c >= '0' && c <= '9')) return true; break;
+        case 's': if (fb_re_is_space(c)) return true; break;
+        case 'S': if (!fb_re_is_space(c)) return true; break;
+        case 'w': if (fb_re_is_word(c)) return true; break;
+        case 'W': if (!fb_re_is_word(c)) return true; break;
+        default: break;
+        }
+    }
+    return false;
+}
+static bool fb_re_cls_match(const JsRegex::Cls &cl, unsigned char c, bool icase) {
+    bool hit = fb_re_cls_raw(cl, c);
+    if (!hit && icase) {
+        unsigned char t = (c >= 'a' && c <= 'z') ? (unsigned char)(c - 32)
+                        : (c >= 'A' && c <= 'Z') ? (unsigned char)(c + 32) : c;
+        if (t != c) hit = fb_re_cls_raw(cl, t);
+    }
+    return cl.neg ? !hit : hit;
+}
+static bool fb_re_char_eq(unsigned char a, unsigned char b, bool icase) {
+    if (a == b) return true;
+    if (!icase) return false;
+    auto lo = [](unsigned char c) { return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + 32) : c; };
+    return lo(a) == lo(b);
+}
+
+struct ReParser {
+    struct Node {
+        enum Kind { Empty, Char, Any, Class, Bol, Eol, WordB, NotWordB, Concat, Alt, Group, Repeat } kind = Empty;
+        unsigned char ch = 0;
+        JsRegex::Cls cls;
+        std::vector<Node> kids;
+        int group = -1;
+        int min = 0, max = -1;
+        bool lazy = false;
+    };
+    const std::string &p;
+    size_t i = 0;
+    int ngroups = 0;
+    bool icase = false;
+    bool failed = false;
+    std::string err;
+    ReParser(const std::string &pat, bool ic) : p(pat), icase(ic) {}
+
+    void fail(const std::string &m) {
+        if (!failed) {
+            failed = true;
+            err = m;
+        }
+    }
+    static int hexval(char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    }
+    bool parse_escape(Node &n) {
+        if (i >= p.size()) {
+            fail("trailing backslash");
+            return false;
+        }
+        char c = p[i++];
+        switch (c) {
+        case 'd': case 'D': case 's': case 'S': case 'w': case 'W':
+            n.kind = Node::Class;
+            n.cls = JsRegex::Cls();
+            n.cls.shorthands += c;
+            return true;
+        case 'b': n.kind = Node::WordB; return true;
+        case 'B': n.kind = Node::NotWordB; return true;
+        case 'n': n.kind = Node::Char; n.ch = '\n'; return true;
+        case 'r': n.kind = Node::Char; n.ch = '\r'; return true;
+        case 't': n.kind = Node::Char; n.ch = '\t'; return true;
+        case 'f': n.kind = Node::Char; n.ch = '\f'; return true;
+        case 'v': n.kind = Node::Char; n.ch = '\v'; return true;
+        case '0': n.kind = Node::Char; n.ch = 0; return true;
+        case 'x': {
+            if (i + 1 < p.size()) {
+                int h1 = hexval(p[i]), h2 = hexval(p[i + 1]);
+                if (h1 >= 0 && h2 >= 0) {
+                    i += 2;
+                    n.kind = Node::Char;
+                    n.ch = (unsigned char)(h1 * 16 + h2);
+                    return true;
+                }
+            }
+            n.kind = Node::Char;
+            n.ch = 'x';
+            return true;
+        }
+        case '1': case '2': case '3': case '4': case '5': case '6': case '7': case '8': case '9':
+            fail("backreferences are not supported");
+            return false;
+        default:
+            n.kind = Node::Char;
+            n.ch = (unsigned char)c;
+            return true;
+        }
+    }
+    bool parse_class_escape(unsigned char &out, bool &shorthand, char &sh) {
+        /* i points after '\' */
+        if (i >= p.size()) {
+            fail("unterminated character class");
+            return false;
+        }
+        char c = p[i++];
+        shorthand = false;
+        if (c == 'd' || c == 'D' || c == 's' || c == 'S' || c == 'w' || c == 'W') {
+            shorthand = true;
+            sh = c;
+            return true;
+        }
+        if (c == 'b') out = '\b';
+        else if (c == 'n') out = '\n';
+        else if (c == 'r') out = '\r';
+        else if (c == 't') out = '\t';
+        else if (c == 'f') out = '\f';
+        else if (c == 'v') out = '\v';
+        else if (c == '0') out = 0;
+        else if (c == 'x' && i + 1 < p.size() && hexval(p[i]) >= 0 && hexval(p[i + 1]) >= 0) {
+            out = (unsigned char)(hexval(p[i]) * 16 + hexval(p[i + 1]));
+            i += 2;
+        } else if (c >= '1' && c <= '9') {
+            fail("backreferences are not supported");
+            return false;
+        } else {
+            out = (unsigned char)c;
+        }
+        return true;
+    }
+    bool parse_class(Node &n) {
+        /* '[' already consumed */
+        n.kind = Node::Class;
+        n.cls = JsRegex::Cls();
+        if (i < p.size() && p[i] == '^') {
+            n.cls.neg = true;
+            i++;
+        }
+        if (i < p.size() && p[i] == ']') {
+            /* JS: [] is an empty class, [^] matches any char */
+            i++;
+            return true;
+        }
+        while (i < p.size()) {
+            if (p[i] == ']') {
+                i++;
+                return true;
+            }
+            unsigned char lo = 0;
+            bool shorthand = false;
+            char sh = 0;
+            if (p[i] == '\\') {
+                i++;
+                if (!parse_class_escape(lo, shorthand, sh)) return false;
+            } else {
+                lo = (unsigned char)p[i++];
+            }
+            if (shorthand) {
+                n.cls.shorthands += sh;
+                continue;
+            }
+            if (i + 1 < p.size() && p[i] == '-' && p[i + 1] != ']') {
+                i++; /* '-' */
+                unsigned char hi = 0;
+                bool sh2 = false;
+                char shc = 0;
+                if (p[i] == '\\') {
+                    i++;
+                    if (!parse_class_escape(hi, sh2, shc)) return false;
+                    if (sh2) {
+                        fail("invalid range endpoint");
+                        return false;
+                    }
+                } else {
+                    hi = (unsigned char)p[i++];
+                }
+                if (lo > hi) {
+                    fail("character class range out of order");
+                    return false;
+                }
+                n.cls.ranges.push_back({lo, hi});
+            } else {
+                n.cls.ranges.push_back({lo, lo});
+            }
+        }
+        fail("unterminated character class");
+        return false;
+    }
+    bool parse_atom(Node &n) {
+        if (i >= p.size()) {
+            n.kind = Node::Empty;
+            return true;
+        }
+        char c = p[i];
+        if (c == '(') {
+            i++;
+            bool capture = true;
+            if (i < p.size() && p[i] == '?') {
+                if (i + 1 < p.size() && p[i + 1] == ':') {
+                    capture = false;
+                    i += 2;
+                } else {
+                    fail("unsupported group syntax");
+                    return false;
+                }
+            }
+            int g = capture ? ++ngroups : -1;
+            Node inner;
+            if (!parse_alt(inner)) return false;
+            if (i >= p.size() || p[i] != ')') {
+                fail("unterminated group");
+                return false;
+            }
+            i++;
+            if (capture) {
+                n.kind = Node::Group;
+                n.group = g;
+                n.kids.push_back(std::move(inner));
+            } else {
+                n = std::move(inner);
+            }
+            return true;
+        }
+        if (c == ')') {
+            fail("unbalanced ')'");
+            return false;
+        }
+        if (c == '[') {
+            i++;
+            return parse_class(n);
+        }
+        if (c == '.') {
+            i++;
+            n.kind = Node::Any;
+            return true;
+        }
+        if (c == '^') {
+            i++;
+            n.kind = Node::Bol;
+            return true;
+        }
+        if (c == '$') {
+            i++;
+            n.kind = Node::Eol;
+            return true;
+        }
+        if (c == '\\') {
+            i++;
+            return parse_escape(n);
+        }
+        if (c == '*' || c == '+' || c == '?') {
+            fail("nothing to repeat");
+            return false;
+        }
+        i++;
+        n.kind = Node::Char;
+        n.ch = (unsigned char)c;
+        return true;
+    }
+    bool parse_quant(Node &n) {
+        Node atom;
+        if (!parse_atom(atom)) return false;
+        int mn = 0, mx = -1;
+        bool has = false;
+        if (i < p.size() && p[i] == '*') {
+            i++;
+            has = true;
+        } else if (i < p.size() && p[i] == '+') {
+            i++;
+            mn = 1;
+            has = true;
+        } else if (i < p.size() && p[i] == '?') {
+            i++;
+            mx = 1;
+            has = true;
+        } else if (i < p.size() && p[i] == '{') {
+            size_t save = i;
+            i++;
+            int a = 0, b = -1;
+            bool digits = false, comma = false;
+            while (i < p.size() && p[i] >= '0' && p[i] <= '9') {
+                a = std::min(a * 10 + (p[i] - '0'), 10000);
+                i++;
+                digits = true;
+            }
+            if (i < p.size() && p[i] == ',') {
+                comma = true;
+                i++;
+                int bv = 0;
+                bool d2 = false;
+                while (i < p.size() && p[i] >= '0' && p[i] <= '9') {
+                    bv = std::min(bv * 10 + (p[i] - '0'), 10000);
+                    i++;
+                    d2 = true;
+                }
+                b = d2 ? bv : -1;
+            }
+            if (digits && i < p.size() && p[i] == '}' && (!comma || b == -1 || b >= a)) {
+                i++;
+                mn = a;
+                mx = comma ? b : a;
+                has = true;
+            } else {
+                i = save; /* '{' is a literal character */
+            }
+        }
+        if (has) {
+            if (mx != -1 && mx < mn) {
+                fail("quantifier range out of order");
+                return false;
+            }
+            Node r;
+            r.kind = Node::Repeat;
+            r.kids.push_back(std::move(atom));
+            r.min = mn;
+            r.max = mx;
+            if (i < p.size() && p[i] == '?') {
+                r.lazy = true;
+                i++;
+            }
+            n = std::move(r);
+            if (i < p.size() && (p[i] == '*' || p[i] == '+' || p[i] == '?')) {
+                fail("nothing to repeat");
+                return false;
+            }
+            return true;
+        }
+        n = std::move(atom);
+        return true;
+    }
+    bool parse_concat(Node &n) {
+        n.kind = Node::Concat;
+        while (i < p.size() && p[i] != '|' && p[i] != ')') {
+            Node q;
+            if (!parse_quant(q)) return false;
+            n.kids.push_back(std::move(q));
+        }
+        if (n.kids.empty()) {
+            n.kind = Node::Empty;
+        } else if (n.kids.size() == 1) {
+            Node first = std::move(n.kids[0]);
+            n = std::move(first);
+        }
+        return true;
+    }
+    bool parse_alt(Node &n) {
+        Node first;
+        if (!parse_concat(first)) return false;
+        if (i >= p.size() || p[i] != '|') {
+            n = std::move(first);
+            return true;
+        }
+        n.kind = Node::Alt;
+        n.kids.push_back(std::move(first));
+        while (i < p.size() && p[i] == '|') {
+            i++;
+            Node next;
+            if (!parse_concat(next)) return false;
+            n.kids.push_back(std::move(next));
+        }
+        return true;
+    }
+    bool parse(Node &n) {
+        if (!parse_alt(n)) return false;
+        if (i < p.size()) {
+            fail("unbalanced ')'");
+            return false;
+        }
+        return true;
+    }
+    void emit_alt(const std::vector<Node> &kids, size_t idx, std::vector<JsRegex::Inst> &out) {
+        if (idx + 1 >= kids.size()) {
+            emit_node(kids[idx], out);
+            return;
+        }
+        int sp = (int)out.size();
+        JsRegex::Inst s;
+        s.op = JsRegex::Inst::Split;
+        out.push_back(s);
+        int a = (int)out.size();
+        emit_node(kids[idx], out);
+        int jidx = (int)out.size();
+        JsRegex::Inst j;
+        j.op = JsRegex::Inst::Jmp;
+        out.push_back(j);
+        int b = (int)out.size();
+        out[(size_t)sp].x = a;
+        out[(size_t)sp].y = b;
+        emit_alt(kids, idx + 1, out);
+        out[(size_t)jidx].x = (int)out.size();
+    }
+    void emit_node(const Node &n, std::vector<JsRegex::Inst> &out) {
+        switch (n.kind) {
+        case Node::Empty: break;
+        case Node::Char: {
+            JsRegex::Inst in;
+            in.op = JsRegex::Inst::Char;
+            in.ch = n.ch;
+            out.push_back(in);
+            break;
+        }
+        case Node::Any: {
+            JsRegex::Inst in;
+            in.op = JsRegex::Inst::Any;
+            out.push_back(in);
+            break;
+        }
+        case Node::Class: {
+            JsRegex::Inst in;
+            in.op = JsRegex::Inst::Cls;
+            in.cls = n.cls;
+            out.push_back(in);
+            break;
+        }
+        case Node::Bol: {
+            JsRegex::Inst in;
+            in.op = JsRegex::Inst::Bol;
+            out.push_back(in);
+            break;
+        }
+        case Node::Eol: {
+            JsRegex::Inst in;
+            in.op = JsRegex::Inst::Eol;
+            out.push_back(in);
+            break;
+        }
+        case Node::WordB: {
+            JsRegex::Inst in;
+            in.op = JsRegex::Inst::WordB;
+            out.push_back(in);
+            break;
+        }
+        case Node::NotWordB: {
+            JsRegex::Inst in;
+            in.op = JsRegex::Inst::NotWordB;
+            out.push_back(in);
+            break;
+        }
+        case Node::Concat:
+            for (const Node &k : n.kids) emit_node(k, out);
+            break;
+        case Node::Alt: emit_alt(n.kids, 0, out); break;
+        case Node::Group: {
+            JsRegex::Inst s;
+            s.op = JsRegex::Inst::Save;
+            s.x = n.group * 2;
+            out.push_back(s);
+            for (const Node &k : n.kids) emit_node(k, out);
+            JsRegex::Inst e;
+            e.op = JsRegex::Inst::Save;
+            e.x = n.group * 2 + 1;
+            out.push_back(e);
+            break;
+        }
+        case Node::Repeat: {
+            for (int k = 0; k < n.min; k++) emit_node(n.kids[0], out);
+            if (n.max < 0) {
+                int sp = (int)out.size();
+                JsRegex::Inst s;
+                s.op = JsRegex::Inst::Split;
+                out.push_back(s);
+                int body = (int)out.size();
+                emit_node(n.kids[0], out);
+                JsRegex::Inst j;
+                j.op = JsRegex::Inst::Jmp;
+                j.x = sp;
+                out.push_back(j);
+                int end = (int)out.size();
+                out[(size_t)sp].x = n.lazy ? end : body;
+                out[(size_t)sp].y = n.lazy ? body : end;
+            } else {
+                for (int k = n.min; k < n.max; k++) {
+                    int sp = (int)out.size();
+                    JsRegex::Inst s;
+                    s.op = JsRegex::Inst::Split;
+                    out.push_back(s);
+                    int body = (int)out.size();
+                    emit_node(n.kids[0], out);
+                    int end = (int)out.size();
+                    out[(size_t)sp].x = n.lazy ? end : body;
+                    out[(size_t)sp].y = n.lazy ? body : end;
+                }
+            }
+            break;
+        }
+        }
+    }
+};
+
+static std::shared_ptr<JsRegex> fb_regex_compile(const std::string &pattern, const std::string &flags,
+                                                 std::string &err) {
+    auto re = std::make_shared<JsRegex>();
+    re->pattern = pattern;
+    re->flags = flags;
+    for (char f : flags) {
+        if (f == 'i') re->icase = true;
+        else if (f == 'g') re->global = true;
+        else if (f == 'm') re->multiline = true;
+        /* other flags (s,u,y,d,v) are accepted and ignored */
+    }
+    ReParser rp(pattern, re->icase);
+    ReParser::Node root;
+    if (!rp.parse(root)) {
+        err = rp.err.empty() ? "invalid regex" : rp.err;
+        return nullptr;
+    }
+    if (rp.ngroups > 64) {
+        err = "too many capture groups";
+        return nullptr;
+    }
+    re->ncap = rp.ngroups + 1;
+    JsRegex::Inst s0;
+    s0.op = JsRegex::Inst::Save;
+    s0.x = 0;
+    re->prog.push_back(s0);
+    rp.emit_node(root, re->prog);
+    JsRegex::Inst s1;
+    s1.op = JsRegex::Inst::Save;
+    s1.x = 1;
+    re->prog.push_back(s1);
+    JsRegex::Inst m;
+    m.op = JsRegex::Inst::Match;
+    re->prog.push_back(m);
+    return re;
+}
+
+/* Runs the compiled program anchored at `start`; caps receives 2*ncap char offsets (-1 unmatched). */
+static bool fb_re_run(const JsRegex &re, const std::string &s, int start, std::vector<int> &caps) {
+    const int len = (int)s.size();
+    caps.assign((size_t)re.ncap * 2, -1);
+    if (start < 0 || start > len || re.prog.empty()) return false;
+    struct Frame {
+        int pc, pos;
+        std::vector<int> caps;
+    };
+    std::vector<Frame> stack;
+    int pc = 0, pos = start;
+    long steps = 0;
+    while (true) {
+        if (++steps > 1000000) return false; /* ponytail: step cap; see JsRegex comment */
+        if (pc < 0 || pc >= (int)re.prog.size()) return false;
+        const JsRegex::Inst &in = re.prog[(size_t)pc];
+        bool ok = true;
+        switch (in.op) {
+        case JsRegex::Inst::Char:
+            if (pos < len && fb_re_char_eq((unsigned char)s[(size_t)pos], in.ch, re.icase)) pos++;
+            else ok = false;
+            pc++;
+            break;
+        case JsRegex::Inst::Any:
+            if (pos < len && s[(size_t)pos] != '\n' && s[(size_t)pos] != '\r') pos++;
+            else ok = false;
+            pc++;
+            break;
+        case JsRegex::Inst::Cls:
+            if (pos < len && fb_re_cls_match(in.cls, (unsigned char)s[(size_t)pos], re.icase)) pos++;
+            else ok = false;
+            pc++;
+            break;
+        case JsRegex::Inst::Bol:
+            if (pos == 0 || (re.multiline && s[(size_t)pos - 1] == '\n')) pc++;
+            else ok = false;
+            break;
+        case JsRegex::Inst::Eol:
+            if (pos == len || (re.multiline && s[(size_t)pos] == '\n')) pc++;
+            else ok = false;
+            break;
+        case JsRegex::Inst::WordB:
+        case JsRegex::Inst::NotWordB: {
+            bool before = pos > 0 && fb_re_is_word((unsigned char)s[(size_t)pos - 1]);
+            bool after = pos < len && fb_re_is_word((unsigned char)s[(size_t)pos]);
+            bool b = before != after;
+            if (in.op == JsRegex::Inst::NotWordB) b = !b;
+            if (b) pc++;
+            else ok = false;
+            break;
+        }
+        case JsRegex::Inst::Save:
+            if (in.x >= 0 && in.x < (int)caps.size()) caps[(size_t)in.x] = pos;
+            pc++;
+            break;
+        case JsRegex::Inst::Jmp: pc = in.x; break;
+        case JsRegex::Inst::Split:
+            if (stack.size() > 500000) return false;
+            stack.push_back({in.y, pos, caps});
+            pc = in.x;
+            break;
+        case JsRegex::Inst::Match: return true;
+        }
+        if (!ok) {
+            if (stack.empty()) return false;
+            Frame f = std::move(stack.back());
+            stack.pop_back();
+            pc = f.pc;
+            pos = f.pos;
+            caps = std::move(f.caps);
+        }
+    }
+}
+
 /* ---- M3.2h minimal SceneScript (JS subset) bound to layer properties ---- */
 struct JsClosure;
 struct ScriptValue {
-    enum Type { Undef = 0, Num, Bool, Str, Arr, Builtin, Func, Obj } type = Undef;
+    enum Type { Undef = 0, Num, Bool, Str, Arr, Builtin, Func, Obj, Regex } type = Undef;
     double num = 0.0;
     bool b = false;
     std::string s; /* string value, or builtin object name ("Math", "engine", "WEMath") */
     std::vector<ScriptValue> arr;
     std::shared_ptr<JsClosure> fn; /* M3.3d arrow / function expression closure */
     std::shared_ptr<std::map<std::string, ScriptValue>> obj; /* M3.3h plain object / Vec2..4 */
+    std::shared_ptr<JsRegex> regex; /* M3.40 regex literal value */
     static ScriptValue number(double v) {
         ScriptValue x;
         x.type = Num;
@@ -1953,6 +2591,12 @@ struct ScriptValue {
         ScriptValue x;
         x.type = Obj;
         x.obj = std::move(m);
+        return x;
+    }
+    static ScriptValue regexp(std::shared_ptr<JsRegex> r) {
+        ScriptValue x;
+        x.type = Regex;
+        x.regex = std::move(r);
         return x;
     }
 };
@@ -3372,15 +4016,39 @@ namespace {
  * typeof, bitwise/shifts, **, ??, template literals, local function declarations,
  * deterministic Math.random, Object/Array/Number/String/Boolean helpers and more array/string
  * methods. Scripts without update() (init / applyUserProperties / cursor / comment-only) are
- * accepted. Still unsupported (runtime error, base value kept): class/this/delete/instanceof,
- * optional chaining, destructuring, spread/rest, default params in nested functions, for...in,
- * regex literals, Date, prototype. */
+ * accepted. M3.40 adds regex literals /pattern/flags (backtracking VM, compiled in the tokenizer),
+ * first-class regex values with test()/exec(), and regex arguments for string replace/split/match/
+ * search. Still unsupported (runtime error, base value kept; unsupported regex syntax fails
+ * compilation cleanly): class/this/delete/instanceof, optional chaining, destructuring, spread/rest,
+ * default params in nested functions, for...in, regex lookaround/backreferences/named groups, Date,
+ * prototype. */
 
 struct JsTok {
-    enum Kind { Num, Str, Id, Sym, Tpl, End } kind = End; /* M3.29: Tpl = template literal raw text */
+    enum Kind { Num, Str, Id, Sym, Tpl, Regex, End } kind = End; /* M3.29: Tpl = template literal raw text; M3.40: Regex */
     double num = 0.0;
-    std::string s;
+    std::string s; /* M3.40: Regex holds the raw pattern text */
+    std::shared_ptr<JsRegex> regex; /* M3.40: compiled regex literal */
 };
+
+/* M3.40: standard JS regex-vs-division disambiguation from the previous significant token. */
+static bool fb_js_regex_allowed(const std::vector<JsTok> &out) {
+    if (out.empty()) return true;
+    const JsTok &p = out.back();
+    if (p.kind == JsTok::Num || p.kind == JsTok::Str || p.kind == JsTok::Tpl || p.kind == JsTok::Regex)
+        return false;
+    if (p.kind == JsTok::Id) {
+        static const char *kw[] = {"return", "typeof", "instanceof", "in", "of", "new", "delete",
+                                   "void", "throw", "case", "do", "else", "yield", "await", nullptr};
+        for (int k = 0; kw[k]; k++)
+            if (p.s == kw[k]) return true;
+        return false;
+    }
+    if (p.kind == JsTok::Sym) {
+        if (p.s == ")" || p.s == "]" || p.s == "}" || p.s == "++" || p.s == "--") return false;
+        return true;
+    }
+    return true;
+}
 
 /* M3.3d: a closure created by an arrow / function expression, with a snapshot of locals. */
 struct JsClosure {
@@ -3439,6 +4107,60 @@ static bool fb_js_tokenize(const std::string &src, std::vector<JsTok> &out, std:
                 return false;
             }
             i = e + 2;
+            continue;
+        }
+        if (c == '/' && fb_js_regex_allowed(out)) {
+            /* M3.40: regex literal /pattern/flags (escapes and [...] classes respected; '/' in class is literal). */
+            std::string pat;
+            i++;
+            bool in_class = false, closed = false;
+            while (i < n) {
+                char ch = src[i];
+                if (ch == '\n' || ch == '\r') break;
+                if (ch == '\\') {
+                    if (i + 1 >= n) break;
+                    pat += ch;
+                    pat += src[i + 1];
+                    i += 2;
+                    continue;
+                }
+                if (in_class) {
+                    if (ch == ']') in_class = false;
+                    pat += ch;
+                    i++;
+                    continue;
+                }
+                if (ch == '[') {
+                    in_class = true;
+                    pat += ch;
+                    i++;
+                    continue;
+                }
+                if (ch == '/') {
+                    i++;
+                    closed = true;
+                    break;
+                }
+                pat += ch;
+                i++;
+            }
+            if (!closed) {
+                err = "unterminated regex literal";
+                return false;
+            }
+            std::string flags;
+            while (i < n && std::isalpha((unsigned char)src[i])) flags += src[i++];
+            std::string rerr;
+            std::shared_ptr<JsRegex> re = fb_regex_compile(pat, flags, rerr);
+            if (!re) {
+                err = "unsupported regex (" + rerr + ")";
+                return false;
+            }
+            JsTok t;
+            t.kind = JsTok::Regex;
+            t.s = pat;
+            t.regex = std::move(re);
+            out.push_back(t);
             continue;
         }
         if (std::isdigit(c) || (c == '.' && i + 1 < n && std::isdigit((unsigned char)src[i + 1]))) {
@@ -4291,6 +5013,7 @@ struct JsInterp {
         case ScriptValue::Arr: return !v.arr.empty();
         case ScriptValue::Obj: return v.obj != nullptr;
         case ScriptValue::Func: return v.fn != nullptr;
+        case ScriptValue::Regex: return v.regex != nullptr;
         default: return false;
         }
     }
@@ -4316,6 +5039,8 @@ struct JsInterp {
         }
         case ScriptValue::Obj: return "[object Object]";
         case ScriptValue::Func: return "function";
+        case ScriptValue::Regex:
+            return v.regex ? ("/" + v.regex->pattern + "/" + v.regex->flags) : "/(?:)/";
         default: return "undefined";
         }
     }
@@ -4482,6 +5207,7 @@ struct JsInterp {
                     case ScriptValue::Bool: eq = (a.b == b.b); break;
                     case ScriptValue::Str: eq = (a.s == b.s); break;
                     case ScriptValue::Arr: eq = (&a == &b); break;
+                    case ScriptValue::Regex: eq = (a.regex == b.regex); break;
                     default: eq = true; break;
                     }
                 }
@@ -4551,6 +5277,42 @@ struct JsInterp {
         for (int i = 0; i < n && i < 4; i++)
             (*m)[keys[i]] = ScriptValue::number(i < (int)args.size() ? to_num(args[i]) : 0.0);
         return ScriptValue::object(std::move(m));
+    }
+
+    /* M3.40: regex helpers shared by regex.test/exec and the string regex methods. */
+    ScriptValue regex_match_array(const JsRegex &re, const std::string &s, const std::vector<int> &caps) {
+        std::vector<ScriptValue> out;
+        for (int g = 0; g < re.ncap; g++) {
+            const int a = g * 2, b = g * 2 + 1;
+            if (a < (int)caps.size() && caps[(size_t)a] >= 0 && caps[(size_t)b] >= caps[(size_t)a])
+                out.push_back(ScriptValue::string(
+                    s.substr((size_t)caps[(size_t)a], (size_t)(caps[(size_t)b] - caps[(size_t)a]))));
+            else
+                out.push_back(ScriptValue());
+        }
+        return ScriptValue::array(std::move(out));
+    }
+    int regex_search_from(const JsRegex &re, const std::string &s, int from, std::vector<int> &caps) {
+        for (int st = std::max(0, from); st <= (int)s.size(); st++)
+            if (fb_re_run(re, s, st, caps)) return st;
+        return -1;
+    }
+    ScriptValue call_regex_method(ScriptValue base, const std::string &prop, std::vector<ScriptValue> &args) {
+        if (!base.regex) {
+            fail("invalid regex");
+            return ScriptValue();
+        }
+        const JsRegex &re = *base.regex;
+        if (prop == "test" || prop == "exec") {
+            const std::string s = args.empty() ? std::string() : to_str(args[0]);
+            std::vector<int> caps;
+            const int at = regex_search_from(re, s, 0, caps);
+            if (prop == "test") return ScriptValue::boolean(at >= 0);
+            if (at < 0) return ScriptValue(); /* null */
+            return regex_match_array(re, s, caps);
+        }
+        fail("unsupported regex method '" + prop + "'");
+        return ScriptValue();
     }
 
     /* M3.3j: array and string methods (map/filter/forEach/push/pop/reverse/join/slice/
@@ -4769,6 +5531,84 @@ struct JsInterp {
             }
             if (prop == "replace") {
                 if (args.size() < 2) return ScriptValue::string(s);
+                if (args[0].type == ScriptValue::Regex && args[0].regex) {
+                    /* M3.40: regex replace; g replaces all matches; replacement string supports
+                     * $$ $& $1..$99, or a function(match, p1.., offset, string) -> string. */
+                    const JsRegex &re = *args[0].regex;
+                    const int n = (int)s.size();
+                    const bool fn_repl = args[1].type == ScriptValue::Func;
+                    const std::string repl = fn_repl ? std::string() : to_str(args[1]);
+                    std::string out;
+                    int pos = 0;
+                    while (pos <= n) {
+                        std::vector<int> caps;
+                        const int at = regex_search_from(re, s, pos, caps);
+                        if (at < 0) break;
+                        const int ms = caps[0], me = caps[1];
+                        out += s.substr((size_t)pos, (size_t)(ms - pos));
+                        if (fn_repl) {
+                            std::vector<ScriptValue> cargs;
+                            for (int g = 0; g < re.ncap; g++) {
+                                const int a = g * 2, b = g * 2 + 1;
+                                if (a < (int)caps.size() && caps[(size_t)a] >= 0 && caps[(size_t)b] >= caps[(size_t)a])
+                                    cargs.push_back(ScriptValue::string(
+                                        s.substr((size_t)caps[(size_t)a], (size_t)(caps[(size_t)b] - caps[(size_t)a]))));
+                                else
+                                    cargs.push_back(ScriptValue());
+                            }
+                            cargs.push_back(ScriptValue::number((double)ms));
+                            cargs.push_back(ScriptValue::string(s));
+                            ScriptValue rv = call_closure(args[1], cargs);
+                            if (failed) return ScriptValue::string(out);
+                            out += to_str(rv);
+                        } else {
+                            for (size_t k = 0; k < repl.size(); k++) {
+                                if (repl[k] != '$' || k + 1 >= repl.size()) {
+                                    out += repl[k];
+                                    continue;
+                                }
+                                const char nx = repl[k + 1];
+                                if (nx == '$') {
+                                    out += '$';
+                                    k++;
+                                } else if (nx == '&') {
+                                    out += s.substr((size_t)ms, (size_t)(me - ms));
+                                    k++;
+                                } else if (nx >= '0' && nx <= '9') {
+                                    int g = nx - '0';
+                                    size_t adv = 1;
+                                    if (k + 2 < repl.size() && repl[k + 2] >= '0' && repl[k + 2] <= '9') {
+                                        const int g2 = g * 10 + (repl[k + 2] - '0');
+                                        if (g2 < re.ncap) {
+                                            g = g2;
+                                            adv = 2;
+                                        }
+                                    }
+                                    if (g > 0 && g < re.ncap) {
+                                        const int a = g * 2, b = g * 2 + 1;
+                                        if (a < (int)caps.size() && caps[(size_t)a] >= 0 &&
+                                            caps[(size_t)b] > caps[(size_t)a])
+                                            out += s.substr((size_t)caps[(size_t)a],
+                                                            (size_t)(caps[(size_t)b] - caps[(size_t)a]));
+                                        k += adv;
+                                    } else {
+                                        out += repl[k];
+                                    }
+                                } else {
+                                    out += repl[k];
+                                }
+                            }
+                        }
+                        pos = me;
+                        if (!re.global) break;
+                        if (me == ms) {
+                            if (pos >= n) break;
+                            out += s[(size_t)pos++];
+                        }
+                    }
+                    if (pos < n) out += s.substr((size_t)pos);
+                    return ScriptValue::string(out);
+                }
                 const std::string from = to_str(args[0]), to = to_str(args[1]);
                 const size_t p = s.find(from);
                 if (p == std::string::npos) return ScriptValue::string(s);
@@ -4809,6 +5649,29 @@ struct JsInterp {
                     out.push_back(ScriptValue::string(s));
                     return ScriptValue::array(std::move(out));
                 }
+                if (args[0].type == ScriptValue::Regex && args[0].regex) {
+                    /* M3.40: split on every regex match (g flag irrelevant, like JS). */
+                    const JsRegex &re = *args[0].regex;
+                    int last = 0, p = 0;
+                    while (p <= n) {
+                        std::vector<int> caps;
+                        const int at = regex_search_from(re, s, p, caps);
+                        if (at < 0) break;
+                        const int ms = caps[0], me = caps[1];
+                        if (ms == me) {
+                            if (ms == last) {
+                                if (p < n) p = ms + 1;
+                                else break;
+                                continue;
+                            }
+                        }
+                        out.push_back(ScriptValue::string(s.substr((size_t)last, (size_t)(ms - last))));
+                        last = me;
+                        p = (me == ms) ? me + 1 : me;
+                    }
+                    out.push_back(ScriptValue::string(s.substr((size_t)last)));
+                    return ScriptValue::array(std::move(out));
+                }
                 const std::string sep = to_str(args[0]);
                 if (sep.empty()) {
                     for (char c : s) out.push_back(ScriptValue::string(std::string(1, c)));
@@ -4825,6 +5688,49 @@ struct JsInterp {
                     st = p + sep.size();
                 }
                 return ScriptValue::array(std::move(out));
+            }
+            if (prop == "match") {
+                if (args.empty()) return ScriptValue::array({ScriptValue::string(s)});
+                if (args[0].type == ScriptValue::Regex && args[0].regex) {
+                    const JsRegex &re = *args[0].regex;
+                    if (re.global) {
+                        std::vector<ScriptValue> out;
+                        int p = 0;
+                        while (p <= n) {
+                            std::vector<int> caps;
+                            const int at = regex_search_from(re, s, p, caps);
+                            if (at < 0) break;
+                            const int ms = caps[0], me = caps[1];
+                            out.push_back(ScriptValue::string(s.substr((size_t)ms, (size_t)(me - ms))));
+                            if (me == ms) {
+                                if (ms >= n) break;
+                                p = ms + 1;
+                            } else {
+                                p = me;
+                            }
+                        }
+                        if (out.empty()) return ScriptValue(); /* null */
+                        return ScriptValue::array(std::move(out));
+                    }
+                    std::vector<int> caps;
+                    if (regex_search_from(re, s, 0, caps) < 0) return ScriptValue(); /* null */
+                    return regex_match_array(re, s, caps);
+                }
+                const std::string sub = to_str(args[0]);
+                const size_t p = s.find(sub);
+                if (p == std::string::npos) return ScriptValue(); /* null */
+                return ScriptValue::array({ScriptValue::string(sub)});
+            }
+            if (prop == "search") {
+                if (args.empty()) return ScriptValue::number(-1.0);
+                if (args[0].type == ScriptValue::Regex && args[0].regex) {
+                    std::vector<int> caps;
+                    const int at = regex_search_from(*args[0].regex, s, 0, caps);
+                    return ScriptValue::number(at < 0 ? -1.0 : (double)at);
+                }
+                const std::string sub = to_str(args[0]);
+                const size_t p = s.find(sub);
+                return ScriptValue::number(p == std::string::npos ? -1.0 : (double)p);
             }
             if (prop == "repeat") {
                 const double cv = args.empty() ? 0.0 : to_num(args[0]);
@@ -6054,6 +6960,14 @@ struct JsInterp {
             prim_lval_builtin = false;
             return v;
         }
+        if (t.kind == JsTok::Regex) {
+            /* M3.40: regex literal token (compiled once in the tokenizer; shared per token). */
+            std::shared_ptr<JsRegex> re = t.regex;
+            pos++;
+            prim_lval.clear();
+            prim_lval_builtin = false;
+            return ScriptValue::regexp(std::move(re));
+        }
         if (t.kind == JsTok::Id) {
             std::string name = t.s;
             if (name == "new") {
@@ -6266,6 +7180,28 @@ struct JsInterp {
                     if (handled) continue;
                     fail("unsupported method '" + prop + "'");
                     break;
+                }
+                if (base.type == ScriptValue::Regex && base.regex) {
+                    /* M3.40: regex object properties and test()/exec() methods. */
+                    if (is_sym("(")) {
+                        std::vector<ScriptValue> args = parse_args();
+                        base = call_regex_method(std::move(base), prop, args);
+                        tr.valid = false;
+                        if (!failed) continue;
+                        break;
+                    }
+                    if (prop == "source") base = ScriptValue::string(base.regex->pattern);
+                    else if (prop == "flags") base = ScriptValue::string(base.regex->flags);
+                    else if (prop == "global") base = ScriptValue::boolean(base.regex->global);
+                    else if (prop == "ignoreCase") base = ScriptValue::boolean(base.regex->icase);
+                    else if (prop == "multiline") base = ScriptValue::boolean(base.regex->multiline);
+                    else {
+                        fail("unknown regex property '" + prop + "'");
+                        tr.valid = false;
+                        break;
+                    }
+                    tr.valid = false;
+                    continue;
                 }
                 if (base.type != ScriptValue::Builtin) {
                     fail("property access on non-builtin ('." + prop + "')");
@@ -7542,6 +8478,7 @@ static bool fb_script_truthy(const ScriptValue &v, bool &out) {
     case ScriptValue::Arr: out = !v.arr.empty(); return true;
     case ScriptValue::Obj: out = v.obj != nullptr; return true;
     case ScriptValue::Func: out = v.fn != nullptr; return true;
+    case ScriptValue::Regex: out = v.regex != nullptr; return true;
     default: return false;
     }
 }
@@ -26661,6 +27598,54 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -442;
             }
         }
+        /* M3.40 SceneScript regex literals + regex string methods. Fixture we-es4 (64x36 clear
+         * 0.1 0.2 0.3; 4x4 solid layers; world y=9 -> px y=27, y=18 -> y=18, y=27 -> y=9):
+         *   splitc @(10,27): "1, 2 , 3".split(comma-ws regex) -> R191 G128 B96
+         *   replc  @(30,27): global whitespace-equals replace to ":" + capture replace
+         *                    "abc123" -> "$2-$1" -> R128 G128 B179
+         *   matc   @(50,27): anchored char-class quantifier i-flag test + digit match -> R255 G31 B0
+         *   div    @(10,18): 12 /= 4 and (3+9)/3 division operators -> R48 G128 B64
+         *   exec   @(30,18): re.exec + search(digits) + function replacement -> R196 G102 B191
+         *   multi  @(50,18): /^b$/m + alternation + [^0-9]+ + lazy <.*?> -> R128 G64 B191
+         *   esc    @(10, 9): a\/b + \w+ + x{2,3} + $& replacement -> R64 G128 B191
+         *   show   @(30, 9): visible script (regex props + comma split + /yes/i) true -> R230 G102 B51
+         *   hide   @(50, 9): visible script /^\d+$/.test("12a") false -> hidden, clear bg R26 G51 B77
+         * Expected values from calc_es4.js (independent node oracle). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-es4";
+            char diag[4096];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "ignored") != nullptr || strstr(diag, "unexpected character") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -447;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                    return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                           std::abs(at(x, y, 0) - B) <= tol;
+                };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -448;
+                }
+                if (!near3(10, 27, 191, 128, 96, 6) || !near3(30, 27, 128, 128, 179, 6) ||
+                    !near3(50, 27, 255, 31, 0, 6) || !near3(10, 18, 48, 128, 64, 6) ||
+                    !near3(30, 18, 196, 102, 191, 6) || !near3(50, 18, 128, 64, 191, 6) ||
+                    !near3(10, 9, 64, 128, 191, 6) || !near3(30, 9, 230, 102, 51, 6) ||
+                    !near3(50, 9, 26, 51, 77, 5) || !near3(2, 2, 26, 51, 77, 5)) {
+                    fb_win_scene_close(fx);
+                    return -449;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -446;
+            }
+        }
         return 0;
     }
     return 0;
@@ -33885,6 +34870,86 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(sls);
                 fb_win_scene_close(sls);
+            }
+        }
+        /* M3.40: SceneScript regex fixture (we-es4) GPU vs CPU at 256x144, pixel spot checks
+         * (4x the 64x36 fixture pixels): splitc (40,108) R191 G128 B96, replc (120,108)
+         * R128 G128 B179, matc (200,108) R255 G31 B0, div (40,72) R48 G128 B64, exec (120,72)
+         * R196 G102 B191, multi (200,72) R128 G64 B191, esc (40,36) R64 G128 B191, show
+         * (120,36) R230 G102 B51, hide (200,36) and clear bg (8,8) R26 G51 B77. */
+        if (result == 0) {
+            const char *es4dir = "tests/fixtures/we-es4";
+            FbScene *re4 = nullptr;
+            if (fb_win_scene_open((const uint8_t *)es4dir, strlen(es4dir), &re4, nullptr, 0) != 0 || !re4) {
+                result = -270;
+            } else {
+                if (fb_win_scene_gpu_prepare(re4, dev, ctx, nullptr, 0) != 0) {
+                    result = -270;
+                } else {
+                    fb_win_scene_set_time(re4, 0.0);
+                    if (fb_win_scene_gpu_draw(re4, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -271;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mRe = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mRe);
+                        if (FAILED(hr) || !mRe.pData) {
+                            result = -271;
+                        } else {
+                            if (fb_win_scene_compose(re4, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -271;
+                            } else {
+                                size_t badRe = 0;
+                                int mdRe = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mRe.pData), mRe.RowPitch,
+                                                    cpu.data(), W, H, &badRe, &mdRe)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-es4: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badRe, W * H, mdRe);
+                                    result = -272;
+                                } else {
+                                    const uint8_t *g = reinterpret_cast<const uint8_t *>(mRe.pData);
+                                    const uint8_t *c = cpu.data();
+                                    auto gp = [&](int x, int y, int ch) {
+                                        return (int)g[(size_t)y * mRe.RowPitch + (size_t)x * 4 + ch];
+                                    };
+                                    auto cp = [&](int x, int y, int ch) { return (int)c[((size_t)y * W + x) * 4 + ch]; };
+                                    auto okp = [&](int x, int y, int R, int G, int B) {
+                                        return std::abs(gp(x, y, 0) - R) <= 7 && std::abs(gp(x, y, 1) - G) <= 7 &&
+                                               std::abs(gp(x, y, 2) - B) <= 7 && std::abs(cp(x, y, 2) - R) <= 7 &&
+                                               std::abs(cp(x, y, 1) - G) <= 7 && std::abs(cp(x, y, 0) - B) <= 7;
+                                    };
+                                    if (!okp(40, 108, 191, 128, 96) || !okp(120, 108, 128, 128, 179) ||
+                                        !okp(200, 108, 255, 31, 0) || !okp(40, 72, 48, 128, 64) ||
+                                        !okp(120, 72, 196, 102, 191) || !okp(200, 72, 128, 64, 191) ||
+                                        !okp(40, 36, 64, 128, 191) || !okp(120, 36, 230, 102, 51) ||
+                                        !okp(200, 36, 26, 51, 77) || !okp(8, 8, 26, 51, 77)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest es4 pixel: splitc=(%d,%d,%d) replc=(%d,%d,%d) "
+                                                "matc=(%d,%d,%d) div=(%d,%d,%d) exec=(%d,%d,%d) "
+                                                "multi=(%d,%d,%d) esc=(%d,%d,%d) show=(%d,%d,%d) "
+                                                "hide=(%d,%d,%d) bg=(%d,%d,%d)\n",
+                                                gp(40, 108, 0), gp(40, 108, 1), gp(40, 108, 2),
+                                                gp(120, 108, 0), gp(120, 108, 1), gp(120, 108, 2),
+                                                gp(200, 108, 0), gp(200, 108, 1), gp(200, 108, 2),
+                                                gp(40, 72, 0), gp(40, 72, 1), gp(40, 72, 2),
+                                                gp(120, 72, 0), gp(120, 72, 1), gp(120, 72, 2),
+                                                gp(200, 72, 0), gp(200, 72, 1), gp(200, 72, 2),
+                                                gp(40, 36, 0), gp(40, 36, 1), gp(40, 36, 2),
+                                                gp(120, 36, 0), gp(120, 36, 1), gp(120, 36, 2),
+                                                gp(200, 36, 0), gp(200, 36, 1), gp(200, 36, 2),
+                                                gp(8, 8, 0), gp(8, 8, 1), gp(8, 8, 2));
+                                        result = -273;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(re4);
+                fb_win_scene_close(re4);
             }
         }
     } while (0);

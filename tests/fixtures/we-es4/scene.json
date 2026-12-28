@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "splitc", "solid": true, "origin": "10 9 0", "size": "4 4", "alpha": 1.0, "visible": true,
+      "color": { "value": "1 1 1", "script": "'use strict';\nexport function update(value) {\n  const parts = \"1, 2 , 3\".split(/\\s*,\\s*/);\n  return [parts.length / 4, Number(parts[1]) / 4, Number(parts[2]) / 8];\n}" } },
+    { "id": 2, "name": "replc", "solid": true, "origin": "30 9 0", "size": "4 4", "alpha": 1.0, "visible": true,
+      "color": { "value": "1 1 1", "script": "'use strict';\nexport function update(value) {\n  const s = \"a = 1; b = 2\".replace(/\\s*=\\s*/g, \":\");\n  const r = \"abc123\".replace(/([a-z]+)(\\d+)/, \"$2-$1\");\n  return [s.split(\";\").length / 4, s.indexOf(\"b:2\") >= 0 ? 0.5 : 0, r.length / 10];\n}" } },
+    { "id": 3, "name": "matc", "solid": true, "origin": "50 9 0", "size": "4 4", "alpha": 1.0, "visible": true,
+      "color": { "value": "1 1 1", "script": "'use strict';\nexport function update(value) {\n  const ok = /^[a-z]{2,3}\\d+$/i.test(\"Abc42\");\n  const m = \"zz-123-xy\".match(/\\d+/);\n  const no = /^[a-z]+$/.test(\"abc1\");\n  return [ok ? 1 : 0, m ? Number(m[0]) / 1000 : 0, no ? 1 : 0];\n}" } },
+    { "id": 4, "name": "div", "solid": true, "origin": "10 18 0", "size": "4 4", "alpha": 1.0, "visible": true,
+      "color": { "value": "1 1 1", "script": "'use strict';\nexport function update(value) {\n  let a = 12;\n  let b = 4;\n  a /= b;\n  const c = (a + 9) / 3;\n  return [a / 16, b / 8, c / 16];\n}" } },
+    { "id": 5, "name": "exec", "solid": true, "origin": "30 18 0", "size": "4 4", "alpha": 1.0, "visible": true,
+      "color": { "value": "1 1 1", "script": "'use strict';\nexport function update(value) {\n  const re = /\\d+/g;\n  const ex = re.exec(\"xx 77 yy\");\n  const idx = \"abc 42\".search(/\\d+/);\n  const up = \"a1 b2\".replace(/([a-z])(\\d)/g, function(m, l, d) { return d + l; });\n  return [ex ? Number(ex[0]) / 100 : 0, idx / 10, up === \"1a 2b\" ? 0.75 : 0];\n}" } },
+    { "id": 6, "name": "multi", "solid": true, "origin": "50 18 0", "size": "4 4", "alpha": 1.0, "visible": true,
+      "color": { "value": "1 1 1", "script": "'use strict';\nexport function update(value) {\n  const ml = /^b$/m.test(\"a\\nb\\nc\");\n  const alt = /cat|dog/.test(\"hotdog\");\n  const neg = /[^0-9]+/.test(\"123abc\");\n  const lazy = /<.*?>/.exec(\" <x> <y> \");\n  return [ml ? 0.5 : 0, alt ? 0.25 : 0, neg && lazy && lazy[0] === \"<x>\" ? 0.75 : 0];\n}" } },
+    { "id": 7, "name": "esc", "solid": true, "origin": "10 27 0", "size": "4 4", "alpha": 1.0, "visible": true,
+      "color": { "value": "1 1 1", "script": "'use strict';\nexport function update(value) {\n  const slash = /a\\/b/.test(\"a/b\");\n  const word = /^\\w+$/.test(\"abc_1\");\n  const braces = /^x{2,3}y$/.test(\"xxxy\");\n  const rep = \"foo\".replace(/o/g, \"[$&]\");\n  return [slash ? 0.25 : 0, word ? 0.5 : 0, braces && rep === \"f[o][o]\" ? 0.75 : 0];\n}" } },
+    { "id": 8, "name": "show", "solid": true, "origin": "30 27 0", "size": "4 4", "alpha": 1.0,
+      "color": "0.9 0.4 0.2",
+      "visible": { "value": true, "script": "'use strict';\nexport function update(value) {\n  const re = /ab+c/gi;\n  const props = re.source === \"ab+c\" && re.flags === \"gi\" && re.global && re.ignoreCase && !re.multiline;\n  return props && \"1, 2 , 3\".split(/\\s*,\\s*/).length === 3 && /yes/i.test(\"YES\");\n}" } },
+    { "id": 9, "name": "hide", "solid": true, "origin": "50 27 0", "size": "4 4", "alpha": 1.0,
+      "color": "1 0 0",
+      "visible": { "value": true, "script": "'use strict';\nexport function update(value) {\n  return /^\\d+$/.test(\"12a\");\n}" } }
+  ]
+}
