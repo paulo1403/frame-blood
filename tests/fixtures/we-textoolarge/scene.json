@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "big", "image": "models/big.json", "origin": "24 18 0", "size": "8 8", "color": "1 1 1", "alpha": 1.0, "visible": true },
+    { "id": 2, "name": "snd", "sound": [ { "file": "x.mp3" } ], "origin": "0 0 0", "visible": true }
+  ]
+}

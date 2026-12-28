@@ -39,7 +39,7 @@ namespace {
 
 constexpr uint64_t kMaxFileBytes = 512ull * 1024 * 1024;
 constexpr uint32_t kMaxDimension = 16384;
-constexpr uint64_t kMaxPixels = 32ull * 1024 * 1024;
+constexpr uint64_t kMaxPixels = 100ull * 1024 * 1024;
 constexpr size_t kMaxJsonDepth = 64;
 constexpr size_t kMaxDiag = 4000;
 
@@ -1124,6 +1124,9 @@ static bool fb_decode_tex(const uint8_t *d, size_t n, Texture &out, std::string 
                     src = payload;
                     src_len = byte_count;
                 }
+                /* TEXB0003/0004 raw payloads that are actually embedded MP4 video files (some WE
+                 * scenes store the MP4 as a "raw" mip with free_fmt=-1 / is_video=0) are unsupported. */
+                if (src_len >= 8 && memcmp(src + 4, "ftyp", 4) == 0) return fail("embedded MP4 texture is unsupported");
                 TexImage decoded;
                 if (embedded) {
                     if (!fb_decode_embedded_image(src, src_len, decoded, err)) return false;
@@ -17976,7 +17979,8 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                  * visual (they only light 3D models), so they are accepted silently; if one is
                  * referenced as a parent the post-pass below gives it a transform-only placeholder. */
             } else if (has_sound) {
-                diag.add("%s: sound layer skipped (unsupported)", label.c_str());
+                /* M3.52: sound objects are audio-only; skip silently (no diag noise). has_sound
+                 * parsing/behaviour otherwise unchanged; parent placeholders still resolve. */
             } else {
                 diag.add("%s: unsupported object skipped (no image/solid payload)", label.c_str());
             }
@@ -29253,6 +29257,45 @@ extern "C" int32_t fb_win_scene_selftest(void) {
             }
             fb_win_scene_close(fx);
         }
+        /* M3.52 texture loader tolerance: 8192x4096 embedded PNG exceeds the OLD pixel cap
+         * (32M) but fits the new one (100M); sound object is skipped silently. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-textoolarge";
+            char diag[4096];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "texture too large") != nullptr ||
+                    strstr(diag, "mip payload too small") != nullptr ||
+                    strstr(diag, "sound layer skipped") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -494;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                    return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                           std::abs(at(x, y, 0) - B) <= tol;
+                };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -495;
+                }
+                if (!near3(24, 18, 200, 80, 40, 6)) {
+                    fb_win_scene_close(fx);
+                    return -496;
+                }
+                if (!near3(2, 2, 26, 51, 77, 4)) {
+                    fb_win_scene_close(fx);
+                    return -497;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -494;
+            }
+        }
         return 0;
     }
     return 0;
@@ -38017,6 +38060,61 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(pls);
                 fb_win_scene_close(pls);
+            }
+        }
+        /* M3.52 texture loader tolerance GPU vs CPU at 256x144. */
+        if (result == 0) {
+            const char *tdir = "tests/fixtures/we-textoolarge";
+            FbScene *tls = nullptr;
+            char tdiag[4096];
+            tdiag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)tdir, strlen(tdir), &tls, tdiag, sizeof(tdiag)) != 0 || !tls) {
+                result = -318;
+            } else {
+                if (strstr(tdiag, "texture too large") != nullptr ||
+                    strstr(tdiag, "mip payload too small") != nullptr ||
+                    strstr(tdiag, "sound layer skipped") != nullptr) {
+                    result = -318;
+                } else if (fb_win_scene_gpu_prepare(tls, dev, ctx, nullptr, 0) != 0) {
+                    result = -318;
+                } else {
+                    if (fb_win_scene_gpu_draw(tls, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -319;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mt = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mt);
+                        if (FAILED(hr) || !mt.pData) {
+                            result = -319;
+                        } else {
+                            if (fb_win_scene_compose(tls, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                ctx->Unmap(staging, 0);
+                                result = -319;
+                            } else {
+                                size_t badT = 0;
+                                int mdT = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mt.pData), mt.RowPitch,
+                                                    cpu.data(), W, H, &badT, &mdT)) {
+                                    ctx->Unmap(staging, 0);
+                                    result = -320;
+                                } else {
+                                    const uint8_t *g = reinterpret_cast<const uint8_t *>(mt.pData);
+                                    const uint8_t *c = cpu.data();
+                                    auto gp = [&](int x, int y, int ch) {
+                                        return (int)g[(size_t)y * mt.RowPitch + (size_t)x * 4 + ch];
+                                    };
+                                    auto close_to = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                                    ctx->Unmap(staging, 0);
+                                    /* layer centre at (24,18) -> (96,72); GPU render target is RGBA. */
+                                    if (!close_to(gp(96, 72, 0), 200, 9) || !close_to(gp(96, 72, 1), 80, 9) ||
+                                        !close_to(gp(96, 72, 2), 40, 9)) result = -321;
+                                }
+                            }
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(tls);
+                fb_win_scene_close(tls);
             }
         }
     } while (0);
