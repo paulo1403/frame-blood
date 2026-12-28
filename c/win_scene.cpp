@@ -2075,7 +2075,7 @@ struct LayerTween {
  * Built-in stock effect names recognised by path (effects/<kind>/effect.json) or by the
  * project-local effect definition/material text. Parameters are read from every pass's
  * constantshadervalues with the editor's ui_editor_properties_* uniforms. */
-enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26, WaterRipple = 27, WaterFlow = 28, Spin = 29, GodRays = 30, Shine = 31, Clouds = 32, Vhs = 33, Iris = 34, Perspective = 35, ColorKey = 36, Fisheye = 37, Reflection = 38, Nitro = 39, Fire = 40, DepthParallax = 41, EdgeDetection = 42, Swing = 43, WaterCaustics = 44, Twirl = 45, Transform = 46 };
+enum class EffectKind { Tint = 0, Opacity = 1, Brightness = 2, Scroll = 3, Blur = 4, Hue = 5, Saturation = 6, Contrast = 7, Colorize = 8, Invert = 9, Vibrance = 10, Levels = 11, Sepia = 12, Temperature = 13, Posterize = 14, Threshold = 15, DirectionalBlur = 16, Glow = 17, Bloom = 18, Pixelate = 19, ChromaticAberration = 20, CustomShader = 21, Pulse = 22, WaterWaves = 23, Shake = 24, FilmGrain = 25, FoliageSway = 26, WaterRipple = 27, WaterFlow = 28, Spin = 29, GodRays = 30, Shine = 31, Clouds = 32, Vhs = 33, Iris = 34, Perspective = 35, ColorKey = 36, Fisheye = 37, Reflection = 38, Nitro = 39, Fire = 40, DepthParallax = 41, EdgeDetection = 42, Swing = 43, WaterCaustics = 44, Twirl = 45, Transform = 46, Xray = 47 };
 
 constexpr double kBlurPxPerScale = 8.0;
 constexpr int kMaxBlurRadiusPx = 64;
@@ -2265,6 +2265,19 @@ struct ColorPost {
     bool tf_on = false, tf_clamp = false;
     double tf_c = 1.0, tf_s = 0.0;
     double tf_offset[2] = {0.0, 0.0}, tf_scale[2] = {1.0, 1.0};
+    /* M3.38 stock xray (xray.vert/frag): cursor-driven reveal blend. g_Multiply = "multiply"
+     * (default 1, 0..10), g_PointerScale = "size" (default 0.2, 0..1; v_PointerScale = 999 when
+     * size < 0.001 else 1/size); combos BLENDMODE (default 0) and OPACITYMASK (textures[3] .r).
+     * Blend texture textures[1] (default util/white, raw RGBA), sprite textures[2] (default
+     * particle/halo_6, raw .ra). Identity texture-projection approximation: v_PointerUV.xy =
+     * pointer - 0.5 with pointer = (cursor_nx+0.5, 1-(cursor_ny+0.5)) (screen->texture Y flip),
+     * v_PointerUV.z = 1, v_PointerUV.w = -layer_h/layer_w = -1/aspect. xr_puv is computed once
+     * in fb_layer_look from sc.cursor_nx/ny and shared with the GPU via cbuffer. */
+    bool xr_on = false, xr_opmask = false;
+    int xr_blend = 0;
+    double xr_multiply = 1.0, xr_ptrscale = 5.0, xr_aspect = 1.0;
+    double xr_puv[3] = {0.0, 0.0, 1.0}, xr_puvw = -1.0;
+    const Texture *xr_blend_tex = nullptr, *xr_sprite_tex = nullptr, *xr_opmask_tex = nullptr;
 };
 
 struct ShaderFx;
@@ -2474,6 +2487,14 @@ struct LayerEffect {
     double tf_offset[2] = {0.0, 0.0}, tf_scale[2] = {1.0, 1.0};
     double tf_angle = 0.0;
     bool tf_clamp = true;
+    /* M3.38 stock xray (xray.vert/frag): g_Multiply = "multiply" (default 1, 0..10),
+     * g_PointerScale = "size" (default 0.2, 0..1); combos BLENDMODE (default 0) and OPACITYMASK
+     * (default 0, mask from textures[3]). Aux textures: blend textures[1] (default util/white),
+     * sprite textures[2] (default particle/halo_6), opacity mask textures[3] when OPACITYMASK. */
+    double xr_multiply = 1.0, xr_size = 0.2;
+    int xr_blend = 0;
+    bool xr_opmask_combo = false;
+    std::shared_ptr<Texture> xr_blendtex, xr_sprite, xr_opmask;
     /* M3.18 stock godrays (half-res downsample/cast/gaussian/combine rays pipeline) */
     bool rays_noise = true;
     double rays_threshold = 0.5, rays_noise_amount = 0.4, rays_noise_smooth = 0.2;
@@ -8723,6 +8744,7 @@ static int fb_effect_kind_token(const std::string &text) {
     if (l.find("effects/caustics") != std::string::npos) return (int)EffectKind::WaterCaustics;
     if (l.find("twirl") != std::string::npos) return (int)EffectKind::Twirl;
     if (l.find("transform") != std::string::npos) return (int)EffectKind::Transform;
+    if (l.find("xray") != std::string::npos) return (int)EffectKind::Xray;
     return -1;
 }
 
@@ -14175,6 +14197,81 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &tex
              * ignored: vertex-stage quad geometry does not fit our per-pixel UV pipeline (v1). */
             break;
         }
+        case EffectKind::Xray: {
+            /* M3.38 stock xray (xray.vert/frag): g_Multiply = "multiply" (default 1, clamped
+             * 0..10), g_PointerScale = "size" (default 0.2, clamped 0..1), combined BLENDMODE
+             * (default 0, 0..32) and OPACITYMASK (default 0). Blend texture from
+             * passes[].textures[1] (default util/white), sprite from textures[2] (default
+             * particle/halo_6), opacity mask from textures[3] when OPACITYMASK is on. Accepts
+             * ui_editor_properties_*, lowercase and capitalized spellings. */
+            auto xrnum = [&](std::initializer_list<const char *> keys, double fallback) {
+                for (const char *k : keys) {
+                    double v = 0.0;
+                    if (fb_passes_const_num(inst_passes, k, v)) return v;
+                    if (fb_passes_const_num(def_passes, k, v)) return v;
+                }
+                return fallback;
+            };
+            auto xrcombo = [&](const char *name, double fallback) {
+                for (int sel = 0; sel < 2; sel++) {
+                    const Json *ps = sel == 0 ? inst_passes : def_passes;
+                    if (!ps || ps->type != Json::Arr) continue;
+                    for (int pi = (int)ps->a.size() - 1; pi >= 0; pi--) {
+                        const Json &p = ps->a[(size_t)pi];
+                        if (p.type != Json::Obj) continue;
+                        const Json *cb = p.get("combos");
+                        if (!cb || cb->type != Json::Obj) continue;
+                        const Json *cv = cb->get(name);
+                        if (!cv) continue;
+                        const Json *dv = fb_dyn_value(cv);
+                        double v = 0.0;
+                        if (dv && fb_json_num(dv, v)) return v;
+                        bool b = false;
+                        if (dv && fb_json_bool(dv, b)) return b ? 1.0 : 0.0;
+                    }
+                }
+                return fallback;
+            };
+            le.xr_multiply =
+                std::clamp(xrnum({"ui_editor_properties_multiply", "multiply", "Multiply"}, 1.0), 0.0, 10.0);
+            le.xr_size = std::clamp(xrnum({"ui_editor_properties_size", "size", "Size"}, 0.2), 0.0, 1.0);
+            le.xr_blend = std::clamp((int)std::llround(xrcombo("BLENDMODE", 0.0)), 0, 32);
+            le.xr_opmask_combo = xrcombo("OPACITYMASK", 0.0) != 0.0;
+            auto xrpass_tex = [&](int idx) -> std::string {
+                for (int sel = 0; sel < 2; sel++) {
+                    const Json *ps = sel == 0 ? inst_passes : def_passes;
+                    if (!ps || ps->type != Json::Arr) continue;
+                    for (int pi = (int)ps->a.size() - 1; pi >= 0; pi--) {
+                        const Json &p = ps->a[(size_t)pi];
+                        if (p.type != Json::Obj) continue;
+                        const Json *ts = p.get("textures");
+                        if (!ts || ts->type != Json::Arr || idx >= (int)ts->a.size()) continue;
+                        std::string ref;
+                        if (fb_json_str(&ts->a[(size_t)idx], ref) && !ref.empty() && ref != "null") return ref;
+                    }
+                }
+                return std::string();
+            };
+            auto xrload = [&](const std::string &ref) -> std::shared_ptr<Texture> {
+                std::string terr;
+                auto tex = fb_load_texture(texcache, ref, file, terr);
+                if (tex && tex->valid_image(0)) return tex;
+                return nullptr;
+            };
+            {
+                std::string blendRef = xrpass_tex(1);
+                if (blendRef.empty()) blendRef = "util/white";
+                le.xr_blendtex = xrload(blendRef);
+                std::string spriteRef = xrpass_tex(2);
+                if (spriteRef.empty()) spriteRef = "particle/halo_6";
+                le.xr_sprite = xrload(spriteRef);
+                if (le.xr_opmask_combo) {
+                    const std::string maskRef = xrpass_tex(3);
+                    if (!maskRef.empty()) le.xr_opmask = xrload(maskRef);
+                }
+            }
+            break;
+        }
         case EffectKind::CustomShader: {
             /* M3.4a/c: project-local GLSL-subset post-effect passes chained (passes[].shader;
              * pass N>0 reads pass N-1 output as its primary sampler; passes[].textures maps
@@ -17738,6 +17835,16 @@ static void fb_watercaustics_apply(const ColorPost &post, double u, double v, do
     fb_apply_blending3(post.wc_blend, rgb, cc, mask * sample, out);
     for (int k = 0; k < 3; k++) rgb[k] = std::clamp(out[k], 0.0, 1.0);
 }
+/* M3.38 stock xray (xray.vert/frag): raw RGBA aux texture sample with wrap-linear filtering
+ * (fb_texel_raw wrap=true); a missing texture returns white, matching the GPU white_srv fallback. */
+static void fb_xr_sample(const Texture *t, double u, double v, double &r, double &g, double &b, double &a) {
+    r = g = b = a = 1.0;
+    if (!t) return;
+    const int w = t->image_w(0), h = t->image_h(0);
+    const uint8_t *rgba = t->image_rgba(0);
+    if (!rgba || w <= 0 || h <= 0) return;
+    fb_texel_raw(rgba, w, h, t->nearest, true, u, v, r, g, b, a);
+}
 static inline void fb_xf_apply_d(double &r, double &g, double &b, const ColorXf &xf, const ColorPost &post,
                                  double u = -1.0, double v = -1.0) {
     double rr = r, gg = g, bb = b;
@@ -18780,6 +18887,29 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
             cp.tf_scale[0] = ef.tf_scale[0];
             cp.tf_scale[1] = ef.tf_scale[1];
             cp.tf_clamp = ef.tf_clamp;
+            break;
+        }
+        case EffectKind::Xray: {
+            ColorPost &cp = lk.post;
+            cp.xr_on = true;
+            cp.xr_multiply = ef.xr_multiply;
+            cp.xr_ptrscale = ef.xr_size >= 0.001 ? 1.0 / ef.xr_size : 999.0;
+            cp.xr_aspect = L.w > 1e-9 ? L.w / L.h : 1.0;
+            cp.xr_opmask = ef.xr_opmask_combo;
+            cp.xr_blend = ef.xr_blend;
+            /* M3.38 pointer map: g_PointerPosition = (cursor_nx+0.5, cursor_ny+0.5) (screen space,
+             * +y down), stock vert flips Y for texture space then v_PointerUV = pointer - 0.5
+             * (identity g_EffectTextureProjectionMatrixInverse approximation, z=1);
+             * v_PointerUV.w = g_Texture0Resolution.y / -x = -layer_h/layer_w. */
+            const double ptr_x = sc.cursor_nx + 0.5;
+            const double ptr_y = 1.0 - (sc.cursor_ny + 0.5);
+            cp.xr_puv[0] = ptr_x - 0.5;
+            cp.xr_puv[1] = ptr_y - 0.5;
+            cp.xr_puv[2] = 1.0;
+            cp.xr_puvw = L.w > 1e-9 ? -L.h / L.w : -1.0;
+            cp.xr_blend_tex = ef.xr_blendtex.get();
+            cp.xr_sprite_tex = ef.xr_sprite.get();
+            cp.xr_opmask_tex = ef.xr_opmask.get();
             break;
         }
         case EffectKind::GodRays:
@@ -20341,6 +20471,46 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                         pg = ostr[1] * outa;
                         pb = ostr[2] * outa;
                         pa = outa;
+                    }
+                    if (look.post.xr_on) {
+                        /* M3.38 stock xray (xray.vert/frag): applies the reveal blend to the raw
+                         * layer albedo before the layer tint multiply (GPU mirrors the order:
+                         * xray block after reflection and before fbase * i.col). Identity
+                         * texture-projection approximation: pointer puv = v_PointerUV.xy/z was
+                         * computed from cursor_nx/ny in fb_layer_look (z = 1). texSource =
+                         * (u, 1 - v); unp = saturate(texSource - puv); unp = (unp - 0.5) *
+                         * (pointerScale, pointerScale * w) + 0.5 with w = -layer_h/layer_w;
+                         * sprite = tex2(unp).ra (wrap-linear raw); mask = tex1(u,v) raw RGBA;
+                         * blend = mask.a * multiply * (OPACITYMASK ? tex3(u,v).r : 1) *
+                         * sprite.r * sprite.a; albedo straight = premult layer / alpha;
+                         * out = ApplyBlending(BLENDMODE, albedo, mask.rgb, blend) clamped [0,1];
+                         * alpha unchanged and result re-premultiplied. */
+                        const double xrpz = std::fabs(look.post.xr_puv[2]) < 1e-9 ? 1.0 : look.post.xr_puv[2];
+                        const double upx = look.post.xr_puv[0] / xrpz;
+                        const double upy = look.post.xr_puv[1] / xrpz;
+                        double ux = std::clamp(u - upx, 0.0, 1.0);
+                        double uy = std::clamp((1.0 - v) - upy, 0.0, 1.0);
+                        ux = (ux - 0.5) * look.post.xr_ptrscale + 0.5;
+                        uy = (uy - 0.5) * (look.post.xr_ptrscale * look.post.xr_puvw) + 0.5;
+                        double srr = 0.0, srg = 0.0, srb = 0.0, sra = 0.0;
+                        fb_xr_sample(look.post.xr_sprite_tex, ux, uy, srr, srg, srb, sra);
+                        double mr = 0.0, mg = 0.0, mb = 0.0, ma = 0.0;
+                        fb_xr_sample(look.post.xr_blend_tex, u, v, mr, mg, mb, ma);
+                        double xrblend = ma * look.post.xr_multiply;
+                        if (look.post.xr_opmask) {
+                            double orr = 1.0, og = 1.0, ob = 1.0, oa = 1.0;
+                            fb_xr_sample(look.post.xr_opmask_tex, u, v, orr, og, ob, oa);
+                            xrblend *= orr;
+                        }
+                        xrblend *= srr * sra;
+                        const double astr[3] = {pa > 1e-6 ? pr / pa : 0.0, pa > 1e-6 ? pg / pa : 0.0,
+                                                pa > 1e-6 ? pb / pa : 0.0};
+                        const double mstr[3] = {mr, mg, mb};
+                        double xrout[3];
+                        fb_apply_blending3(look.post.xr_blend, astr, mstr, xrblend, xrout);
+                        pr = std::clamp(xrout[0], 0.0, 1.0) * pa;
+                        pg = std::clamp(xrout[1], 0.0, 1.0) * pa;
+                        pb = std::clamp(xrout[2], 0.0, 1.0) * pa;
                     }
                     sr = pr * cr * la;
                     sg = pg * cg * la;
@@ -26377,6 +26547,58 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -434;
             }
         }
+        /* M3.38 stock xray: cursor-driven sprite/mask reveal blend (BLENDMODE=31 A+B*o,
+         * OPACITYMASK=1, multiply=1, size=0.5 -> pointerScale 2, aspect 1, textures
+         * [null, blend, sprite, opmask]). Fixture we-xray: 64x36 clear 0.1 0.2 0.3, 16x16 layer at
+         * (32,18) size 24x24, blend r=x*17 g=y*17 b=((3x+5y+7)%16)*17 a=x*17, white halo sprite
+         * radial alpha, opmask r=((3x+5y+1)%16)*17. Expected values from calc_xray.js (independent
+         * node oracle of xray.vert/frag with identity projection, pointer =
+         * (cursor+0.5) y-flipped, raw wrap-linear aux, straight ApplyBlending, premultiplied
+         * src-over): cursor (0.25,0.1) -> (37,22) B255 G161 R203, (36,9) B233 G180 R166,
+         * (38,13) B147 G175 R141; second cursor (0,0) -> (37,22) B228 G119 R159, (36,9)
+         * B193 G172 R120; clear bg (8,8) B77 G51 R26 at both cursors. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-xray";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "unsupported") != nullptr || strstr(diag, "ignored") != nullptr ||
+                    fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -438;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto inr = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.25, 0.1, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -439;
+                }
+                if (!inr(at(37, 22, 0), 255, 9) || !inr(at(37, 22, 1), 161, 9) || !inr(at(37, 22, 2), 203, 9) ||
+                    !inr(at(36, 9, 0), 233, 9) || !inr(at(36, 9, 1), 180, 9) || !inr(at(36, 9, 2), 166, 9) ||
+                    !inr(at(38, 13, 0), 147, 9) || !inr(at(38, 13, 1), 175, 9) || !inr(at(38, 13, 2), 141, 9) ||
+                    !inr(at(8, 8, 0), 77, 4) || !inr(at(8, 8, 1), 51, 4) || !inr(at(8, 8, 2), 26, 4)) {
+                    fb_win_scene_close(fx);
+                    return -440;
+                }
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -441;
+                }
+                if (!inr(at(37, 22, 0), 228, 9) || !inr(at(37, 22, 1), 119, 9) || !inr(at(37, 22, 2), 159, 9) ||
+                    !inr(at(36, 9, 0), 193, 9) || !inr(at(36, 9, 1), 172, 9) || !inr(at(36, 9, 2), 120, 9) ||
+                    !inr(at(8, 8, 0), 77, 4) || !inr(at(8, 8, 1), 51, 4) || !inr(at(8, 8, 2), 26, 4)) {
+                    fb_win_scene_close(fx);
+                    return -441;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -438;
+            }
+        }
         return 0;
     }
     return 0;
@@ -26455,7 +26677,7 @@ const char kFbGpuVS[] =
     "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.pos, 0.0, 1.0); o.uv = i.uv; o.col = i.col; return o; }\n";
 
 const char kFbGpuPS[] =
-    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; float4 rrow0; float4 rrow1; float4 rrow2; float4 wflow0; float4 wflow1; float4 wflow2; float4 spin0; float4 spin1; float4 spin2; float4 crow0; float4 crow1; float4 crow2; float4 crow3; float4 crow4; float4 crow5; float4 crow6; float4 crow7; float4 crow8; float4 crow9; float4 vhs0; float4 vhs1; float4 vhs2; float4 vhs3; float4 irow0; float4 irow1; float4 pxrow0; float4 pxrow1; float4 pxrow2; float4 ckrow0; float4 ckrow1; float4 ckrow2; float4 fsrow0; float4 fsrow1; float4 rfrow0; float4 rfrow1; float4 rfrow2; float4 rfrow3; float4 rfrow4; float4 nrow0; float4 nrow1; float4 nrow2; float4 nrow3; float4 nrow4; float4 nrow5; float4 frrow0; float4 frrow1; float4 frrow2; float4 frrow3; float4 frrow4; float4 dpr0; float4 dpr1; float4 dpr2; float4 erow0; float4 erow1; float4 erow2; float4 erow3; float4 swrow0; float4 swrow1; float4 swrow2; float4 swrow3; float4 wcrow0; float4 wcrow1; float4 wcrow2; float4 wcrow3; float4 wcrow4; float4 wcp0; float4 wcp1; float4 wcp2; float4 twrow0; float4 twrow1; float4 twrow2; float4 twrow3; float4 tfrow0; float4 tfrow1; };\n"
+    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; float4 rrow0; float4 rrow1; float4 rrow2; float4 wflow0; float4 wflow1; float4 wflow2; float4 spin0; float4 spin1; float4 spin2; float4 crow0; float4 crow1; float4 crow2; float4 crow3; float4 crow4; float4 crow5; float4 crow6; float4 crow7; float4 crow8; float4 crow9; float4 vhs0; float4 vhs1; float4 vhs2; float4 vhs3; float4 irow0; float4 irow1; float4 pxrow0; float4 pxrow1; float4 pxrow2; float4 ckrow0; float4 ckrow1; float4 ckrow2; float4 fsrow0; float4 fsrow1; float4 rfrow0; float4 rfrow1; float4 rfrow2; float4 rfrow3; float4 rfrow4; float4 nrow0; float4 nrow1; float4 nrow2; float4 nrow3; float4 nrow4; float4 nrow5; float4 frrow0; float4 frrow1; float4 frrow2; float4 frrow3; float4 frrow4; float4 dpr0; float4 dpr1; float4 dpr2; float4 erow0; float4 erow1; float4 erow2; float4 erow3; float4 swrow0; float4 swrow1; float4 swrow2; float4 swrow3; float4 wcrow0; float4 wcrow1; float4 wcrow2; float4 wcrow3; float4 wcrow4; float4 wcp0; float4 wcp1; float4 wcp2; float4 twrow0; float4 twrow1; float4 twrow2; float4 twrow3; float4 tfrow0; float4 tfrow1; float4 xrrow0; float4 xrrow1; float4 xrrow2; };\n"
     "Texture2D tex0 : register(t0);\n"
     "Texture2D tex1 : register(t1);\n"
     "Texture2D tex2 : register(t2);\n"
@@ -26486,6 +26708,9 @@ const char kFbGpuPS[] =
     "Texture2D tex27 : register(t27);\n"
     "Texture2D tex28 : register(t28);\n"
     "Texture2D tex29 : register(t29);\n"
+    "Texture2D tex30 : register(t30);\n"
+    "Texture2D tex31 : register(t31);\n"
+    "Texture2D tex32 : register(t32);\n"
     "SamplerState smp0 : register(s0);\n"
     "SamplerState smp1 : register(s1);\n"
     "SamplerState smp2 : register(s2);\n"
@@ -27000,6 +27225,28 @@ const char kFbGpuPS[] =
     "        float3 rbl = fb_ab((int)(rfrow1.z + 0.5), ra, rb, ro);\n"
     "        float roa = min(1.0, fbase.a + rfbase.a * ro);\n"
     "        fbase = float4(rbl * roa, roa);\n"
+    "    }\n"
+    "    // M3.38 stock xray (xray.vert/frag): xrrow0=(on,multiply,pointerScale,opacity_mask_on),\n"
+    "    // xrrow1=(puv.x,puv.y,puv.z,puv.w), xrrow2=(aspect,blendmode,0,0); puv = pointer - 0.5\n"
+    "    // (identity projection approximation, z=1, pointer=(cursor+0.5) y-flipped), puv.w =\n"
+    "    // -layer_h/layer_w. tex30=blend (raw RGBA), tex31=sprite (raw .ra), tex32=opmask (.r),\n"
+    "    // all wrap-linear via smp15. Straight-RGB ApplyBlending on fbase albedo before i.col tint.\n"
+    "    if (xrrow0.x > 0.5) {\n"
+    "        float xrpz = abs(xrrow1.z) < 1e-9 ? 1.0 : xrrow1.z;\n"
+    "        float2 xrp = xrrow1.xy / xrpz;\n"
+    "        float2 xrts = float2(i.uv.x, 1.0 - i.uv.y);\n"
+    "        float2 xru = saturate(xrts - xrp);\n"
+    "        xru -= 0.5;\n"
+    "        xru *= xrrow0.z * float2(1.0, xrrow1.w);\n"
+    "        xru += 0.5;\n"
+    "        float2 xrbs = tex31.Sample(smp15, xru).ra;\n"
+    "        float4 xrmask = tex30.Sample(smp15, i.uv);\n"
+    "        float xrblend = xrmask.a * xrrow0.y;\n"
+    "        if (xrrow0.w > 0.5) xrblend *= tex32.Sample(smp15, i.uv).r;\n"
+    "        xrblend *= xrbs.x * xrbs.y;\n"
+    "        float3 xralb = fbase.a > 1e-6 ? fbase.rgb / fbase.a : float3(0.0, 0.0, 0.0);\n"
+    "        float3 xrout = saturate(fb_ab((int)(xrrow2.y + 0.5), saturate(xralb), saturate(xrmask.rgb), xrblend));\n"
+    "        fbase = float4(xrout * fbase.a, fbase.a);\n"
     "    }\n"
     "    float4 o = fbase * i.col;\n"
     "    float3 rgb = o.a > 1e-6 ? o.rgb / o.a : float3(0.0, 0.0, 0.0);\n"
@@ -27979,7 +28226,7 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
         }
         {
             D3D11_BUFFER_DESC cbd = {};
-            cbd.ByteWidth = 1424; /* + iris (M3.22) + perspective (M3.23) + colorkey (M3.24) + fisheye (M3.25) + reflection (M3.26) + nitro (M3.28) + fire (M3.30) + depthparallax (M3.31) + edgedetection (M3.32) + swing (M3.33) + watercaustics (M3.34) + twirl (M3.36) + transform (M3.37) */
+            cbd.ByteWidth = 1472; /* + iris (M3.22) + perspective (M3.23) + colorkey (M3.24) + fisheye (M3.25) + reflection (M3.26) + nitro (M3.28) + fire (M3.30) + depthparallax (M3.31) + edgedetection (M3.32) + swing (M3.33) + watercaustics (M3.34) + twirl (M3.36) + transform (M3.37) + xray (M3.38) */
             cbd.Usage = D3D11_USAGE_DYNAMIC;
             cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -28190,7 +28437,11 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
                     !upload_aux(ef.wc_mask.get(), false) || !upload_aux(ef.wc_pattern.get(), false) ||
                     !upload_aux(ef.wc_noise.get(), false) || !upload_aux(ef.wc_offset.get(), false) ||
                     !upload_aux(ef.wc_glowtex.get(), false) ||
-                    !upload_aux(ef.tw_mask.get()) || !upload_aux(ef.tw_noise.get()))
+                    !upload_aux(ef.tw_mask.get()) || !upload_aux(ef.tw_noise.get()) ||
+                    /* M3.38: stock xray aux textures read raw (blend .rgb/.a, sprite .ra, opacity
+                     * mask .r): upload unpremultiplied so GPU matches CPU fb_texel_raw. */
+                    !upload_aux(ef.xr_blendtex.get(), false) || !upload_aux(ef.xr_sprite.get(), false) ||
+                    !upload_aux(ef.xr_opmask.get(), false))
                     return fail(-4);
             }
             if (!t) continue;
@@ -28368,6 +28619,9 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         ID3D11ShaderResourceView *aux27_srv = nullptr; /* M3.34 watercaustics glow pattern bound at t27/s15 */
         ID3D11ShaderResourceView *aux28_srv = nullptr; /* M3.36 twirl mask bound at t28/s15 (shared wrap sampler) */
         ID3D11ShaderResourceView *aux29_srv = nullptr; /* M3.36 twirl noise bound at t29/s15 (shared wrap sampler) */
+        ID3D11ShaderResourceView *aux30_srv = nullptr; /* M3.38 xray blend texture bound at t30/s15 (raw) */
+        ID3D11ShaderResourceView *aux31_srv = nullptr; /* M3.38 xray sprite texture bound at t31/s15 (raw) */
+        ID3D11ShaderResourceView *aux32_srv = nullptr; /* M3.38 xray opacity mask bound at t32/s15 (raw) */
         std::vector<RaysLook> rays; /* M3.18 godrays chain (uses the shared fullscreen comp quad) */
     };
     try {
@@ -28945,6 +29199,16 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 auto tnt = g->srvs.find(std::make_pair(look.post.tw_noise_tex, 0));
                 if (tnt != g->srvs.end()) items.back().aux29_srv = tnt->second;
             }
+            if (look.post.xr_on) {
+                auto xrsrv = [&](const Texture *t) -> ID3D11ShaderResourceView * {
+                    if (!t) return nullptr;
+                    auto it2 = g->srvs.find(std::make_pair(t, 0));
+                    return it2 != g->srvs.end() ? it2->second : nullptr;
+                };
+                items.back().aux30_srv = xrsrv(look.post.xr_blend_tex);
+                items.back().aux31_srv = xrsrv(look.post.xr_sprite_tex);
+                if (look.post.xr_opmask) items.back().aux32_srv = xrsrv(look.post.xr_opmask_tex);
+            }
             if (!look.rays.empty()) {
                 items.back().blur = true; /* render offscreen, then run the rays chain */
                 items.back().rays = look.rays;
@@ -29007,7 +29271,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         auto set_color_cb = [&](const ColorXf &xf, const ColorPost &post) {
             D3D11_MAPPED_SUBRESOURCE cm = {};
             if (SUCCEEDED(ctx->Map(g->cb_color, 0, D3D11_MAP_WRITE_DISCARD, 0, &cm)) && cm.pData) {
-                const float rows[356] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
+                const float rows[368] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
                                         (float)xf.m[1][0], (float)xf.m[1][1], (float)xf.m[1][2], (float)xf.m[1][3],
                                         (float)xf.m[2][0], (float)xf.m[2][1], (float)xf.m[2][2], (float)xf.m[2][3],
                                         (float)post.vibrance, (float)post.posterize, (float)post.threshold,
@@ -29173,7 +29437,12 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                                         post.tf_on ? 1.0f : 0.0f, (float)post.tf_c, (float)post.tf_s,
                                         post.tf_clamp ? 1.0f : 0.0f,
                                         (float)post.tf_offset[0], (float)post.tf_offset[1],
-                                        (float)post.tf_scale[0], (float)post.tf_scale[1]};
+                                        (float)post.tf_scale[0], (float)post.tf_scale[1],
+                                        post.xr_on ? 1.0f : 0.0f, (float)post.xr_multiply,
+                                        (float)post.xr_ptrscale, post.xr_opmask ? 1.0f : 0.0f,
+                                        (float)post.xr_puv[0], (float)post.xr_puv[1], (float)post.xr_puv[2],
+                                        (float)post.xr_puvw,
+                                        (float)post.xr_aspect, (float)post.xr_blend, 0.0f, 0.0f};
                 memcpy(cm.pData, rows, sizeof(rows));
                 ctx->Unmap(g->cb_color, 0);
             }
@@ -29352,6 +29621,9 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 ID3D11ShaderResourceView *aux27 = it.aux27_srv ? it.aux27_srv : g->white_srv;
                 ID3D11ShaderResourceView *aux28 = it.aux28_srv ? it.aux28_srv : g->white_srv;
                 ID3D11ShaderResourceView *aux29 = it.aux29_srv ? it.aux29_srv : g->white_srv;
+                ID3D11ShaderResourceView *aux30 = it.aux30_srv ? it.aux30_srv : g->white_srv;
+                ID3D11ShaderResourceView *aux31 = it.aux31_srv ? it.aux31_srv : g->white_srv;
+                ID3D11ShaderResourceView *aux32 = it.aux32_srv ? it.aux32_srv : g->white_srv;
                 ID3D11SamplerState *asmp = g->sampler_linear_wrap;
                 ctx->PSSetShaderResources(1, 1, &aux);
                 ctx->PSSetShaderResources(2, 1, &aux2);
@@ -29382,6 +29654,9 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 ctx->PSSetShaderResources(27, 1, &aux27);
                 ctx->PSSetShaderResources(28, 1, &aux28);
                 ctx->PSSetShaderResources(29, 1, &aux29);
+                ctx->PSSetShaderResources(30, 1, &aux30);
+                ctx->PSSetShaderResources(31, 1, &aux31);
+                ctx->PSSetShaderResources(32, 1, &aux32);
                 ctx->PSSetSamplers(1, 1, &asmp);
                 ctx->PSSetSamplers(2, 1, &asmp);
                 ctx->PSSetSamplers(3, 1, &asmp);
@@ -33408,6 +33683,77 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(tfs);
                 fb_win_scene_close(tfs);
+            }
+        }
+        /* M3.38: stock xray GPU vs CPU at 256x144 with cursor (0.25,0.1), plus pixel spot
+         * checks (expected values from calc_xray.js at 256x144). */
+        if (result == 0) {
+            const char *xrdir = "tests/fixtures/we-xray";
+            FbScene *xrs = nullptr;
+            if (fb_win_scene_open((const uint8_t *)xrdir, strlen(xrdir), &xrs, nullptr, 0) != 0 || !xrs) {
+                result = -262;
+            } else {
+                if (fb_win_scene_gpu_prepare(xrs, dev, ctx, nullptr, 0) != 0) {
+                    result = -262;
+                } else {
+                    fb_win_scene_set_time(xrs, 0.0);
+                    if (fb_win_scene_gpu_draw(xrs, ctx, rtv, W, H, 0.25, 0.1) != 0) {
+                        result = -263;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mXr = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mXr);
+                        if (FAILED(hr) || !mXr.pData) {
+                            result = -263;
+                        } else {
+                            if (fb_win_scene_compose(xrs, 0.25, 0.1, cpu.data(), W, H) != 0) {
+                                result = -263;
+                            } else {
+                                size_t badXr = 0;
+                                int mdXr = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mXr.pData), mXr.RowPitch,
+                                                    cpu.data(), W, H, &badXr, &mdXr)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-xray: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badXr, W * H, mdXr);
+                                    result = -264;
+                                } else {
+                                    const uint8_t *g = reinterpret_cast<const uint8_t *>(mXr.pData);
+                                    const uint8_t *c = cpu.data();
+                                    auto gp = [&](int x, int y, int ch) {
+                                        return (int)g[(size_t)y * mXr.RowPitch + (size_t)x * 4 + ch];
+                                    };
+                                    auto cp = [&](int x, int y, int ch) { return (int)c[((size_t)y * W + x) * 4 + ch]; };
+                                    auto okp = [&](int x, int y, int R, int G, int B) {
+                                        return std::abs(gp(x, y, 0) - R) <= 9 && std::abs(gp(x, y, 1) - G) <= 9 &&
+                                               std::abs(gp(x, y, 2) - B) <= 9 && std::abs(cp(x, y, 2) - R) <= 9 &&
+                                               std::abs(cp(x, y, 1) - G) <= 9 && std::abs(cp(x, y, 0) - B) <= 9;
+                                    };
+                                    /* GPU readback is RGBA, CPU compose is BGRA: (149,89) R198 G175 B255,
+                                     * (145,37) R177 G168 B226, (154,54) R123 G172 B159, (153,41)
+                                     * R181 G102 B126; clear bg (32,32) R26 G51 B77. */
+                                    if (!okp(149, 89, 198, 175, 255) || !okp(145, 37, 177, 168, 226) ||
+                                        !okp(154, 54, 123, 172, 159) || !okp(153, 41, 181, 102, 126) ||
+                                        !okp(32, 32, 26, 51, 77)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest xray pixel: (%d,%d,%d) (%d,%d,%d) (%d,%d,%d) "
+                                                "(%d,%d,%d) bg=(%d,%d,%d)\n",
+                                                gp(149, 89, 0), gp(149, 89, 1), gp(149, 89, 2),
+                                                gp(145, 37, 0), gp(145, 37, 1), gp(145, 37, 2),
+                                                gp(154, 54, 0), gp(154, 54, 1), gp(154, 54, 2),
+                                                gp(153, 41, 0), gp(153, 41, 1), gp(153, 41, 2),
+                                                gp(32, 32, 0), gp(32, 32, 1), gp(32, 32, 2));
+                                        result = -265;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(xrs);
+                fb_win_scene_close(xrs);
             }
         }
     } while (0);

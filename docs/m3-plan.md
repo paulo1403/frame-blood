@@ -653,6 +653,28 @@ deferred (`docs/linux-status.md`).
   fx_playing). Fixture tools/make_transform_fixture.ps1/we-transform (-434..-437, GPU -258..-261);
   oracle calc_transform.js; corpus 309/309 open+compose, 0 fail, transform 2 -> 0, unsupported-effect
   scenes 64 -> 62. Live smoke skipped (desktop in use).
+- **M3.38 stock xray effect (DONE, 0.100.0)**: EffectKind::Xray (47) + token "xray" (appended last);
+  parse multiply/Multiply/ui_editor_properties_multiply (g_Multiply 1, 0..10), size/Size/
+  ui_editor_properties_size (g_PointerScale 0.2, 0..1); combos BLENDMODE (0, 0..32), OPACITYMASK
+  (0); textures[1] blend default util/white raw RGBA, textures[2] sprite default particle/halo_6
+  raw .ra, textures[3] opacity mask raw .r when OPACITYMASK (missing aux -> white CPU/GPU).
+  xray.vert/frag with identity g_EffectTextureProjectionMatrixInverse approximation: pointer =
+  (cursor_nx+0.5, cursor_ny+0.5), pointer.y = 1-pointer.y, v_PointerUV = (pointer.x-0.5,
+  pointer.y-0.5, 1), v_PointerUV.w = -layer_h/layer_w = -1/aspect, v_PointerScale = 999 if
+  size < 0.001 else 1/size; per pixel texSource=(u,1-v), unp=saturate(texSource -
+  v_PointerUV.xy), unp=(unp-0.5)*v_PointerScale*(1, v_PointerUV.w)+0.5, sprite=tex2(unp).ra
+  (wrap-linear raw), mask=tex1(uv) raw RGBA, blend=mask.a*multiply*(OPACITYMASK?tex3(uv).r:1)*
+  sprite.r*sprite.a, albedo.rgb=ApplyBlending(BLENDMODE, albedo.rgb, mask.rgb, blend) clamp
+  [0,1], alpha unchanged, re-premultiplied. ColorPost xr_on/xr_opmask/xr_blend/xr_multiply/
+  xr_ptrscale/xr_aspect/xr_puv[3]/xr_puvw/xr_blend_tex/xr_sprite_tex/xr_opmask_tex from
+  fb_layer_look (cursor-derived puv from sc.cursor_nx/ny); raster_layer after reflection before
+  tint multiply; fb_xr_sample (fb_texel_raw wrap, missing->white). GPU aux30 blend t30, aux31
+  sprite t31, aux32 opmask t32 all raw smp15, upload_aux(..., premultiply=false); cbuffer 1424 ->
+  1472 B, xrrow0=(on, multiply, pointerScale, opacity_mask_on), xrrow1=(puv.xyz, puv.w),
+  xrrow2=(aspect, blendmode, 0, 0); PS block after reflection before o=fbase*i.col on raw fbase
+  straight albedo. Static (no fx_playing). Fixture tools/make_xray_fixture.ps1/we-xray
+  (-438..-441, GPU -262..-265), oracle calc_xray.js; corpus 309/309 open+compose, 0 fail, xray
+  1 -> 0, unsupported-effect scenes 62 -> 61. Live smoke skipped (desktop in use).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);
