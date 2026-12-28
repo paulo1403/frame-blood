@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "duration", "particle": "particles/duration.json", "visible": true },
+    { "id": 2, "name": "between", "particle": "particles/between.json", "visible": true }
+  ]
+}

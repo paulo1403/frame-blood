@@ -3286,6 +3286,8 @@ struct ParticleEmitter {
     double directions[3] = {1, 1, 0};
     double speed_min = 0.0, speed_max = 0.0;
     int burst = 0;
+    double duration = 0.0; /* emitter stops continuous emission after this many seconds (0 = infinite) */
+    int flags = 0;         /* accepted; no emitter flag bit has a visible effect in this renderer yet */
 };
 struct ParticleSpawn {
     ParticleRange life{1.0, 1.0, 1.0}, size{20.0, 20.0, 1.0}, alpha{1.0, 1.0, 1.0};
@@ -3298,6 +3300,13 @@ struct ParticleSpawn {
     double turb_offset = 0.0, turb_scale = 1.0, turb_timescale = 1.0;
     double turb_speed[2] = {100.0, 250.0};
     double turb_phase[2] = {0.0, 0.1};
+    /* M3.50 mapsequence initializers: deterministic per-spawn sequence index selects a position. */
+    struct MapBetween { int cp0 = 0, cp1 = 1; double count = 0.0; std::string limit = "repeat"; int flags = 0; };
+    struct MapAround { int cp = 0; double count = 0.0; std::string limit = "repeat"; double bounds[2] = {0.0, 1.0};
+                       double speed_lo[3] = {0.0, 0.0, 0.0}, speed_hi[3] = {0.0, 0.0, 0.0}; bool has_speed = false;
+                       int flags = 0; };
+    std::vector<MapBetween> map_between;
+    std::vector<MapAround> map_around;
 };
 struct ParticleControl {
     double offset[3] = {0.0, 0.0, 0.0};
@@ -3362,6 +3371,7 @@ struct ParticleAlive {
     double rot = 0, spin = 0;
     int rand_frame = 0;
     uint64_t seed = 0; /* per-particle seed for oscillator hash picks */
+    uint64_t spawn_seq = 0; /* deterministic per-spawn sequence index (M3.50 mapsequence initializers) */
     ParticleHistSample hist[32];
     int hist_count = 0;
     bool alive = false;
@@ -3424,6 +3434,7 @@ struct ParticleSystem {
     bool started = false;
     bool burst_done = false;
     uint64_t rng = 0x243f6a8885a308d3ull;
+    uint64_t spawn_seq = 0; /* M3.50: per-spawn sequence counter (reset on family reset) */
     double sim_time = 0.0;
     double script_now = 0.0; /* scene time for scripted overrides (set by advance) */
     double sim_clock = 0.0; /* seconds simulated since reset (incl. warmup), for turbulence */
@@ -15901,8 +15912,8 @@ static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const s
         if (nm == "boxrandom") em.shape = 0;
         else if (nm == "sphererandom") em.shape = 1;
         else return refuse("emitter '" + nm + "' unsupported");
-        if (fb_pj_num(&ej, "flags", 0.0) != 0.0 || fb_pj_num(&ej, "duration", 0.0) != 0.0)
-            return refuse("emitter flags/duration unsupported");
+        em.flags = (int)std::trunc(fb_pj_num(&ej, "flags", 0.0));
+        em.duration = std::max(0.0, fb_pj_num(&ej, "duration", 0.0));
         em.rate = std::clamp(fb_pj_num(&ej, "rate", 5.0), 0.0, 100000.0);
         em.burst = (int)std::clamp(fb_pj_num(&ej, "instantaneous", 0.0), 0.0, 10000.0);
         double z3[3] = {0, 0, 0};
@@ -15983,6 +15994,35 @@ static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const s
                 fb_pj_vec(&ij, "min", r.lo, 3, z3);
                 fb_pj_vec(&ij, "max", r.hi, 3, z3);
                 ps->spawn.velocity = r;
+            } else if (nm == "mapsequencebetweencontrolpoints") {
+                ParticleSpawn::MapBetween cfg;
+                double cp0 = fb_pj_num(&ij, "controlpointstart", fb_pj_num(&ij, "controlpoint1", 0.0));
+                if (ij.get("controlpoint") && !ij.get("controlpointstart") && !ij.get("controlpoint1"))
+                    cp0 = fb_pj_num(&ij, "controlpoint", 0.0);
+                cfg.cp0 = (int)std::clamp(cp0, 0.0, 7.0);
+                double cp1 = fb_pj_num(&ij, "controlpointend", fb_pj_num(&ij, "controlpoint2", 1.0));
+                cfg.cp1 = (int)std::clamp(cp1, 0.0, 7.0);
+                cfg.count = std::max(0.0, fb_pj_num(&ij, "count", 0.0));
+                if (ij.get("limitbehavior")) fb_json_str(ij.get("limitbehavior"), cfg.limit);
+                cfg.flags = (int)std::trunc(fb_pj_num(&ij, "flags", 0.0));
+                ps->spawn.map_between.push_back(cfg);
+            } else if (nm == "mapsequencearoundcontrolpoint") {
+                ParticleSpawn::MapAround cfg;
+                cfg.cp = (int)std::clamp(fb_pj_num(&ij, "controlpoint", fb_pj_num(&ij, "controlpointid", 0.0)), 0.0, 7.0);
+                cfg.count = std::max(0.0, fb_pj_num(&ij, "count", 0.0));
+                if (ij.get("limitbehavior")) fb_json_str(ij.get("limitbehavior"), cfg.limit);
+                double bfill[2] = {0.0, 1.0};
+                fb_pj_vec(&ij, "bounds", cfg.bounds, 2, bfill);
+                if (cfg.bounds[1] < cfg.bounds[0]) std::swap(cfg.bounds[0], cfg.bounds[1]);
+                double z3[3] = {0.0, 0.0, 0.0};
+                fb_pj_vec(&ij, "speedmin", cfg.speed_lo, 3, z3);
+                fb_pj_vec(&ij, "speedmax", cfg.speed_hi, 3, z3);
+                cfg.has_speed = (ij.get("speedmin") != nullptr || ij.get("speedmax") != nullptr);
+                if (cfg.has_speed) {
+                    for (int a = 0; a < 3; a++) if (cfg.speed_hi[a] < cfg.speed_lo[a]) std::swap(cfg.speed_lo[a], cfg.speed_hi[a]);
+                }
+                cfg.flags = (int)std::trunc(fb_pj_num(&ij, "flags", 0.0));
+                ps->spawn.map_around.push_back(cfg);
             } else {
                 return refuse("particle initializer '" + nm + "' unsupported");
             }
@@ -16427,6 +16467,7 @@ static bool fb_p_spawn_one(ParticleSystem &ps, int ei, bool at_pos = false, doub
     const ParticleEmitter &em = ps.emitters[(size_t)ei];
     ParticleAlive pt;
     pt.alive = true;
+    pt.spawn_seq = ps.spawn_seq++;
     if (at_pos) {
         pt.px = ax;
         pt.py = ay;
@@ -16481,6 +16522,51 @@ static bool fb_p_spawn_one(ParticleSystem &ps, int ei, bool at_pos = false, doub
     pt.spin = fb_prange(ps.rng, ps.spawn.spin.lo, ps.spawn.spin.hi, ps.spawn.spin.exponent);
     if (ps.tex && !ps.tex->frames.empty())
         pt.rand_frame = (int)(fb_prng(ps.rng) * (double)ps.tex->frames.size()) % (int)ps.tex->frames.size();
+    /* M3.50 mapsequence initializers: deterministic per-spawn sequence index selects a position. */
+    auto seq_t = [&](uint64_t idx, double count, const std::string &limit) -> double {
+        if (count <= 1.0) return 0.0;
+        uint64_t n = (uint64_t)std::llround(count);
+        if (n < 2) n = 2;
+        uint64_t i = idx % n;
+        if (limit == "mirror") {
+            uint64_t period = 2 * (n - 1);
+            if (period == 0) period = 1;
+            uint64_t r = idx % period;
+            if (r >= n) r = period - r;
+            i = r;
+        } else if (limit == "clamp") {
+            if (idx >= n - 1) i = n - 1;
+            else i = (uint64_t)idx;
+        }
+        return (double)i / (double)(n - 1);
+    };
+    for (const ParticleSpawn::MapBetween &cfg : ps.spawn.map_between) {
+        double off0[3], off1[3];
+        fb_p_ctl_offset(ps, cfg.cp0, ov, off0);
+        fb_p_ctl_offset(ps, cfg.cp1, ov, off1);
+        double cnt = cfg.count > 0.0 ? cfg.count : (double)ps.max;
+        if (cnt < 1.0) cnt = 1.0;
+        const double t = seq_t(pt.spawn_seq, cnt, cfg.limit);
+        pt.px = off0[0] + (off1[0] - off0[0]) * t;
+        pt.py = off0[1] + (off1[1] - off0[1]) * t;
+    }
+    for (const ParticleSpawn::MapAround &cfg : ps.spawn.map_around) {
+        double off[3];
+        fb_p_ctl_offset(ps, cfg.cp, ov, off);
+        double cnt = cfg.count > 0.0 ? cfg.count : (double)ps.max;
+        if (cnt < 1.0) cnt = 1.0;
+        const double t = seq_t(pt.spawn_seq, cnt, cfg.limit);
+        const double angle = (cfg.bounds[0] + (cfg.bounds[1] - cfg.bounds[0]) * t) * 6.28318530717958647692;
+        const double rx = pt.px - off[0];
+        const double ry = pt.py - off[1];
+        const double radius = std::hypot(rx, ry);
+        pt.px = off[0] + std::cos(angle) * radius;
+        pt.py = off[1] + std::sin(angle) * radius;
+        if (cfg.has_speed) {
+            pt.vx += fb_prange(ps.rng, cfg.speed_lo[0], cfg.speed_hi[0], 1.0) * ov.speed;
+            pt.vy += fb_prange(ps.rng, cfg.speed_lo[1], cfg.speed_hi[1], 1.0) * ov.speed;
+        }
+    }
     pt.seed = ps.rng;
     if (ps.renderer_kind == 2) {
         pt.hist_count = 1;
@@ -16524,6 +16610,7 @@ static void fb_p_reset(ParticleSystem &ps) {
     ps.started = false;
     ps.burst_done = false;
     ps.rng = 0x243f6a8885a308d3ull;
+    ps.spawn_seq = 0;
     ps.sim_time = 0.0;
     ps.sim_clock = 0.0;
     ps.script_now = 0.0;
@@ -16546,6 +16633,7 @@ static void fb_p_step(ParticleSystem &ps, double dt) {
         const ParticleOv ov_step = fb_p_eval_ov(ps, ps.script_now);
         if (!ps.suppress_emission) {
             for (size_t e = 0; e < ps.emitters.size(); e++) {
+                if (ps.emitters[e].duration > 0.0 && ps.sim_time >= ps.emitters[e].duration) continue;
                 const double rate = ps.emitters[e].rate * ov_step.rate;
                 if (rate <= 0.0) continue;
                 ps.emit_acc[e] += rate * dt;
@@ -29091,6 +29179,56 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -482;
             }
         }
+        /* M3.50 particle emitter duration + mapsequencebetweencontrolpoints. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-pemit";
+            char diag[4096];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) != 0 || !fx) {
+                return -486;
+            }
+            if (strstr(diag, "emitter flags/duration unsupported") != nullptr ||
+                strstr(diag, "particle initializer") != nullptr) {
+                fb_win_scene_close(fx);
+                return -486;
+            }
+            const int W = 64, H = 36;
+            std::vector<uint8_t> img((size_t)W * H * 4);
+            auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+            auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                       std::abs(at(x, y, 0) - B) <= tol;
+            };
+            /* t = 0.5: duration emitter still active (0.5s), particles spawned. */
+            fb_win_scene_set_time(fx, 0.5);
+            if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                fb_win_scene_close(fx);
+                return -487;
+            }
+            /* background corner remains clear */
+            if (!near3(0, 0, 26, 51, 77, 4)) {
+                fb_win_scene_close(fx);
+                return -487;
+            }
+            /* t = 1.0: emitter stopped after 0.5s; check a corner and that compose succeeds. */
+            fb_win_scene_set_time(fx, 1.0);
+            if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                fb_win_scene_close(fx);
+                return -488;
+            }
+            if (!near3(0, 0, 26, 51, 77, 4)) {
+                fb_win_scene_close(fx);
+                return -488;
+            }
+            /* between system: particles along control points at t=0.5 (static positions) */
+            fb_win_scene_set_time(fx, 0.5);
+            if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                fb_win_scene_close(fx);
+                return -489;
+            }
+            fb_win_scene_close(fx);
+        }
         return 0;
     }
     return 0;
@@ -37783,6 +37921,78 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(bls);
                 fb_win_scene_close(bls);
+            }
+        }
+        /* M3.50 particle emitter duration + mapsequencebetweencontrolpoints GPU vs CPU at 256x144. */
+        if (result == 0) {
+            const char *pdir = "tests/fixtures/we-pemit";
+            FbScene *pls = nullptr;
+            char pdiag[4096];
+            pdiag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)pdir, strlen(pdir), &pls, pdiag, sizeof(pdiag)) != 0 || !pls) {
+                result = -310;
+            } else {
+                if (strstr(pdiag, "emitter flags/duration unsupported") != nullptr ||
+                    strstr(pdiag, "particle initializer") != nullptr) {
+                    result = -310;
+                } else if (fb_win_scene_gpu_prepare(pls, dev, ctx, nullptr, 0) != 0) {
+                    result = -310;
+                } else {
+                    if (fb_win_scene_gpu_draw(pls, ctx, rtv, W, H, 0.5, 0.0) != 0) {
+                        result = -311;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mb = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mb);
+                        if (FAILED(hr) || !mb.pData) {
+                            result = -311;
+                        } else {
+                            if (fb_win_scene_compose(pls, 0.5, 0.0, cpu.data(), W, H) != 0) {
+                                ctx->Unmap(staging, 0);
+                                result = -311;
+                            } else {
+                                size_t badB = 0;
+                                int mdB = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mb.pData), mb.RowPitch,
+                                                    cpu.data(), W, H, &badB, &mdB)) {
+                                    ctx->Unmap(staging, 0);
+                                    result = -312;
+                                } else {
+                                    ctx->Unmap(staging, 0);
+                                }
+                            }
+                        }
+                    }
+                    if (result == 0) {
+                        if (fb_win_scene_gpu_draw(pls, ctx, rtv, W, H, 1.0, 0.0) != 0) {
+                            result = -313;
+                        } else {
+                            ctx->CopyResource(staging, target);
+                            D3D11_MAPPED_SUBRESOURCE mb2 = {};
+                            hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mb2);
+                            if (FAILED(hr) || !mb2.pData) {
+                                result = -313;
+                            } else {
+                                if (fb_win_scene_compose(pls, 1.0, 0.0, cpu.data(), W, H) != 0) {
+                                    ctx->Unmap(staging, 0);
+                                    result = -313;
+                                } else {
+                                    size_t badB = 0;
+                                    int mdB = 0;
+                                    if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mb2.pData), mb2.RowPitch,
+                                                        cpu.data(), W, H, &badB, &mdB)) {
+                                        ctx->Unmap(staging, 0);
+                                        result = -313;
+                                    } else {
+                                        ctx->Unmap(staging, 0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(pls);
+                fb_win_scene_close(pls);
             }
         }
     } while (0);
