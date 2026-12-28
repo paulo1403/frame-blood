@@ -1971,10 +1971,11 @@ struct PuppetAnimRuntime {
     StatemachineRuntime sm;    /* M3.2s state machine runtime (state-machine layers) */
 };
 struct PuppetAnimLayer;
+struct Layer;
 /* M3.2l/m/p: runtime context for builtins (userProperties, thisLayer, thisScene, audio, anim layers). */
 struct ScriptCtx {
     const std::map<std::string, ScriptValue> *user = nullptr;
-    const std::map<std::string, ScriptValue> *layer = nullptr;
+    std::map<std::string, ScriptValue> *layer = nullptr; /* M3.35: mutable so thisLayer.* writes refresh reads */
     const std::map<std::string, ScriptValue> *scene = nullptr;
     const std::array<double, 4> *audio = nullptr; /* M3.2m bass, mid, treble, level */
     std::vector<PuppetAnimRuntime> *anims = nullptr;          /* M3.2p thisLayer.getAnimationLayer(i) state */
@@ -1991,6 +1992,9 @@ struct ScriptCtx {
     /* M3.3f shared + localStorage access (owned by the current FbScene). */
     FbScene *fb = nullptr;
     int layer_index = -1; /* M3.3i: layer owning this script evaluation (engine.animate) */
+    /* M3.35: evaluated layer copy for thisLayer.* writes / getTransform / getParent (null in scene scripts). */
+    Layer *dyn = nullptr;
+    double canvas_w = 0.0, canvas_h = 0.0; /* engine.canvasSize in scene units (orthogonalprojection) */
 };
 struct ScriptPropBinding {
     std::string name;
@@ -2027,7 +2031,19 @@ struct ScriptRuntime {
     /* M3.29 deterministic Math.random state (xorshift64*; reseeded from the scene clock at the start
      * of every script body run in fb_js_run_body, so CPU/GPU/selftests agree at the same time t). */
     uint64_t rng_state = 0x9E3779B97F4A7C15ull;
+    /* M3.35: first runtime script error per script, reported once to stderr. */
+    std::string label;
+    std::string first_error;
 };
+
+/* M3.35: records the first runtime error of a script and reports it once to stderr (independent of
+ * FB_SCRIPT_DEBUG; per-occurrence details stay behind FB_SCRIPT_DEBUG). */
+static void fb_script_note_error(ScriptRuntime *rt, const std::string &msg) {
+    if (!rt || !rt->first_error.empty()) return;
+    rt->first_error = msg.empty() ? std::string("script error") : msg;
+    std::fprintf(stderr, "scene script error (%s): %s\n", rt->label.empty() ? "script" : rt->label.c_str(),
+                 rt->first_error.c_str());
+}
 
 struct PropScript {
     std::shared_ptr<ScriptProgram> prog;
@@ -3260,6 +3276,27 @@ struct FbScene {
     FbAudioCapture *audio_cap = nullptr;
 };
 
+/* M3.35: read-only layer object snapshot for thisLayer.getParent() (evaluated parent when available). */
+static ScriptValue fb_layer_object(const FbScene &sc, int idx) {
+    if (idx < 0 || (size_t)idx >= sc.layers.size()) return ScriptValue();
+    const Layer &L = ((size_t)idx < sc.eval_layers.size()) ? sc.eval_layers[(size_t)idx] : sc.layers[(size_t)idx];
+    auto m = std::make_shared<std::map<std::string, ScriptValue>>();
+    (*m)["id"] = ScriptValue::number(L.has_id ? (double)L.id : 0.0);
+    (*m)["name"] = ScriptValue::string(L.label);
+    (*m)["label"] = ScriptValue::string(L.label);
+    (*m)["origin"] = ScriptValue::array({ScriptValue::number(L.lx), ScriptValue::number(L.ly), ScriptValue::number(0.0)});
+    (*m)["scale"] = ScriptValue::array({ScriptValue::number(L.sx), ScriptValue::number(L.sy), ScriptValue::number(1.0)});
+    (*m)["angles"] = ScriptValue::array({ScriptValue::number(0.0), ScriptValue::number(0.0), ScriptValue::number(L.angle)});
+    (*m)["size"] = ScriptValue::array({ScriptValue::number(L.w), ScriptValue::number(L.h), ScriptValue::number(0.0)});
+    (*m)["alpha"] = ScriptValue::number(L.alpha);
+    (*m)["color"] = ScriptValue::array({ScriptValue::number(L.cr), ScriptValue::number(L.cg), ScriptValue::number(L.cb)});
+    (*m)["brightness"] = ScriptValue::number(L.brightness);
+    (*m)["visible"] = ScriptValue::boolean(L.visible_default);
+    (*m)["parallaxDepth"] = ScriptValue::array(
+        {ScriptValue::number(L.parallax_x), ScriptValue::number(L.parallax_y), ScriptValue::number(0.0)});
+    return ScriptValue::object(std::move(m));
+}
+
 namespace {
 
 /* ---------------- M3.2h minimal SceneScript (JS subset) runtime ----------------
@@ -4014,6 +4051,7 @@ static bool fb_compile_script_src(const std::string &src, const std::string &lab
     fb_js_resolve_imports(*prog, vfs, label, diag, 0);
     out.prog = prog;
     out.rt = std::make_shared<ScriptRuntime>();
+    out.rt->label = label + ": " + propname;
     return true;
 }
 
@@ -4108,6 +4146,7 @@ static void fb_load_user_props(const std::string &dir, std::map<std::string, Scr
 static bool fb_js_invoke(const JsClosure &cl, const std::vector<ScriptValue> &args, const ScriptCtx *ctx, double now,
                          ScriptRuntime *rt, std::map<std::string, ScriptValue> *globals, ScriptValue &ret,
                          std::string &err);
+static void fb_script_layer_props(const Layer &L, std::map<std::string, ScriptValue> &lp);
 
 struct JsInterp {
     const std::vector<JsTok> *toks = nullptr;
@@ -5145,7 +5184,7 @@ struct JsInterp {
             }
             if (fn == "animate") {
                 /* M3.3i: engine.animate(thisLayer, property, [from,] to, options). */
-                if (!ctx || !ctx->fb || ctx->layer_index < 0) {
+                if (!ctx || !ctx->fb) {
                     fail("engine.animate unavailable");
                     return ScriptValue();
                 }
@@ -5159,7 +5198,7 @@ struct JsInterp {
                     return ScriptValue();
                 }
                 const std::string prop = args[1].s;
-                const int comps = prop == "alpha" || prop == "brightness" ? 1
+                const int comps = prop == "alpha" || prop == "brightness" || prop == "angles" ? 1
                                   : prop == "origin" || prop == "scale" ? 2
                                   : prop == "color" ? 3
                                   : -1;
@@ -5167,6 +5206,9 @@ struct JsInterp {
                     fail("unsupported animate property '" + prop + "'");
                     return ScriptValue();
                 }
+                /* M3.35: scene-global scripts have no thisLayer; engine.animate is a harmless no-op
+                 * returning an inert stop handle instead of failing. */
+                if (ctx->layer_index < 0) return ScriptValue::builtin("tween:0");
                 ScriptValue from_v, to_v, opts;
                 bool has_from = false;
                 if (args.size() >= 5) {
@@ -5205,6 +5247,24 @@ struct JsInterp {
                 if (!std::isfinite(tw.delay) || tw.delay < 0.0) tw.delay = 0.0;
                 tw.easing = std::clamp(tw.easing, 0, 3);
                 auto read_comps = [&](const ScriptValue &v, double *outv) -> bool {
+                    if (prop == "angles") {
+                        if (v.type == ScriptValue::Num) {
+                            outv[0] = to_num(v);
+                            return true;
+                        }
+                        if (v.type == ScriptValue::Arr && !v.arr.empty()) {
+                            outv[0] = to_num(v.arr.size() >= 3 ? v.arr[2] : v.arr.back());
+                            return true;
+                        }
+                        if (v.type == ScriptValue::Obj && v.obj) {
+                            auto it = v.obj->find("z");
+                            if (it != v.obj->end()) {
+                                outv[0] = to_num(it->second);
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
                     if (v.type == ScriptValue::Num) {
                         for (int k = 0; k < comps; k++) outv[k] = to_num(v);
                         return true;
@@ -5255,6 +5315,24 @@ struct JsInterp {
             return ScriptValue();
         }
         if (obj == "thisLayer") {
+            if (fn == "getTransform") {
+                /* M3.35: current evaluated layer transform { translation, rotation, scale } (local). */
+                if (!ctx || !ctx->dyn) return ScriptValue();
+                const Layer &L = *ctx->dyn;
+                auto m = std::make_shared<std::map<std::string, ScriptValue>>();
+                (*m)["translation"] = ScriptValue::array(
+                    {ScriptValue::number(L.lx), ScriptValue::number(L.ly), ScriptValue::number(0.0)});
+                (*m)["rotation"] = ScriptValue::array(
+                    {ScriptValue::number(0.0), ScriptValue::number(0.0), ScriptValue::number(L.angle)});
+                (*m)["scale"] = ScriptValue::array(
+                    {ScriptValue::number(L.sx), ScriptValue::number(L.sy), ScriptValue::number(1.0)});
+                return ScriptValue::object(std::move(m));
+            }
+            if (fn == "getParent") {
+                /* M3.35: parent layer snapshot, or undefined when the layer has no resolved parent. */
+                if (!ctx || !ctx->fb || !ctx->dyn || ctx->dyn->parent_idx < 0) return ScriptValue();
+                return fb_layer_object(*ctx->fb, ctx->dyn->parent_idx);
+            }
             if (fn == "getAnimationLayer") {
                 if (!ctx || !ctx->anims || !ctx->anim_defs) return ScriptValue();
                 const double dv = arg(0);
@@ -5447,6 +5525,9 @@ struct JsInterp {
             if (prop == "userProperties") return ScriptValue::builtin("userProperties");
             if (prop == "audio") return ScriptValue::builtin("audio");
             if (prop == "screenResolution") return ScriptValue::builtin("engine.screenResolution");
+            if (prop == "canvasSize")
+                return ScriptValue::array({ScriptValue::number(ctx ? ctx->canvas_w : 0.0),
+                                           ScriptValue::number(ctx ? ctx->canvas_h : 0.0)});
             fail("unsupported engine." + prop);
             return ScriptValue();
         }
@@ -5580,10 +5661,97 @@ struct JsInterp {
         return ScriptValue();
     }
 
-    /* M3.2p: member property assignment (animation layer rate/blend/visible). */
+    /* M3.35: vector from array ([x,y,...]) or object ({x,y,z}); numbers broadcast when allow_num. */
+    bool sv_vec(const ScriptValue &v, double *dst, int n, bool allow_num = false) const {
+        if (allow_num && v.type == ScriptValue::Num) {
+            for (int k = 0; k < n; k++) dst[k] = v.num;
+            return true;
+        }
+        if (v.type == ScriptValue::Arr && !v.arr.empty()) {
+            for (int k = 0; k < n; k++) dst[k] = to_num(v.arr[(size_t)std::min((size_t)k, v.arr.size() - 1)]);
+            return true;
+        }
+        if (v.type == ScriptValue::Obj && v.obj) {
+            static const char *keys[3] = {"x", "y", "z"};
+            for (int k = 0; k < n && k < 3; k++) {
+                auto it = v.obj->find(keys[k]);
+                if (it == v.obj->end()) return false;
+                dst[k] = to_num(it->second);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /* M3.2p: member property assignment (animation layer rate/blend/visible; M3.35 thisLayer.*). */
     void set_builtin_prop(const ScriptValue &base, const std::string &prop, const ScriptValue &rhs) {
         if (base.type != ScriptValue::Builtin) {
             fail("member assignment on non-builtin");
+            return;
+        }
+        if (base.s == "thisLayer") {
+            /* M3.35: writable thisLayer props apply to the layer evaluated this frame; reads through
+             * ctx->layer are refreshed from the layer so later statements/scripts see the write. */
+            if (!ctx || !ctx->dyn) {
+                fail("thisLayer is unavailable in a scene-global script");
+                return;
+            }
+            Layer &L = *ctx->dyn;
+            if (prop == "alpha" || prop == "brightness") {
+                const double v = to_num(rhs);
+                if (!std::isfinite(v)) {
+                    fail(prop + " needs a finite number");
+                    return;
+                }
+                if (prop == "alpha") L.alpha = v;
+                else L.brightness = v;
+            } else if (prop == "origin" || prop == "scale" || prop == "color") {
+                double v[3] = {0, 0, 0};
+                const int n = prop == "color" ? 3 : 2;
+                if (!sv_vec(rhs, v, n) || !std::isfinite(v[0]) || !std::isfinite(v[1]) ||
+                    (n == 3 && !std::isfinite(v[2]))) {
+                    fail(prop + " needs a " + (n == 3 ? "vec3" : "vec2/vec3"));
+                    return;
+                }
+                if (prop == "origin") {
+                    L.lx = v[0];
+                    L.ly = v[1];
+                } else if (prop == "scale") {
+                    L.sx = v[0];
+                    L.sy = v[1];
+                } else {
+                    L.cr = v[0];
+                    L.cg = v[1];
+                    L.cb = v[2];
+                }
+            } else if (prop == "angles") {
+                double a = 0.0;
+                if (rhs.type == ScriptValue::Num) a = rhs.num;
+                else if (rhs.type == ScriptValue::Arr && !rhs.arr.empty())
+                    a = to_num(rhs.arr.size() >= 3 ? rhs.arr[2] : rhs.arr.back());
+                else if (rhs.type == ScriptValue::Obj && rhs.obj) {
+                    auto it = rhs.obj->find("z");
+                    if (it == rhs.obj->end()) {
+                        fail("angles needs a vec3");
+                        return;
+                    }
+                    a = to_num(it->second);
+                } else {
+                    fail("angles needs a vec3");
+                    return;
+                }
+                if (!std::isfinite(a)) {
+                    fail("angles needs a finite number");
+                    return;
+                }
+                L.angle = a;
+            } else if (prop == "visible") {
+                L.visible_default = truthy(rhs);
+            } else {
+                fail("unsupported thisLayer property '" + prop + "'");
+                return;
+            }
+            fb_script_layer_props(L, *ctx->layer);
             return;
         }
         const int ani = fb_anim_obj_index(base.s);
@@ -6977,14 +7145,17 @@ static bool fb_js_invoke(const JsClosure &cl, const std::vector<ScriptValue> &ar
     }
     if (in.failed) {
         err = in.err;
+        fb_script_note_error(rt, err);
         return false;
     }
     if (flow == JsInterp::FlThrow) {
         err = "uncaught exception: " + in.to_str(in.throw_val);
+        fb_script_note_error(rt, err);
         return false;
     }
     if (flow == JsInterp::FlBreak || flow == JsInterp::FlContinue) {
         err = "bad control flow";
+        fb_script_note_error(rt, err);
         return false;
     }
     return true;
@@ -7037,11 +7208,13 @@ static bool fb_js_run_body(const PropScript &ps, const std::vector<JsTok> &toks,
     }
     if (in.failed) {
         if (std::getenv("FB_SCRIPT_DEBUG")) std::fprintf(stderr, "script error: %s\n", in.err.c_str());
+        fb_script_note_error(ps.rt.get(), in.err);
         return false;
     }
     if (flow == JsInterp::FlThrow) {
-        if (std::getenv("FB_SCRIPT_DEBUG"))
-            std::fprintf(stderr, "script error: uncaught exception: %s\n", in.to_str(in.throw_val).c_str());
+        const std::string msg = "uncaught exception: " + in.to_str(in.throw_val);
+        if (std::getenv("FB_SCRIPT_DEBUG")) std::fprintf(stderr, "script error: %s\n", msg.c_str());
+        fb_script_note_error(ps.rt.get(), msg);
         return false;
     }
     if (flow == JsInterp::FlBreak || flow == JsInterp::FlContinue) return false;
@@ -7100,11 +7273,13 @@ static bool fb_module_run(const std::shared_ptr<ScriptModuleInst> &inst, double 
     }
     if (in.failed) {
         if (std::getenv("FB_SCRIPT_DEBUG")) std::fprintf(stderr, "script error: %s\n", in.err.c_str());
+        fb_script_note_error(&mrt, in.err);
         return false;
     }
     if (flow == JsInterp::FlThrow) {
-        if (std::getenv("FB_SCRIPT_DEBUG"))
-            std::fprintf(stderr, "script error: uncaught exception: %s\n", in.to_str(in.throw_val).c_str());
+        const std::string msg = "uncaught exception: " + in.to_str(in.throw_val);
+        if (std::getenv("FB_SCRIPT_DEBUG")) std::fprintf(stderr, "script error: %s\n", msg.c_str());
+        fb_script_note_error(&mrt, msg);
         return false;
     }
     return true;
@@ -7360,6 +7535,8 @@ static ScriptCtx fb_make_script_ctx(const FbScene &sc, const Layer &L, double t,
     c.input_left = sc.input_left_down;
     c.view_w = sc.view_w;
     c.view_h = sc.view_h;
+    c.canvas_w = sc.ortho_w;
+    c.canvas_h = sc.ortho_h;
     c.ev_wx = sc.ev_wx;
     c.ev_wy = sc.ev_wy;
     c.ev_lx = sc.ev_lx;
@@ -7378,26 +7555,32 @@ static void fb_eval_scripts(const FbScene &sc, const Layer &base, Layer &out, do
     ScriptValue r;
     double v[3];
     std::map<std::string, ScriptValue> lp, sp;
-    ScriptCtx ctx = fb_make_script_ctx(sc, base, t, lp, sp, anims, layer_index);
+    /* M3.35: scripts read the timeline-evaluated layer copy (not the base layer); every step refreshes
+     * lp from `out` so chained scripts see earlier script writes / returns, and thisLayer.* writes
+     * go straight into `out` via ctx.dyn. */
+    ScriptCtx ctx = fb_make_script_ctx(sc, out, t, lp, sp, anims, layer_index);
+    ctx.dyn = &out;
     if (base.sc_origin.has()) {
-        ScriptValue arg = ScriptValue::array({ScriptValue::number(base.lx), ScriptValue::number(base.ly),
+        ScriptValue arg = ScriptValue::array({ScriptValue::number(out.lx), ScriptValue::number(out.ly),
                                               ScriptValue::number(0.0)});
         if (fb_script_eval(base.sc_origin, arg, t, r, &ctx) && fb_script_to_vec(r, v, 2)) {
             out.lx = v[0];
             out.ly = v[1];
         }
+        fb_script_layer_props(out, lp);
     }
     if (base.sc_scale.has()) {
-        ScriptValue arg = ScriptValue::array({ScriptValue::number(base.sx), ScriptValue::number(base.sy),
+        ScriptValue arg = ScriptValue::array({ScriptValue::number(out.sx), ScriptValue::number(out.sy),
                                               ScriptValue::number(1.0)});
         if (fb_script_eval(base.sc_scale, arg, t, r, &ctx) && fb_script_to_vec(r, v, 2)) {
             out.sx = v[0];
             out.sy = v[1];
         }
+        fb_script_layer_props(out, lp);
     }
     if (base.sc_angles.has()) {
         ScriptValue arg = ScriptValue::array({ScriptValue::number(0.0), ScriptValue::number(0.0),
-                                              ScriptValue::number(base.angle)});
+                                              ScriptValue::number(out.angle)});
         if (fb_script_eval(base.sc_angles, arg, t, r, &ctx)) {
             double a = 0.0;
             if (r.type == ScriptValue::Arr) {
@@ -7412,33 +7595,38 @@ static void fb_eval_scripts(const FbScene &sc, const Layer &base, Layer &out, do
                 out.angle = a;
             }
         }
+        fb_script_layer_props(out, lp);
     }
     if (base.sc_color.has()) {
-        ScriptValue arg = ScriptValue::array({ScriptValue::number(base.cr), ScriptValue::number(base.cg),
-                                              ScriptValue::number(base.cb)});
+        ScriptValue arg = ScriptValue::array({ScriptValue::number(out.cr), ScriptValue::number(out.cg),
+                                              ScriptValue::number(out.cb)});
         if (fb_script_eval(base.sc_color, arg, t, r, &ctx) && fb_script_to_vec(r, v, 3)) {
             out.cr = v[0];
             out.cg = v[1];
             out.cb = v[2];
         }
+        fb_script_layer_props(out, lp);
     }
     if (base.sc_alpha.has()) {
         double a = 0.0;
-        if (fb_script_eval(base.sc_alpha, ScriptValue::number(base.alpha), t, r, &ctx) && fb_script_to_num(r, a))
+        if (fb_script_eval(base.sc_alpha, ScriptValue::number(out.alpha), t, r, &ctx) && fb_script_to_num(r, a))
             out.alpha = a;
+        fb_script_layer_props(out, lp);
     }
     if (base.sc_brightness.has()) {
         double b = 0.0;
-        if (fb_script_eval(base.sc_brightness, ScriptValue::number(base.brightness), t, r, &ctx) &&
+        if (fb_script_eval(base.sc_brightness, ScriptValue::number(out.brightness), t, r, &ctx) &&
             fb_script_to_num(r, b))
             out.brightness = b;
+        fb_script_layer_props(out, lp);
     }
     if (base.sc_visible.has()) {
         bool vis = true;
-        if (fb_script_eval(base.sc_visible, ScriptValue::boolean(base.visible_default), t, r, &ctx) &&
+        if (fb_script_eval(base.sc_visible, ScriptValue::boolean(out.visible_default), t, r, &ctx) &&
             fb_script_truthy(r, vis)) {
-            if (!vis) out.skip = true;
+            out.visible_default = vis;
         }
+        fb_script_layer_props(out, lp);
     }
     /* M3.3i: apply engine.animate tweens for this layer after the bound property scripts. */
     if (layer_index >= 0 && (size_t)layer_index < sc.layer_tweens.size()) {
@@ -7450,8 +7638,8 @@ static void fb_eval_scripts(const FbScene &sc, const Layer &base, Layer &out, do
                     if (tw.on_cancel.type == ScriptValue::Func && tw.on_cancel.fn) {
                         std::map<std::string, ScriptValue> clp, csp;
                         const int cli = (size_t)layer_index < sc.layers.size() ? layer_index : -1;
-                        ScriptCtx cctx = fb_make_script_ctx(sc, cli >= 0 ? sc.layers[(size_t)cli] : base, t, clp, csp,
-                                                            nullptr, cli);
+                        ScriptCtx cctx = fb_make_script_ctx(sc, cli >= 0 ? out : base, t, clp, csp, nullptr, cli);
+                        cctx.dyn = &out;
                         ScriptValue cret;
                         std::string cerr;
                         if (!fb_js_invoke(*tw.on_cancel.fn, {}, &cctx, t, tw.owner_rt,
@@ -7459,6 +7647,7 @@ static void fb_eval_scripts(const FbScene &sc, const Layer &base, Layer &out, do
                             if (std::getenv("FB_SCRIPT_DEBUG"))
                                 std::fprintf(stderr, "animate onCancelled error: %s\n", cerr.c_str());
                         }
+                        fb_script_layer_props(out, lp);
                     }
                 }
                 continue;
@@ -7475,6 +7664,7 @@ static void fb_eval_scripts(const FbScene &sc, const Layer &base, Layer &out, do
             for (int k = 0; k < tw.comps && k < 4; k++) vals[k] = tw.start[k] + (tw.target[k] - tw.start[k]) * e;
             if (tw.prop == "alpha") out.alpha = vals[0];
             else if (tw.prop == "brightness") out.brightness = vals[0];
+            else if (tw.prop == "angles") out.angle = vals[0];
             else if (tw.prop == "origin") {
                 out.lx = vals[0];
                 out.ly = vals[1];
@@ -7486,13 +7676,14 @@ static void fb_eval_scripts(const FbScene &sc, const Layer &base, Layer &out, do
                 out.sx = vals[0];
                 out.sy = vals[1];
             }
+            fb_script_layer_props(out, lp);
             if (p >= 1.0 - 1e-9 && !tw.complete_fired) {
                 tw.complete_fired = true;
                 if (tw.on_complete.type == ScriptValue::Func && tw.on_complete.fn) {
                     std::map<std::string, ScriptValue> clp, csp;
                     const int cli = (size_t)layer_index < sc.layers.size() ? layer_index : -1;
-                    ScriptCtx cctx = fb_make_script_ctx(sc, cli >= 0 ? sc.layers[(size_t)cli] : base, t, clp, csp,
-                                                        nullptr, cli);
+                    ScriptCtx cctx = fb_make_script_ctx(sc, cli >= 0 ? out : base, t, clp, csp, nullptr, cli);
+                    cctx.dyn = &out;
                     ScriptValue cret;
                     std::string cerr;
                     if (!fb_js_invoke(*tw.on_complete.fn, {}, &cctx, t, tw.owner_rt,
@@ -7500,10 +7691,12 @@ static void fb_eval_scripts(const FbScene &sc, const Layer &base, Layer &out, do
                         if (std::getenv("FB_SCRIPT_DEBUG"))
                             std::fprintf(stderr, "animate onComplete error: %s\n", cerr.c_str());
                     }
+                    fb_script_layer_props(out, lp);
                 }
             }
         }
     }
+    if (!out.visible_default) out.skip = true;
 }
 
 /* ---- M3.3d cursor events (cursorDown / cursorUp / cursorClick) ---- */
@@ -16401,6 +16594,8 @@ static void fb_run_scene_scripts(FbScene &sc, double t) {
     ctx.input_left = sc.input_left_down;
     ctx.view_w = sc.view_w;
     ctx.view_h = sc.view_h;
+    ctx.canvas_w = sc.ortho_w;
+    ctx.canvas_h = sc.ortho_h;
     ctx.ev_wx = sc.ev_wx;
     ctx.ev_wy = sc.ev_wy;
     ctx.ev_lx = sc.ev_lx;
@@ -25604,6 +25799,75 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -402;
             }
         }
+        /* M3.35 SceneScript runtime APIs: thisLayer.getTransform()/getParent(), writable
+         * thisLayer.alpha/color/visible, chained scripts reading refreshed thisLayer.* / shared,
+         * engine.canvasSize (scene units [ortho_w, ortho_h]) in layer + scene-global scripts,
+         * engine.animate origin/scale tweens sampled at t=0 and t=1.0.
+         * Fixture we-es3 (64x36 clear 0.1 0.2 0.3; 4x4 solid layers; world y=9 -> px y=27):
+         *   transform @(10,27): getTransform fields -> R56 G112 B117
+         *   writes    @(30,27): thisLayer.alpha=0.5, color=[0.2,0.6,0.8] -> R38 G102 B140
+         *   chain     @(51,27): origin write/shared -> alpha 0.6, base 0.9 0.3 0.7 -> R148 G66 B138;
+         *                        (48,27) is clear bg R26 G51 B77
+         *   canvas    @(10,18): engine.canvasSize 64x36 + scene-script shared -> R128 G191 B159
+         *   animate   @(30,18): t=0 R51 G230 B102, (34,18)/(38,18) bg;
+         *                        t=1.0 (8x8 at 38,18): (34,18)/(38,18) R51 G230 B102, (30,18) bg
+         *   parent    @(50, 9): scale(2,1) 0.4 grey -> R102 G102 B102
+         *   child     @(50,18): getParent origin/scale + own getTransform -> R128 G64 B64
+         *   hide      @(10, 9): thisLayer.visible=false -> bg
+         *   noparent  @(30, 9): getParent() undefined -> R26 G230 B77
+         * Expected values from calc_es3.js (independent node oracle). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-es3";
+            char diag[4096];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "ignored") != nullptr || strstr(diag, "unsupported") != nullptr ||
+                    !fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -426;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                    return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                           std::abs(at(x, y, 0) - B) <= tol;
+                };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -427;
+                }
+                if (!near3(10, 27, 56, 112, 117, 7) || !near3(30, 27, 38, 102, 140, 7) ||
+                    !near3(51, 27, 148, 66, 138, 7) || !near3(48, 27, 26, 51, 77, 5) ||
+                    !near3(10, 18, 128, 191, 159, 7) || !near3(30, 18, 51, 230, 102, 7) ||
+                    !near3(34, 18, 26, 51, 77, 5) || !near3(38, 18, 26, 51, 77, 5) ||
+                    !near3(50, 18, 128, 64, 64, 7) || !near3(50, 9, 102, 102, 102, 7) ||
+                    !near3(10, 9, 26, 51, 77, 5) || !near3(30, 9, 26, 230, 77, 7) ||
+                    !near3(2, 2, 26, 51, 77, 5)) {
+                    fb_win_scene_close(fx);
+                    return -428;
+                }
+                /* t=1.0: animate tween finished (origin/scale moved); static layers and bg unchanged. */
+                fb_win_scene_set_time(fx, 1.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -429;
+                }
+                if (!near3(30, 18, 26, 51, 77, 5) || !near3(34, 18, 51, 230, 102, 7) ||
+                    !near3(38, 18, 51, 230, 102, 7) || !near3(10, 27, 56, 112, 117, 7) ||
+                    !near3(51, 27, 148, 66, 138, 7) || !near3(50, 18, 128, 64, 64, 7) ||
+                    !near3(50, 9, 102, 102, 102, 7) || !near3(10, 9, 26, 51, 77, 5) ||
+                    !near3(30, 9, 26, 230, 77, 7) || !near3(2, 2, 26, 51, 77, 5)) {
+                    fb_win_scene_close(fx);
+                    return -429;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -426;
+            }
+        }
         return 0;
     }
     return 0;
@@ -32311,6 +32575,98 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(wcs);
                 fb_win_scene_close(wcs);
+            }
+        }
+        /* M3.35: SceneScript runtime API fixture (we-es3) GPU vs CPU at 256x144 (t=0 and t=1.0),
+         * plus pixel spot checks. 256x144 = 4x the 64x36 fixture pixels: transform (40,108),
+         * writes (120,108), chain (204,108), old chain x (192,108) bg, canvas (40,72),
+         * animate t=0 (120,72) / t=1.0 (136,72)+(152,72); child (200,72), parent (200,36),
+         * hide (40,36) bg, noparent (120,36), clear bg (8,8). GPU readback RGBA, CPU BGRA. */
+        if (result == 0) {
+            const char *es3dir = "tests/fixtures/we-es3";
+            FbScene *e3 = nullptr;
+            if (fb_win_scene_open((const uint8_t *)es3dir, strlen(es3dir), &e3, nullptr, 0) != 0 || !e3) {
+                result = -250;
+            } else {
+                if (fb_win_scene_gpu_prepare(e3, dev, ctx, nullptr, 0) != 0) {
+                    result = -250;
+                } else {
+                    for (int ti = 0; ti < 2 && result == 0; ti++) {
+                        const double tt = ti == 0 ? 0.0 : 1.0;
+                        fb_win_scene_set_time(e3, tt);
+                        if (fb_win_scene_gpu_draw(e3, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                            result = -251;
+                        } else {
+                            ctx->CopyResource(staging, target);
+                            D3D11_MAPPED_SUBRESOURCE m3 = {};
+                            hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &m3);
+                            if (FAILED(hr) || !m3.pData) {
+                                result = -251;
+                            } else {
+                                if (fb_win_scene_compose(e3, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                    result = -251;
+                                } else {
+                                    size_t bad3 = 0;
+                                    int md3 = 0;
+                                    if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(m3.pData), m3.RowPitch,
+                                                        cpu.data(), W, H, &bad3, &md3)) {
+                                        fprintf(stderr,
+                                                "fb_win_scene_gpu_selftest: we-es3 t=%.1f: %zu/%d pixels exceed tolerance "
+                                                "(max diff %d)\n",
+                                                tt, bad3, W * H, md3);
+                                        result = -252;
+                                    } else {
+                                        const uint8_t *g = reinterpret_cast<const uint8_t *>(m3.pData);
+                                        const uint8_t *c = cpu.data();
+                                        auto gp = [&](int x, int y, int ch) {
+                                            return (int)g[(size_t)y * m3.RowPitch + (size_t)x * 4 + ch];
+                                        };
+                                        auto cp = [&](int x, int y, int ch) { return (int)c[((size_t)y * W + x) * 4 + ch]; };
+                                        auto okp = [&](int x, int y, int R, int G, int B) {
+                                            return std::abs(gp(x, y, 0) - R) <= 7 && std::abs(gp(x, y, 1) - G) <= 7 &&
+                                                   std::abs(gp(x, y, 2) - B) <= 7 && std::abs(cp(x, y, 2) - R) <= 7 &&
+                                                   std::abs(cp(x, y, 1) - G) <= 7 && std::abs(cp(x, y, 0) - B) <= 7;
+                                        };
+                                        bool ok = true;
+                                        if (ti == 0) {
+                                            ok = okp(40, 108, 56, 112, 117) && okp(120, 108, 38, 102, 140) &&
+                                                 okp(204, 108, 148, 66, 138) && okp(192, 108, 26, 51, 77) &&
+                                                 okp(40, 72, 128, 191, 159) && okp(120, 72, 51, 230, 102) &&
+                                                 okp(136, 72, 26, 51, 77) && okp(152, 72, 26, 51, 77) &&
+                                                 okp(200, 72, 128, 64, 64) && okp(200, 36, 102, 102, 102) &&
+                                                 okp(40, 36, 26, 51, 77) && okp(120, 36, 26, 230, 77) &&
+                                                 okp(8, 8, 26, 51, 77);
+                                        } else {
+                                            ok = okp(120, 72, 26, 51, 77) && okp(136, 72, 51, 230, 102) &&
+                                                 okp(152, 72, 51, 230, 102) && okp(40, 108, 56, 112, 117) &&
+                                                 okp(204, 108, 148, 66, 138) && okp(40, 36, 26, 51, 77) &&
+                                                 okp(8, 8, 26, 51, 77);
+                                        }
+                                        if (!ok) {
+                                            fprintf(stderr,
+                                                    "gpu_selftest we-es3 t=%.1f pixel: transform=(%d,%d,%d) writes=(%d,%d,%d) "
+                                                    "chain=(%d,%d,%d) canvas=(%d,%d,%d) anim34=(%d,%d,%d) "
+                                                    "child=(%d,%d,%d) parent=(%d,%d,%d) noparent=(%d,%d,%d) bg=(%d,%d,%d)\n",
+                                                    tt, gp(40, 108, 0), gp(40, 108, 1), gp(40, 108, 2),
+                                                    gp(120, 108, 0), gp(120, 108, 1), gp(120, 108, 2),
+                                                    gp(204, 108, 0), gp(204, 108, 1), gp(204, 108, 2),
+                                                    gp(40, 72, 0), gp(40, 72, 1), gp(40, 72, 2),
+                                                    gp(136, 72, 0), gp(136, 72, 1), gp(136, 72, 2),
+                                                    gp(200, 72, 0), gp(200, 72, 1), gp(200, 72, 2),
+                                                    gp(200, 36, 0), gp(200, 36, 1), gp(200, 36, 2),
+                                                    gp(120, 36, 0), gp(120, 36, 1), gp(120, 36, 2),
+                                                    gp(8, 8, 0), gp(8, 8, 1), gp(8, 8, 2));
+                                            result = -253;
+                                        }
+                                    }
+                                }
+                                ctx->Unmap(staging, 0);
+                            }
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(e3);
+                fb_win_scene_close(e3);
             }
         }
     } while (0);

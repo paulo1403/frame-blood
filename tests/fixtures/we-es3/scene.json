@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "scripts": [
+    { "script": "'use strict';\nshared.es3canvas = engine.canvasSize.x * 0.25 + engine.canvasSize.y * 0.25;" }
+  ],
+  "objects": [
+    { "id": 1, "name": "transform", "solid": true, "size": "4 4", "scale": "1 2", "angles": "0 0 0.5", "visible": true,
+      "color": { "value": "1 1 1", "script": "'use strict';\nexport function update(value) {\n  const t = thisLayer.getTransform();\n  return [t.translation.x / 40, t.scale.y * 0.25, t.rotation.z];\n}" },
+      "alpha": { "value": 1.0, "script": "'use strict';\nexport function update(value) {\n  const t = thisLayer.getTransform();\n  return t.scale.x * 0.8;\n}" },
+      "origin": { "value": "10 9 0", "script": "'use strict';\nexport function update(value) {\n  const t = thisLayer.getTransform();\n  return [t.translation.x, t.translation.y, 0];\n}" } },
+    { "id": 2, "name": "writes", "solid": true, "origin": "30 9 0", "size": "4 4", "alpha": 1.0,
+      "color": "1 0 0",
+      "visible": { "value": true, "script": "'use strict';\nexport function update(value) {\n  thisLayer.alpha = 0.5;\n  thisLayer.color = [0.2, 0.6, 0.8];\n}" } },
+    { "id": 3, "name": "chain", "solid": true, "size": "4 4", "visible": true,
+      "color": "0.9 0.3 0.7",
+      "origin": { "value": "50 9 0", "script": "'use strict';\nexport function update(value) {\n  thisLayer.alpha = 0.5;\n  shared.es3chain = 0.4;\n  return [51, 9, 0];\n}" },
+      "alpha": { "value": 1.0, "script": "'use strict';\nexport function update(value) {\n  const t = thisLayer.getTransform();\n  return value * 0.8 + (t.translation.x - 50) * 0.1 + shared.es3chain * 0.25;\n}" } },
+    { "id": 4, "name": "canvas", "solid": true, "origin": "10 18 0", "size": "4 4", "alpha": 1.0, "visible": true,
+      "color": { "value": "1 1 1", "script": "'use strict';\nexport function update(value) {\n  const cs = engine.canvasSize;\n  const s = shared.es3canvas || 0;\n  return [cs.x / 128, cs.y / 48, s / 40];\n}" } },
+    { "id": 5, "name": "animate", "solid": true, "size": "4 4", "alpha": 1.0, "visible": true,
+      "color": "0.2 0.9 0.4",
+      "origin": { "value": "30 18 0", "script": "'use strict';\nexport function update(value) {\n  if (!shared.es3anim) {\n    shared.es3anim = true;\n    engine.animate(thisLayer, \"origin\", [38, 18, 0], { seconds: 1.0 });\n    engine.animate(thisLayer, \"scale\", [2, 2, 1], { seconds: 1.0 });\n  }\n  return value;\n}" } },
+    { "id": 6, "name": "parent", "solid": true, "origin": "50 27 0", "size": "4 4", "scale": "2 1", "alpha": 1.0, "visible": true,
+      "color": "0.4 0.4 0.4" },
+    { "id": 7, "name": "child", "parent": 6, "solid": true, "origin": "0 -9 0", "size": "4 4", "alpha": 1.0, "visible": true,
+      "color": { "value": "1 1 1", "script": "'use strict';\nexport function update(value) {\n  const p = thisLayer.getParent();\n  if (!p) return [1, 0, 0];\n  const t = thisLayer.getTransform();\n  return [p.origin.x / 100, p.origin.y / 108, (p.scale.x + t.translation.y / 9) * 0.25];\n}" } },
+    { "id": 8, "name": "hide", "solid": true, "origin": "10 27 0", "size": "4 4", "alpha": 1.0,
+      "color": "0.1 0.9 0.5",
+      "visible": { "value": true, "script": "'use strict';\nexport function update(value) {\n  thisLayer.visible = false;\n}" } },
+    { "id": 9, "name": "noparent", "solid": true, "origin": "30 27 0", "size": "4 4", "alpha": 1.0, "visible": true,
+      "color": { "value": "1 1 1", "script": "'use strict';\nexport function update(value) {\n  const p = thisLayer.getParent();\n  return p ? [1, 0, 0] : [0.1, 0.9, 0.3];\n}" } }
+  ]
+}
