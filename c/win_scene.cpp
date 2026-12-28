@@ -2600,6 +2600,13 @@ struct ScriptValue {
         return x;
     }
 };
+/* M3.42: SceneScript lexical environment. Function-local scopes and params live in shared cells;
+ * closures capture the owning scope pointer (by reference), so callbacks and nested functions see
+ * and mutate the enclosing function's variables after it returns or changes them later. */
+struct JsEnv {
+    std::map<std::string, ScriptValue> cells;
+    std::shared_ptr<JsEnv> parent;
+};
 struct ScriptProgram;
 /* M3.2p: per-layer runtime state for puppet animation layers driven from SceneScript. */
 struct PuppetAnimRuntime {
@@ -2662,7 +2669,10 @@ struct ScriptModuleInst {
 };
 /* M3.3c: persistent per-script module state (top-level globals + one-shot lifecycle events). */
 struct ScriptRuntime {
-    std::map<std::string, ScriptValue> globals;
+    /* M3.42: top-level module globals share the closure environment mechanism. */
+    std::shared_ptr<JsEnv> global_env = std::make_shared<JsEnv>();
+    /* M3.42: weak registry of local scopes for cycle-breaking after top-level evaluations. */
+    std::vector<std::weak_ptr<JsEnv>> envs;
     bool loaded = false;         /* top-level module statements executed */
     bool init_done = false;      /* init() executed */
     bool apply_user_done = false; /* applyUserProperties() executed with all user properties */
@@ -2679,6 +2689,28 @@ struct ScriptRuntime {
     std::string label;
     std::string first_error;
 };
+
+/* M3.42: live script runtimes (weak) for the closure-environment cycle sweep, plus scope factory. */
+static std::mutex &fb_js_rt_mutex() {
+    static std::mutex m;
+    return m;
+}
+static std::vector<std::weak_ptr<ScriptRuntime>> &fb_js_rt_registry() {
+    static std::vector<std::weak_ptr<ScriptRuntime>> v;
+    return v;
+}
+static std::shared_ptr<ScriptRuntime> fb_js_make_runtime() {
+    auto rt = std::make_shared<ScriptRuntime>();
+    std::lock_guard<std::mutex> lk(fb_js_rt_mutex());
+    fb_js_rt_registry().push_back(rt);
+    return rt;
+}
+static std::shared_ptr<JsEnv> fb_js_new_env(ScriptRuntime *rt, std::shared_ptr<JsEnv> parent) {
+    auto e = std::make_shared<JsEnv>();
+    e->parent = std::move(parent);
+    if (rt) rt->envs.push_back(e);
+    return e;
+}
 
 /* M3.35: records the first runtime error of a script and reports it once to stderr (independent of
  * FB_SCRIPT_DEBUG; per-occurrence details stay behind FB_SCRIPT_DEBUG). */
@@ -4051,13 +4083,97 @@ static bool fb_js_regex_allowed(const std::vector<JsTok> &out) {
     return true;
 }
 
-/* M3.3d: a closure created by an arrow / function expression, with a snapshot of locals. */
+/* M3.42: a closure created by an arrow / function expression (or top-level function binding),
+ * capturing the current lexical scope by reference (shared cells, no value snapshot). */
 struct JsClosure {
     std::vector<JsTok> body;
     std::vector<std::string> params;
     bool expr_body = false;
-    std::map<std::string, ScriptValue> captured;
+    std::shared_ptr<JsEnv> captured_env;
 };
+
+/* M3.42: break closure <-> scope reference cycles after each top-level evaluation. Closures stored
+ * in their own scope would otherwise keep that scope alive forever (especially per-frame local
+ * function declarations). Roots: every live runtime's globals/timers, the scene's shared/
+ * localStorage/tween callbacks and the returned value; only runs when no interpreter frame is active. */
+static void fb_js_gc_trace_env(const JsEnv *env, std::set<const JsEnv *> &seen, int depth);
+static void fb_js_gc_trace_val(const ScriptValue &v, std::set<const JsEnv *> &seen, int depth) {
+    if (depth > 64) return; /* ponytail: depth cap guards pathological self-referential objects */
+    switch (v.type) {
+    case ScriptValue::Arr:
+        for (const ScriptValue &e : v.arr) fb_js_gc_trace_val(e, seen, depth + 1);
+        break;
+    case ScriptValue::Obj:
+        if (v.obj)
+            for (const auto &kv : *v.obj) fb_js_gc_trace_val(kv.second, seen, depth + 1);
+        break;
+    case ScriptValue::Func:
+        if (v.fn && v.fn->captured_env) fb_js_gc_trace_env(v.fn->captured_env.get(), seen, depth + 1);
+        break;
+    default: break;
+    }
+}
+static void fb_js_gc_trace_env(const JsEnv *env, std::set<const JsEnv *> &seen, int depth) {
+    if (!env || depth > 64 || !seen.insert(env).second) return;
+    for (const auto &kv : env->cells) fb_js_gc_trace_val(kv.second, seen, depth + 1);
+    fb_js_gc_trace_env(env->parent.get(), seen, depth + 1);
+}
+static thread_local int fb_js_eval_depth = 0;
+static void fb_js_gc_sweep(ScriptRuntime *rt, const ScriptCtx *ctx, const ScriptValue *ret_root) {
+    if (!ctx || !ctx->fb) return;
+    (void)rt;
+    std::vector<std::shared_ptr<ScriptRuntime>> rts;
+    {
+        std::lock_guard<std::mutex> lk(fb_js_rt_mutex());
+        auto &reg = fb_js_rt_registry();
+        size_t w = 0;
+        for (size_t i = 0; i < reg.size(); i++) {
+            auto sp = reg[i].lock();
+            if (!sp) continue;
+            reg[w++] = reg[i];
+            rts.push_back(std::move(sp));
+        }
+        reg.resize(w);
+    }
+    std::set<const JsEnv *> seen;
+    for (const auto &r : rts) {
+        fb_js_gc_trace_env(r->global_env.get(), seen, 0);
+        for (const ScriptTimer &tm : r->timers) fb_js_gc_trace_val(tm.callback, seen, 0);
+    }
+    FbScene *fb = ctx->fb;
+    if (fb->shared_vars)
+        for (const auto &kv : *fb->shared_vars) fb_js_gc_trace_val(kv.second, seen, 0);
+    for (const auto &kv : fb->ls_screen) fb_js_gc_trace_val(kv.second, seen, 0);
+    for (const auto &kv : fb->ls_global) fb_js_gc_trace_val(kv.second, seen, 0);
+    for (const auto &vec : fb->layer_tweens)
+        for (const LayerTween &tw : vec) {
+            fb_js_gc_trace_val(tw.on_complete, seen, 0);
+            fb_js_gc_trace_val(tw.on_cancel, seen, 0);
+        }
+    if (ret_root) fb_js_gc_trace_val(*ret_root, seen, 0);
+    for (const auto &r : rts) {
+        std::vector<std::weak_ptr<JsEnv>> kept;
+        kept.reserve(r->envs.size());
+        for (const auto &weak : r->envs) {
+            auto e = weak.lock();
+            if (!e) continue;
+            if (seen.count(e.get())) {
+                kept.push_back(weak);
+            } else {
+                e->cells.clear();
+                e->parent.reset();
+            }
+        }
+        r->envs.swap(kept);
+    }
+}
+static void fb_js_eval_enter() { ++fb_js_eval_depth; }
+static void fb_js_eval_end(ScriptRuntime *rt, const ScriptCtx *ctx, const ScriptValue *ret_root) {
+    if (--fb_js_eval_depth <= 0) {
+        fb_js_eval_depth = 0;
+        fb_js_gc_sweep(rt, ctx, ret_root);
+    }
+}
 
 struct ScriptFn {
     std::vector<JsTok> body; /* tokens inside { ... } followed by End */
@@ -4834,7 +4950,7 @@ static bool fb_compile_script_src(const std::string &src, const std::string &lab
     }
     fb_js_resolve_imports(*prog, vfs, label, diag, 0);
     out.prog = prog;
-    out.rt = std::make_shared<ScriptRuntime>();
+    out.rt = fb_js_make_runtime();
     out.rt->label = label + ": " + propname;
     return true;
 }
@@ -4928,16 +5044,14 @@ static void fb_load_user_props(const std::string &dir, std::map<std::string, Scr
 }
 
 static bool fb_js_invoke(const JsClosure &cl, const std::vector<ScriptValue> &args, const ScriptCtx *ctx, double now,
-                         ScriptRuntime *rt, std::map<std::string, ScriptValue> *globals, ScriptValue &ret,
-                         std::string &err);
+                         ScriptRuntime *rt, ScriptValue &ret, std::string &err);
 static void fb_script_layer_props(const Layer &L, std::map<std::string, ScriptValue> &lp);
 
 struct JsInterp {
     const std::vector<JsTok> *toks = nullptr;
     size_t pos = 0;
-    std::map<std::string, ScriptValue> vars;
-    std::map<std::string, ScriptValue> *globals = nullptr; /* M3.3c persistent module variables */
-    bool module_scope = false;                             /* top-level run: declarations go to globals */
+    /* M3.42: current lexical scope; lookups walk env -> parent -> ... -> runtime global scope. */
+    std::shared_ptr<JsEnv> env;
     ScriptRuntime *rt = nullptr;                           /* M3.3d timer storage for this script */
     const ScriptCtx *ctx = nullptr;
     double now = 0.0;
@@ -5046,24 +5160,19 @@ struct JsInterp {
         }
     }
     ScriptValue get_var(const std::string &name) const {
-        auto it = vars.find(name);
-        if (it != vars.end()) return it->second;
-        if (globals) {
-            auto g = globals->find(name);
-            if (g != globals->end()) return g->second;
+        for (const JsEnv *e = env.get(); e; e = e->parent.get()) {
+            auto it = e->cells.find(name);
+            if (it != e->cells.end()) return it->second;
         }
         return ScriptValue();
     }
-    /* M3.3c: mutable binding lookup (local -> persistent module global -> new local). */
+    /* M3.42: mutable binding lookup (nearest enclosing scope, else create in the current scope). */
     ScriptValue *slot(const std::string &name) {
-        if (module_scope && globals) return &(*globals)[name];
-        auto it = vars.find(name);
-        if (it != vars.end()) return &it->second;
-        if (globals) {
-            auto g = globals->find(name);
-            if (g != globals->end()) return &g->second;
+        for (JsEnv *e = env.get(); e; e = e->parent.get()) {
+            auto it = e->cells.find(name);
+            if (it != e->cells.end()) return &it->second;
         }
-        return &vars[name];
+        return &env->cells[name];
     }
     /* M3.29: JS ToInt32 for bitwise operators. */
     static int32_t to_i32(double d) {
@@ -5805,14 +5914,14 @@ struct JsInterp {
                 return ScriptValue();
             }
             ScriptRuntime &mrt = *mit->second->rt;
-            auto fit = mrt.globals.find(fn);
-            if (fit == mrt.globals.end() || fit->second.type != ScriptValue::Func || !fit->second.fn) {
+            auto fit = mrt.global_env->cells.find(fn);
+            if (fit == mrt.global_env->cells.end() || fit->second.type != ScriptValue::Func || !fit->second.fn) {
                 fail("module '" + alias + "' has no function '" + fn + "'");
                 return ScriptValue();
             }
             ScriptValue ret;
             std::string err;
-            if (!fb_js_invoke(*fit->second.fn, args, ctx, now, &mrt, &mrt.globals, ret, err)) {
+            if (!fb_js_invoke(*fit->second.fn, args, ctx, now, &mrt, ret, err)) {
                 if (std::getenv("FB_SCRIPT_DEBUG")) std::fprintf(stderr, "script error: %s\n", err.c_str());
                 fail("module '" + alias + "' error: " + err);
                 return ScriptValue();
@@ -6618,8 +6727,8 @@ struct JsInterp {
             if (rt) {
                 auto mit = rt->modules.find(alias);
                 if (mit != rt->modules.end() && mit->second && mit->second->rt) {
-                    auto git = mit->second->rt->globals.find(prop);
-                    if (git != mit->second->rt->globals.end()) return git->second;
+                    auto git = mit->second->rt->global_env->cells.find(prop);
+                    if (git != mit->second->rt->global_env->cells.end()) return git->second;
                 }
             }
             fail("unknown module export " + alias + "." + prop);
@@ -6796,7 +6905,7 @@ struct JsInterp {
     ScriptValue finish_arrow(std::vector<std::string> params, bool block_only) {
         auto cl = std::make_shared<JsClosure>();
         cl->params = std::move(params);
-        cl->captured = vars;
+        cl->captured_env = env;
         if (is_sym("{")) {
             pos++;
             const size_t start = pos;
@@ -8117,20 +8226,21 @@ struct JsInterp {
     }
 };
 
-/* M3.3d: invocation of a closure value (arrow / function expression) with shared module globals. */
+/* M3.3d/M3.42: invocation of a closure value; the captured scope becomes the parent of a fresh
+ * call frame holding the parameters, so reads and writes hit the shared enclosing cells. */
 static bool fb_js_invoke(const JsClosure &cl, const std::vector<ScriptValue> &args, const ScriptCtx *ctx, double now,
-                         ScriptRuntime *rt, std::map<std::string, ScriptValue> *globals, ScriptValue &ret,
-                         std::string &err) {
+                         ScriptRuntime *rt, ScriptValue &ret, std::string &err) {
     JsInterp in;
     in.toks = &cl.body;
     in.now = now;
     in.ctx = ctx;
     in.rt = rt;
-    in.globals = globals;
-    in.module_scope = false;
-    in.vars = cl.captured;
+    std::shared_ptr<JsEnv> parent = cl.captured_env;
+    if (!parent && rt) parent = rt->global_env;
+    in.env = fb_js_new_env(rt, std::move(parent));
     for (size_t i = 0; i < cl.params.size(); i++)
-        in.vars[cl.params[i]] = i < args.size() ? args[i] : ScriptValue();
+        in.env->cells[cl.params[i]] = i < args.size() ? args[i] : ScriptValue();
+    fb_js_eval_enter();
     JsInterp::Flow flow = JsInterp::FlNormal;
     if (cl.expr_body) {
         ret = in.expr();
@@ -8141,6 +8251,7 @@ static bool fb_js_invoke(const JsClosure &cl, const std::vector<ScriptValue> &ar
             if (flow == JsInterp::FlBreak || flow == JsInterp::FlContinue || flow == JsInterp::FlThrow) break;
         }
     }
+    fb_js_eval_end(rt, ctx, &ret);
     if (in.failed) {
         err = in.err;
         fb_script_note_error(rt, err);
@@ -8166,7 +8277,7 @@ ScriptValue JsInterp::call_closure(const ScriptValue &fnv, const std::vector<Scr
     }
     ScriptValue ret;
     std::string err;
-    if (!fb_js_invoke(*fnv.fn, args, ctx, now, rt, globals, ret, err)) {
+    if (!fb_js_invoke(*fnv.fn, args, ctx, now, rt, ret, err)) {
         if (std::getenv("FB_SCRIPT_DEBUG")) std::fprintf(stderr, "script error: %s\n", err.c_str());
         fail("callback error: " + err);
         return ScriptValue();
@@ -8175,7 +8286,8 @@ ScriptValue JsInterp::call_closure(const ScriptValue &fnv, const std::vector<Scr
 }
 
 /* M3.3c: executes one script body with fresh locals seeded by `seed` and the persistent module
- * globals from ps.rt. `module_scope` routes top-level declarations into the globals map. */
+ * globals from ps.rt. `module_scope` runs directly in the runtime global scope (top-level
+ * declarations become globals); nested scope chains make top-level global closures see them. */
 static bool fb_js_run_body(const PropScript &ps, const std::vector<JsTok> &toks, double now, const ScriptCtx *ctx,
                            std::map<std::string, ScriptValue> seed, bool module_scope, bool require_return,
                            ScriptValue &ret) {
@@ -8185,9 +8297,12 @@ static bool fb_js_run_body(const PropScript &ps, const std::vector<JsTok> &toks,
     in.now = now;
     in.ctx = ctx;
     in.rt = ps.rt.get();
-    in.globals = &ps.rt->globals;
-    in.module_scope = module_scope;
-    in.vars = std::move(seed);
+    if (module_scope) {
+        in.env = ps.rt->global_env;
+    } else {
+        in.env = fb_js_new_env(ps.rt.get(), ps.rt->global_env);
+        for (const auto &kv : seed) in.env->cells[kv.first] = kv.second;
+    }
     /* M3.29: Math.random is deterministic per (scene time, body invocation): every top-level / init /
      * applyUserProperties / update body restarts the xorshift64* sequence from a fixed seed mixed with
      * the scene clock, so CPU, GPU and selftests agree at the same time t. Calls inside the body
@@ -8198,12 +8313,14 @@ static bool fb_js_run_body(const PropScript &ps, const std::vector<JsTok> &toks,
         const uint64_t rs = 0x9E3779B97F4A7C15ull ^ (bits * 0xBF58476D1CE4E5B9ull);
         ps.rt->rng_state = rs ? rs : 0x9E3779B97F4A7C15ull;
     }
+    fb_js_eval_enter();
     JsInterp::Flow flow = JsInterp::FlNormal;
     while (!in.failed && in.cur().kind != JsTok::End) {
         flow = in.exec_stmt(ret);
         if (flow == JsInterp::FlReturn) break;
         if (flow == JsInterp::FlBreak || flow == JsInterp::FlContinue || flow == JsInterp::FlThrow) break;
     }
+    fb_js_eval_end(ps.rt.get(), ctx, &ret);
     if (in.failed) {
         if (std::getenv("FB_SCRIPT_DEBUG")) std::fprintf(stderr, "script error: %s\n", in.err.c_str());
         fb_script_note_error(ps.rt.get(), in.err);
@@ -8220,14 +8337,15 @@ static bool fb_js_run_body(const PropScript &ps, const std::vector<JsTok> &toks,
     return true;
 }
 
-/* M3.3k: binds all named top-level functions of a program as callable closures in `globals`. */
-static void fb_js_bind_funcs(const ScriptProgram &prog, std::map<std::string, ScriptValue> &globals) {
+/* M3.3k/M3.42: binds all named top-level functions as closures capturing the runtime global scope. */
+static void fb_js_bind_funcs(const ScriptProgram &prog, ScriptRuntime &rt) {
     for (const auto &kv : prog.funcs) {
         auto cl = std::make_shared<JsClosure>();
         cl->body = kv.second.body;
         cl->params = kv.second.params;
         cl->expr_body = false;
-        globals[kv.first] = ScriptValue::function(cl);
+        cl->captured_env = rt.global_env;
+        rt.global_env->cells[kv.first] = ScriptValue::function(cl);
     }
 }
 
@@ -8244,24 +8362,24 @@ static bool fb_module_run(const std::shared_ptr<ScriptModuleInst> &inst, double 
             if (depth > 8) return false;
             auto sub = std::make_shared<ScriptModuleInst>();
             sub->prog = um->second;
-            sub->rt = std::make_shared<ScriptRuntime>();
-            mrt.globals[im.first] = ScriptValue::builtin("usermod:" + im.first);
+            sub->rt = fb_js_make_runtime();
+            mrt.global_env->cells[im.first] = ScriptValue::builtin("usermod:" + im.first);
             mrt.modules[im.first] = sub;
             if (!fb_module_run(sub, now, ctx, depth + 1)) return false;
         } else {
-            mrt.globals[im.first] = ScriptValue::builtin("module:" + im.second);
+            mrt.global_env->cells[im.first] = ScriptValue::builtin("module:" + im.second);
         }
     }
-    fb_js_bind_funcs(mp, mrt.globals);
+    fb_js_bind_funcs(mp, mrt);
     if (mp.top.empty()) return true;
     JsInterp in;
     in.toks = &mp.top;
     in.now = now;
     in.ctx = ctx;
     in.rt = &mrt;
-    in.globals = &mrt.globals;
-    in.module_scope = true;
+    in.env = mrt.global_env;
     ScriptValue ret;
+    fb_js_eval_enter();
     JsInterp::Flow flow = JsInterp::FlNormal;
     while (!in.failed && in.cur().kind != JsTok::End) {
         flow = in.exec_stmt(ret);
@@ -8269,6 +8387,7 @@ static bool fb_module_run(const std::shared_ptr<ScriptModuleInst> &inst, double 
             flow == JsInterp::FlThrow)
             break;
     }
+    fb_js_eval_end(&mrt, ctx, &ret);
     if (in.failed) {
         if (std::getenv("FB_SCRIPT_DEBUG")) std::fprintf(stderr, "script error: %s\n", in.err.c_str());
         fb_script_note_error(&mrt, in.err);
@@ -8297,18 +8416,18 @@ static bool fb_script_lifecycle(const PropScript &ps, double now, const ScriptCt
             if (um != ps.prog->user_modules.end() && um->second) {
                 auto inst = std::make_shared<ScriptModuleInst>();
                 inst->prog = um->second;
-                inst->rt = std::make_shared<ScriptRuntime>();
-                rt.globals[im.first] = ScriptValue::builtin("usermod:" + im.first);
+                inst->rt = fb_js_make_runtime();
+                rt.global_env->cells[im.first] = ScriptValue::builtin("usermod:" + im.first);
                 rt.modules[im.first] = inst;
                 if (!fb_module_run(inst, now, ctx)) {
                     rt.failed = true;
                     return false;
                 }
             } else {
-                rt.globals[im.first] = ScriptValue::builtin("module:" + im.second);
+                rt.global_env->cells[im.first] = ScriptValue::builtin("module:" + im.second);
             }
         }
-        fb_js_bind_funcs(*ps.prog, rt.globals);
+        fb_js_bind_funcs(*ps.prog, rt);
         if (!fb_js_run_body(ps, ps.prog->top, now, ctx, {}, true, false, dummy)) {
             rt.failed = true;
             return false;
@@ -8354,7 +8473,7 @@ static bool fb_script_timers(const PropScript &ps, double now, const ScriptCtx *
             }
             ScriptValue ret;
             std::string err;
-            if (!fb_js_invoke(*tm.callback.fn, {}, ctx, now, &rt, &rt.globals, ret, err)) {
+            if (!fb_js_invoke(*tm.callback.fn, {}, ctx, now, &rt, ret, err)) {
                 if (std::getenv("FB_SCRIPT_DEBUG")) std::fprintf(stderr, "script timer error: %s\n", err.c_str());
                 rt.failed = true;
                 return false;
@@ -8641,8 +8760,7 @@ static void fb_eval_scripts(const FbScene &sc, const Layer &base, Layer &out, do
                         cctx.dyn = &out;
                         ScriptValue cret;
                         std::string cerr;
-                        if (!fb_js_invoke(*tw.on_cancel.fn, {}, &cctx, t, tw.owner_rt,
-                                          tw.owner_rt ? &tw.owner_rt->globals : nullptr, cret, cerr)) {
+                        if (!fb_js_invoke(*tw.on_cancel.fn, {}, &cctx, t, tw.owner_rt, cret, cerr)) {
                             if (std::getenv("FB_SCRIPT_DEBUG"))
                                 std::fprintf(stderr, "animate onCancelled error: %s\n", cerr.c_str());
                         }
@@ -8685,8 +8803,7 @@ static void fb_eval_scripts(const FbScene &sc, const Layer &base, Layer &out, do
                     cctx.dyn = &out;
                     ScriptValue cret;
                     std::string cerr;
-                    if (!fb_js_invoke(*tw.on_complete.fn, {}, &cctx, t, tw.owner_rt,
-                                      tw.owner_rt ? &tw.owner_rt->globals : nullptr, cret, cerr)) {
+                    if (!fb_js_invoke(*tw.on_complete.fn, {}, &cctx, t, tw.owner_rt, cret, cerr)) {
                         if (std::getenv("FB_SCRIPT_DEBUG"))
                             std::fprintf(stderr, "animate onComplete error: %s\n", cerr.c_str());
                     }
@@ -27725,6 +27842,65 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -450;
             }
         }
+        /* M3.42 SceneScript closure environments by reference (shared scope cells: callbacks in
+         * forEach/map, setTimeout, animate onComplete, replace function replacer and nested function
+         * declarations see and mutate the enclosing function's locals). Fixture we-es5: 64x36
+         * clear 0.1 0.2 0.3, 8 solid 4x4 layers at world y=9/18/27 -> pixel y=27/18/9. Expected
+         * values from independent node oracle calc_es5.js: t=0 foreach @(10,27) R128 G179 B153,
+         * timer @(30,27) R0 G64 B128, repl @(50,27) R153 G204 B77, animate @(10,18) R64 G128 B191,
+         * animflag @(30,18) R51 G51 B102, nested @(50,18) R38 G64 B64, later @(10,9) R26 G89 B128,
+         * pusharr @(30,9) R102 G153 B102, empty @(50,9) clear R26 G51 B77. t=1.0: timer
+         * @(30,27) R64 G64 B128 and animflag @(30,18) R51 G204 B102; all other layers unchanged
+         * and (50,9) stays clear background. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-es5";
+            char diag[4096];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "ignored") != nullptr || strstr(diag, "unsupported") != nullptr ||
+                    !fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -454;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                    return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                           std::abs(at(x, y, 0) - B) <= tol;
+                };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -455;
+                }
+                if (!near3(10, 27, 128, 179, 153, 7) || !near3(30, 27, 0, 64, 128, 7) ||
+                    !near3(50, 27, 153, 204, 77, 7) || !near3(10, 18, 64, 128, 191, 7) ||
+                    !near3(30, 18, 51, 51, 102, 7) || !near3(50, 18, 38, 64, 64, 7) ||
+                    !near3(10, 9, 26, 89, 128, 7) || !near3(30, 9, 102, 153, 102, 7) ||
+                    !near3(50, 9, 26, 51, 77, 7)) {
+                    fb_win_scene_close(fx);
+                    return -456;
+                }
+                fb_win_scene_set_time(fx, 1.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -457;
+                }
+                if (!near3(30, 27, 64, 64, 128, 7) || !near3(30, 18, 51, 204, 102, 7) ||
+                    !near3(10, 27, 128, 179, 153, 7) || !near3(50, 27, 153, 204, 77, 7) ||
+                    !near3(10, 18, 64, 128, 191, 7) || !near3(50, 18, 38, 64, 64, 7) ||
+                    !near3(10, 9, 26, 89, 128, 7) || !near3(30, 9, 102, 153, 102, 7) ||
+                    !near3(50, 9, 26, 51, 77, 7)) {
+                    fb_win_scene_close(fx);
+                    return -457;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -454;
+            }
+        }
         return 0;
     }
     return 0;
@@ -35262,6 +35438,97 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(rcm);
                 fb_win_scene_close(rcm);
+            }
+        }
+        /* M3.42: SceneScript closure environment fixture (we-es5) GPU vs CPU at 256x144 (4x the
+         * 64x36 fixture), t=0 and t=1.0. Pixel checks: t=0 foreach (40,108) R128 G179 B153, timer
+         * (120,108) R0 G64 B128, repl (200,108) R153 G204 B77, animate (40,72) R64 G128 B191,
+         * animflag (120,72) R51 G51 B102, nested (200,72) R38 G64 B64, later (40,36) R26 G89 B128,
+         * pusharr (120,36) R102 G153 B102, empty (200,36) and clear bg (8,8) R26 G51 B77; t=1.0
+         * timer (120,108) R64 G64 B128, animflag (120,72) R51 G204 B102 and the rest unchanged. */
+        if (result == 0) {
+            const char *es5dir = "tests/fixtures/we-es5";
+            FbScene *re5 = nullptr;
+            if (fb_win_scene_open((const uint8_t *)es5dir, strlen(es5dir), &re5, nullptr, 0) != 0 || !re5) {
+                result = -278;
+            } else {
+                if (fb_win_scene_gpu_prepare(re5, dev, ctx, nullptr, 0) != 0) {
+                    result = -278;
+                } else {
+                    auto es5pass = [&](double tm, bool later) -> int {
+                        fb_win_scene_set_time(re5, tm);
+                        if (fb_win_scene_gpu_draw(re5, ctx, rtv, W, H, 0.0, 0.0) != 0) return -279;
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE m5 = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &m5);
+                        if (FAILED(hr) || !m5.pData) return -279;
+                        int rc = 0;
+                        if (fb_win_scene_compose(re5, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                            rc = -279;
+                        } else {
+                            size_t bad5 = 0;
+                            int md5 = 0;
+                            if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(m5.pData), m5.RowPitch,
+                                                cpu.data(), W, H, &bad5, &md5)) {
+                                fprintf(stderr,
+                                        "fb_win_scene_gpu_selftest: we-es5 t=%.1f: %zu/%d pixels exceed tolerance "
+                                        "(max diff %d)\n",
+                                        tm, bad5, W * H, md5);
+                                rc = -280;
+                            } else {
+                                const uint8_t *g = reinterpret_cast<const uint8_t *>(m5.pData);
+                                const uint8_t *c = cpu.data();
+                                auto gp = [&](int x, int y, int ch) {
+                                    return (int)g[(size_t)y * m5.RowPitch + (size_t)x * 4 + ch];
+                                };
+                                auto cp = [&](int x, int y, int ch) { return (int)c[((size_t)y * W + x) * 4 + ch]; };
+                                auto okp = [&](int x, int y, int R, int G, int B) {
+                                    return std::abs(gp(x, y, 0) - R) <= 7 && std::abs(gp(x, y, 1) - G) <= 7 &&
+                                           std::abs(gp(x, y, 2) - B) <= 7 && std::abs(cp(x, y, 2) - R) <= 7 &&
+                                           std::abs(cp(x, y, 1) - G) <= 7 && std::abs(cp(x, y, 0) - B) <= 7;
+                                };
+                                bool okAll = false;
+                                if (!later) {
+                                    okAll = okp(40, 108, 128, 179, 153) && okp(120, 108, 0, 64, 128) &&
+                                            okp(200, 108, 153, 204, 77) && okp(40, 72, 64, 128, 191) &&
+                                            okp(120, 72, 51, 51, 102) && okp(200, 72, 38, 64, 64) &&
+                                            okp(40, 36, 26, 89, 128) && okp(120, 36, 102, 153, 102) &&
+                                            okp(200, 36, 26, 51, 77) && okp(8, 8, 26, 51, 77);
+                                } else {
+                                    okAll = okp(120, 108, 64, 64, 128) && okp(120, 72, 51, 204, 102) &&
+                                            okp(40, 108, 128, 179, 153) && okp(200, 108, 153, 204, 77) &&
+                                            okp(40, 72, 64, 128, 191) && okp(200, 72, 38, 64, 64) &&
+                                            okp(40, 36, 26, 89, 128) && okp(120, 36, 102, 153, 102) &&
+                                            okp(200, 36, 26, 51, 77) && okp(8, 8, 26, 51, 77);
+                                }
+                                if (!okAll) {
+                                    fprintf(stderr,
+                                            "gpu_selftest es5 t=%.1f: foreach=(%d,%d,%d) timer=(%d,%d,%d) "
+                                            "repl=(%d,%d,%d) animate=(%d,%d,%d) animflag=(%d,%d,%d) "
+                                            "nested=(%d,%d,%d) later=(%d,%d,%d) pusharr=(%d,%d,%d) "
+                                            "empty=(%d,%d,%d) bg=(%d,%d,%d)\n",
+                                            tm, gp(40, 108, 0), gp(40, 108, 1), gp(40, 108, 2),
+                                            gp(120, 108, 0), gp(120, 108, 1), gp(120, 108, 2),
+                                            gp(200, 108, 0), gp(200, 108, 1), gp(200, 108, 2),
+                                            gp(40, 72, 0), gp(40, 72, 1), gp(40, 72, 2),
+                                            gp(120, 72, 0), gp(120, 72, 1), gp(120, 72, 2),
+                                            gp(200, 72, 0), gp(200, 72, 1), gp(200, 72, 2),
+                                            gp(40, 36, 0), gp(40, 36, 1), gp(40, 36, 2),
+                                            gp(120, 36, 0), gp(120, 36, 1), gp(120, 36, 2),
+                                            gp(200, 36, 0), gp(200, 36, 1), gp(200, 36, 2),
+                                            gp(8, 8, 0), gp(8, 8, 1), gp(8, 8, 2));
+                                    rc = -281;
+                                }
+                            }
+                        }
+                        ctx->Unmap(staging, 0);
+                        return rc;
+                    };
+                    result = es5pass(0.0, false);
+                    if (result == 0) result = es5pass(1.0, true);
+                    fb_win_scene_gpu_release(re5);
+                }
+                fb_win_scene_close(re5);
             }
         }
     } while (0);

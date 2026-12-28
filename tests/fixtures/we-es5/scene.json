@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "foreach", "solid": true, "origin": "10 9 0", "size": "4 4", "alpha": 1.0, "visible": true,
+      "color": { "value": "1 1 1", "script": "'use strict';\nexport function update(value) {\n  let sum = 0;\n  const seen = [];\n  [10, 20, 30, 40].forEach(function(x) {\n    sum += x;\n    seen.push(x / 10);\n  });\n  const mapped = [1, 2, 3].map((x) => {\n    seen.push(x);\n    return x * 2;\n  });\n  return [sum / 200, seen.length / 10, mapped[2] / 10];\n}" } },
+    { "id": 2, "name": "timer", "solid": true, "origin": "30 9 0", "size": "4 4", "alpha": 1.0, "visible": true,
+      "color": { "value": "1 1 1", "script": "'use strict';\nlet readHits;\nfunction startTimer() {\n  let hits = 0;\n  engine.setTimeout(function() { hits += 1; }, 500);\n  readHits = function() { return hits; };\n}\nstartTimer();\nexport function update(value) {\n  return [readHits() / 4, 0.25, 0.5];\n}" } },
+    { "id": 3, "name": "repl", "solid": true, "origin": "50 9 0", "size": "4 4", "alpha": 1.0, "visible": true,
+      "color": { "value": "1 1 1", "script": "'use strict';\nexport function update(value) {\n  let total = 0;\n  let count = 0;\n  const out = \"a1 b2 c3\".replace(/(\\d)/g, function(m) {\n    total += Number(m);\n    count += 1;\n    return m;\n  });\n  return [total / 10, out.length / 10, count / 10];\n}" } },
+    { "id": 4, "name": "animate", "solid": true, "origin": "10 18 0", "size": "4 4", "alpha": 1.0, "visible": true,
+      "color": { "value": "1 1 1", "script": "'use strict';\nexport function init() {\n  let done = 0;\n  shared.es5animGet = function() { return done; };\n  engine.animate(thisLayer, \"alpha\", 1.0, 1.0, {\n    seconds: 0.5,\n    onComplete: function() {\n      done = 1;\n    }\n  });\n}\nexport function update(value) {\n  return [0.25, 0.5, 0.75];\n}" } },
+    { "id": 5, "name": "animflag", "solid": true, "origin": "30 18 0", "size": "4 4", "alpha": 1.0, "visible": true,
+      "color": { "value": "1 1 1", "script": "'use strict';\nexport function update(value) {\n  const g = shared.es5animGet;\n  const flag = g ? (g() ? 1 : 0) : 0;\n  return [0.2, 0.2 + flag * 0.6, 0.4];\n}" } },
+    { "id": 6, "name": "nested", "solid": true, "origin": "50 18 0", "size": "4 4", "alpha": 1.0, "visible": true,
+      "color": { "value": "1 1 1", "script": "'use strict';\nfunction outer() {\n  let v = 1;\n  function bump() {\n    v += 10;\n    return v;\n  }\n  v = 5;\n  const a = bump();\n  const b = bump();\n  return [a / 100, b / 100, v / 100];\n}\nexport function update(value) {\n  return outer();\n}" } },
+    { "id": 7, "name": "later", "solid": true, "origin": "10 27 0", "size": "4 4", "alpha": 1.0, "visible": true,
+      "color": { "value": "1 1 1", "script": "'use strict';\nexport function update(value) {\n  let x = 2;\n  const read = function() { return x; };\n  const add = function(d) { x += d; };\n  const before = read();\n  x = 7;\n  const after = read();\n  add(3);\n  return [before / 20, after / 20, x / 20];\n}" } },
+    { "id": 8, "name": "pusharr", "solid": true, "origin": "30 27 0", "size": "4 4", "alpha": 1.0, "visible": true,
+      "color": { "value": "1 1 1", "script": "'use strict';\nexport function update(value) {\n  let items = [];\n  [1, 2, 3].forEach(function(n) {\n    items.push(n * 2);\n  });\n  items.push(8);\n  return [items.length / 10, items[2] / 10, items[3] / 20];\n}" } }
+  ]
+}
