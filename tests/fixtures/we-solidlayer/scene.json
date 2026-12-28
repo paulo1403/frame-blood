@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "red", "image": "models/box.json", "origin": "8 18 0", "size": "12 12", "color": "1 0 0", "alpha": 1.0, "visible": true },
+    { "id": 2, "name": "green", "image": "models/box2.json", "origin": "22 18 0", "color": "0 1 0", "alpha": 0.5, "visible": true },
+    { "id": 3, "name": "blue", "image": "models/box3.json", "origin": "36 18 0", "size": "12 12", "color": "1 1 1", "alpha": 1.0, "visible": true,
+      "effects": [
+        { "file": "effects/tint/effect.json", "visible": true, "passes": [ { "constantshadervalues": { "ui_editor_properties_color": "0.2 0.5 1" } } ] },
+        { "file": "effects/opacity/effect.json", "passes": [ { "constantshadervalues": { "ui_editor_properties_opacity": 0.5 } } ] }
+      ] },
+    { "id": 4, "name": "tex", "image": "models/box4.json", "origin": "50 18 0", "size": "12 12", "color": "1 1 1", "alpha": 1.0, "visible": true }
+  ]
+}

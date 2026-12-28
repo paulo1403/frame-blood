@@ -16277,97 +16277,119 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                     const Json *t0 = fb_dyn_value(&textures->a[0]);
                     if (t0 && t0->type == Json::Str) tex_raw = t0->s;
                 }
-                if (tex_raw.empty()) {
-                    diag.add("%s: material '%s' has no texture in passes[0].textures[0]; layer skipped", label.c_str(),
-                             mat_path.c_str());
-                    continue;
-                }
-                /* M3.8: only the exact _rt_FullFrameBuffer snapshot is supported (composelayer);
-                 * other _rt_* targets are internal multi-pass effect buffers, still skipped. */
-                const bool rt_snapshot = tex_raw == "_rt_FullFrameBuffer";
-                if (!rt_snapshot && tex_raw.rfind("_rt_", 0) == 0) {
-                    diag.add("%s: render-target texture '%s' is unsupported; layer skipped", label.c_str(), tex_raw.c_str());
-                    continue;
-                }
                 std::string shader;
                 if (pass0.get("shader")) fb_json_str(pass0.get("shader"), shader);
-                if (!shader.empty() && shader.rfind("genericimage", 0) != 0)
-                    diag.add("%s: shader '%s' close_toimated as a plain image", label.c_str(), shader.c_str());
-                std::string blending;
-                if (pass0.get("blending")) fb_json_str(pass0.get("blending"), blending);
-                if (!blending.empty() && blending != "normal" && blending != "translucent" && blending != "opaque" &&
-                    blending != "premultiplied" && blending != "premultipliedalpha" && blending != "alpha")
-                    diag.add("%s: blending '%s' rendered as normal alpha blend", label.c_str(), blending.c_str());
-                bool spritesheet_combo = false;
-                if (const Json *combos = pass0.get("combos"); combos && combos->type == Json::Obj) {
-                    for (const auto &kv : combos->o) {
-                        std::string lk = kv.first;
-                        for (char &ch : lk) ch = (char)std::tolower((unsigned char)ch);
-                        if (lk == "spritesheet") {
-                            bool on = false;
-                            if (fb_json_bool(&kv.second, on)) spritesheet_combo = on;
-                        }
-                    }
-                }
-                std::string terr;
-                std::shared_ptr<Texture> tex;
-                if (!rt_snapshot) {
-                    tex = fb_load_texture(cache, tex_raw, mat_path, terr);
-                    if (!tex) {
-                        diag.add("%s: %s; layer skipped", label.c_str(), terr.c_str());
+                if (tex_raw.empty()) {
+                    /* M3.39: texture-less flat fill passes (stock util/solidlayer.json, flatalpha.json,
+                     * flat.json, flattexture.json, solidlayer_depthtest.json etc.) render as Solid
+                     * layers with the object's color/alpha, same construction as `solid: true` objects. */
+                    const bool flat_fill = shader == "flat" || shader == "minimalalpha";
+                    if (!flat_fill) {
+                        diag.add("%s: material '%s' has no texture in passes[0].textures[0]; layer skipped", label.c_str(),
+                                 mat_path.c_str());
                         continue;
                     }
-                    if (!tex->frames.empty()) {
-                        if (spritesheet_combo) {
-                            L.sprite = true;
-                        } else {
-                            diag.add("%s: texture has %zu sprite frames but SPRITESHEET combo is not enabled; showing image 0",
-                                     label.c_str(), tex->frames.size());
-                        }
-                    }
-                    L.tex = tex;
-                }
-                if (rt_snapshot) {
-                    /* M3.8: snapshot of everything drawn so far, redrawn through this layer. */
                     L.kind = LayerKind::Solid;
-                    L.rt_snapshot = true;
-                    if (has_size && size[0] > 0 && size[1] > 0) {
-                        L.w = size[0];
-                        L.h = size[1];
-                    } else {
-                        L.w = ortho_w;
-                        L.h = ortho_h;
-                    }
-                    added = true;
-                } else if (puppet_mesh) {
-                    L.kind = LayerKind::Puppet;
-                    L.puppet = puppet_mesh;
-                    L.sprite = false;
-                    for (PuppetChannelMesh &ch : L.puppet->channels) {
-                        if (ch.tex || ch.material.empty()) continue;
-                        ch.tex = fb_load_material_first_texture(vfs, cache, ch.material, label, diag);
-                    }
                     if (has_size && size[0] > 0 && size[1] > 0) {
                         L.w = size[0];
                         L.h = size[1];
                     } else if (puppet_w > 0.0 && puppet_h > 0.0) {
                         L.w = puppet_w;
                         L.h = puppet_h;
+                    } else if (fullscreen) {
+                        L.w = ortho_w;
+                        L.h = ortho_h;
                     } else {
-                        L.w = (double)tex->w;
-                        L.h = (double)tex->h;
+                        diag.add("%s: solid layer has no size; layer skipped", label.c_str());
+                        continue;
                     }
                     added = true;
                 } else {
-                    L.kind = LayerKind::Image;
-                    if (has_size && size[0] > 0 && size[1] > 0) {
-                        L.w = size[0];
-                        L.h = size[1];
-                    } else {
-                        L.w = (double)tex->w;
-                        L.h = (double)tex->h;
+                    /* M3.8: only the exact _rt_FullFrameBuffer snapshot is supported (composelayer);
+                     * other _rt_* targets are internal multi-pass effect buffers, still skipped. */
+                    const bool rt_snapshot = tex_raw == "_rt_FullFrameBuffer";
+                    if (!rt_snapshot && tex_raw.rfind("_rt_", 0) == 0) {
+                        diag.add("%s: render-target texture '%s' is unsupported; layer skipped", label.c_str(), tex_raw.c_str());
+                        continue;
                     }
-                    added = true;
+                    if (!shader.empty() && shader.rfind("genericimage", 0) != 0)
+                        diag.add("%s: shader '%s' close_toimated as a plain image", label.c_str(), shader.c_str());
+                    std::string blending;
+                    if (pass0.get("blending")) fb_json_str(pass0.get("blending"), blending);
+                    if (!blending.empty() && blending != "normal" && blending != "translucent" && blending != "opaque" &&
+                        blending != "premultiplied" && blending != "premultipliedalpha" && blending != "alpha")
+                        diag.add("%s: blending '%s' rendered as normal alpha blend", label.c_str(), blending.c_str());
+                    bool spritesheet_combo = false;
+                    if (const Json *combos = pass0.get("combos"); combos && combos->type == Json::Obj) {
+                        for (const auto &kv : combos->o) {
+                            std::string lk = kv.first;
+                            for (char &ch : lk) ch = (char)std::tolower((unsigned char)ch);
+                            if (lk == "spritesheet") {
+                                bool on = false;
+                                if (fb_json_bool(&kv.second, on)) spritesheet_combo = on;
+                            }
+                        }
+                    }
+                    std::string terr;
+                    std::shared_ptr<Texture> tex;
+                    if (!rt_snapshot) {
+                        tex = fb_load_texture(cache, tex_raw, mat_path, terr);
+                        if (!tex) {
+                            diag.add("%s: %s; layer skipped", label.c_str(), terr.c_str());
+                            continue;
+                        }
+                        if (!tex->frames.empty()) {
+                            if (spritesheet_combo) {
+                                L.sprite = true;
+                            } else {
+                                diag.add("%s: texture has %zu sprite frames but SPRITESHEET combo is not enabled; showing image 0",
+                                         label.c_str(), tex->frames.size());
+                            }
+                        }
+                        L.tex = tex;
+                    }
+                    if (rt_snapshot) {
+                        /* M3.8: snapshot of everything drawn so far, redrawn through this layer. */
+                        L.kind = LayerKind::Solid;
+                        L.rt_snapshot = true;
+                        if (has_size && size[0] > 0 && size[1] > 0) {
+                            L.w = size[0];
+                            L.h = size[1];
+                        } else {
+                            L.w = ortho_w;
+                            L.h = ortho_h;
+                        }
+                        added = true;
+                    } else if (puppet_mesh) {
+                        L.kind = LayerKind::Puppet;
+                        L.puppet = puppet_mesh;
+                        L.sprite = false;
+                        for (PuppetChannelMesh &ch : L.puppet->channels) {
+                            if (ch.tex || ch.material.empty()) continue;
+                            ch.tex = fb_load_material_first_texture(vfs, cache, ch.material, label, diag);
+                        }
+                        if (has_size && size[0] > 0 && size[1] > 0) {
+                            L.w = size[0];
+                            L.h = size[1];
+                        } else if (puppet_w > 0.0 && puppet_h > 0.0) {
+                            L.w = puppet_w;
+                            L.h = puppet_h;
+                        } else {
+                            L.w = (double)tex->w;
+                            L.h = (double)tex->h;
+                        }
+                        added = true;
+                    } else {
+                        L.kind = LayerKind::Image;
+                        if (has_size && size[0] > 0 && size[1] > 0) {
+                            L.w = size[0];
+                            L.h = size[1];
+                        } else {
+                            L.w = (double)tex->w;
+                            L.h = (double)tex->h;
+                        }
+                        added = true;
+                    }
                 }
             } else if (copybg) {
                 diag.add("%s: copybackground layer skipped (unsupported)", label.c_str());
@@ -26599,6 +26621,46 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -438;
             }
         }
+        /* M3.39 texture-less flat/solid material layers (stock util/solidlayer.json / flatalpha.json /
+         * flattexture.json shapes, no passes[0].textures): fixture we-solidlayer 64x36 clear
+         * 0.1 0.2 0.3 (B77 G51 R26 BGRA); red flat solidlayer @(8,18) 12x12 color 1 0 0 alpha 1 ->
+         * R255 G0 B0; green flatalpha @(22,18) size from model width/height 12x12 color 0 1 0
+         * alpha 0.5 -> R13 G153 B38; blue minimalalpha @(36,18) 12x12 with tint (0.2 0.5 1) +
+         * opacity 0.5 -> R38 G89 B166; yellow textured contrast @(50,18) 12x12 -> R255 G255 B0. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-solidlayer";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "has no texture") != nullptr || strstr(diag, "unsupported") != nullptr ||
+                    strstr(diag, "close_toimated") != nullptr || fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -443;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto inr = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -444;
+                }
+                if (!inr(at(8, 18, 0), 0, 4) || !inr(at(8, 18, 1), 0, 4) || !inr(at(8, 18, 2), 255, 4) ||
+                    !inr(at(22, 18, 0), 38, 4) || !inr(at(22, 18, 1), 153, 4) || !inr(at(22, 18, 2), 13, 4) ||
+                    !inr(at(36, 18, 0), 166, 4) || !inr(at(36, 18, 1), 89, 4) || !inr(at(36, 18, 2), 38, 4) ||
+                    !inr(at(50, 18, 0), 0, 4) || !inr(at(50, 18, 1), 255, 4) || !inr(at(50, 18, 2), 255, 4) ||
+                    !inr(at(2, 2, 0), 77, 4) || !inr(at(2, 2, 1), 51, 4) || !inr(at(2, 2, 2), 26, 4) ||
+                    !inr(at(15, 18, 0), 77, 4) || !inr(at(15, 18, 1), 51, 4) || !inr(at(15, 18, 2), 26, 4)) {
+                    fb_win_scene_close(fx);
+                    return -445;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -442;
+            }
+        }
         return 0;
     }
     return 0;
@@ -33754,6 +33816,75 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(xrs);
                 fb_win_scene_close(xrs);
+            }
+        }
+        /* M3.39: texture-less flat/solid material layers (we-solidlayer) GPU vs CPU at 256x144,
+         * pixel spot checks: red (32,72) R255 G0 B0, green (88,72) R13 G153 B38, blue
+         * (144,72) R38 G89 B166, yellow (200,72) R255 G255 B0, clear bg (32,32) R26 G51 B77. */
+        if (result == 0) {
+            const char *sldir = "tests/fixtures/we-solidlayer";
+            FbScene *sls = nullptr;
+            if (fb_win_scene_open((const uint8_t *)sldir, strlen(sldir), &sls, nullptr, 0) != 0 || !sls) {
+                result = -266;
+            } else {
+                if (fb_win_scene_gpu_prepare(sls, dev, ctx, nullptr, 0) != 0) {
+                    result = -266;
+                } else {
+                    fb_win_scene_set_time(sls, 0.0);
+                    if (fb_win_scene_gpu_draw(sls, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -267;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mSl = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mSl);
+                        if (FAILED(hr) || !mSl.pData) {
+                            result = -267;
+                        } else {
+                            if (fb_win_scene_compose(sls, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -267;
+                            } else {
+                                size_t badSl = 0;
+                                int mdSl = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mSl.pData), mSl.RowPitch,
+                                                    cpu.data(), W, H, &badSl, &mdSl)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-solidlayer: %zu/%d pixels exceed tolerance "
+                                            "(max diff %d)\n",
+                                            badSl, W * H, mdSl);
+                                    result = -268;
+                                } else {
+                                    const uint8_t *g = reinterpret_cast<const uint8_t *>(mSl.pData);
+                                    const uint8_t *c = cpu.data();
+                                    auto gp = [&](int x, int y, int ch) {
+                                        return (int)g[(size_t)y * mSl.RowPitch + (size_t)x * 4 + ch];
+                                    };
+                                    auto cp = [&](int x, int y, int ch) { return (int)c[((size_t)y * W + x) * 4 + ch]; };
+                                    auto okp = [&](int x, int y, int R, int G, int B) {
+                                        return std::abs(gp(x, y, 0) - R) <= 9 && std::abs(gp(x, y, 1) - G) <= 9 &&
+                                               std::abs(gp(x, y, 2) - B) <= 9 && std::abs(cp(x, y, 2) - R) <= 9 &&
+                                               std::abs(cp(x, y, 1) - G) <= 9 && std::abs(cp(x, y, 0) - B) <= 9;
+                                    };
+                                    if (!okp(32, 72, 255, 0, 0) || !okp(88, 72, 13, 153, 38) ||
+                                        !okp(144, 72, 38, 89, 166) || !okp(200, 72, 255, 255, 0) ||
+                                        !okp(32, 32, 26, 51, 77)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest solidlayer pixel: (%d,%d,%d) (%d,%d,%d) (%d,%d,%d) "
+                                                "(%d,%d,%d) bg=(%d,%d,%d)\n",
+                                                gp(32, 72, 0), gp(32, 72, 1), gp(32, 72, 2),
+                                                gp(88, 72, 0), gp(88, 72, 1), gp(88, 72, 2),
+                                                gp(144, 72, 0), gp(144, 72, 1), gp(144, 72, 2),
+                                                gp(200, 72, 0), gp(200, 72, 1), gp(200, 72, 2),
+                                                gp(32, 32, 0), gp(32, 32, 1), gp(32, 32, 2));
+                                        result = -269;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(sls);
+                fb_win_scene_close(sls);
             }
         }
     } while (0);

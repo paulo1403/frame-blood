@@ -675,6 +675,7 @@ deferred (`docs/linux-status.md`).
   straight albedo. Static (no fx_playing). Fixture tools/make_xray_fixture.ps1/we-xray
   (-438..-441, GPU -262..-265), oracle calc_xray.js; corpus 309/309 open+compose, 0 fail, xray
   1 -> 0, unsupported-effect scenes 62 -> 61. Live smoke skipped (desktop in use).
+- **M3.39 texture-less flat/solid material layers (DONE, 0.101.0)**: material `passes[0]` with no texture (`textures` missing/empty/`[null]`) and shader `flat` or `minimalalpha` renders as `LayerKind::Solid` instead of skipping; constructed like `solid: true` objects (object color default white/alpha, size from object `size` else model `width`/`height` else fullscreen ortho else existing solid-no-size skip diag), sharing the normal post-branch transform/timeline/script/parent/effects path. Stock set: util/solidlayer.json, solidlayer_depthtest.json, flatalpha.json, flatalphavertexcolor.json, flat.json, flattexture.json, gizmo.json, fonts/fontbackground*.json, editor/scriptfill*.json. Fixture tools/make_solidlayer_fixture.ps1/we-solidlayer, CPU selftest -442..-445 GPU -266..-269. Corpus 309/309 open+compose, 0 fail, `has no texture` 194 -> 0, unsupported-effect scenes 61 -> 68 (newly parsed effects on formerly skipped layers). Live smoke skipped (desktop in use).
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);
