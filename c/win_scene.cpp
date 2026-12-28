@@ -3910,7 +3910,8 @@ struct Layer {
     double brightness = 1.0;
     int cmode = 0; /* M3.41 object colorBlendMode ApplyBlending mode (1..25, 29..32; 0 normal) */
     double parallax_x = 0, parallax_y = 0; /* parallaxDepth, scene-unit factor per cursor */
-    bool skip = false;                     /* invalid transform detected at open */
+    bool skip = false;                     /* not drawn: invalid transform or skipped-parent placeholder */
+    bool placeholder = false;              /* M3.43 skipped parent: transform-only layer, never drawn */
     bool sprite = false;                   /* play texture TEXS frames (SPRITESHEET combo) */
     Timeline anim_origin, anim_scale, anim_angles, anim_color, anim_alpha, anim_brightness;
     /* M3.2h script-bound property values (evaluated per frame after timelines) */
@@ -17666,6 +17667,142 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
         diag.add("%d unsupported effect(s) skipped (first: %s)", unsupported_fx_n, names.c_str());
     }
 
+    /* M3.43: objects referenced as a parent by some object but not added as a layer (skipped
+     * because invisible / alpha 0 / unsupported / load error / non-positive size / etc.) still
+     * need a transform-only placeholder layer so children resolve their parent chain. Placeholders
+     * are appended after the real layers (draw order of real layers is unchanged), keep skip=true
+     * so they never draw, are never counted by hit tests or GPU vertex capacity, and contribute
+     * their static base transform only (their timelines/scripts are not parsed). Diagnostics were
+     * already emitted by the main pass (or none for silently skipped objects), so this pass emits
+     * none; a parent id with no matching object in scene.json still reports "parent id not found". */
+    {
+        std::set<long long> referenced_parents;
+        if (objects && objects->type == Json::Arr) {
+            for (const Json &o : objects->a) {
+                if (o.type != Json::Obj) continue;
+                const Json *pp = o.get("parent");
+                double pv = 0;
+                if (pp && fb_json_num(pp, pv) && pv >= -2147483648.0 && pv <= 2147483647.0)
+                    referenced_parents.insert((long long)std::llround(pv));
+            }
+        }
+        if (!referenced_parents.empty() && objects && objects->type == Json::Arr) {
+            std::set<long long> present_ids;
+            for (const Layer &L : layers)
+                if (L.has_id) present_ids.insert(L.id);
+            for (size_t i = 0; i < objects->a.size(); i++) {
+                const Json &obj = objects->a[i];
+                if (obj.type != Json::Obj) continue;
+                double idv = 0;
+                if (!obj.get("id") || !fb_json_num(obj.get("id"), idv) || idv < -2147483648.0 ||
+                    idv > 2147483647.0)
+                    continue;
+                const long long pid = (long long)std::llround(idv);
+                if (referenced_parents.find(pid) == referenced_parents.end()) continue;
+                if (present_ids.find(pid) != present_ids.end()) continue;
+                Layer L;
+                L.kind = LayerKind::Solid;
+                L.skip = true;
+                L.placeholder = true;
+                L.has_id = true;
+                L.id = pid;
+                std::string name;
+                fb_json_str(obj.get("name"), name);
+                L.label = "objects[" + std::to_string(i) + "]";
+                if (!name.empty()) {
+                    std::string shortname = name;
+                    if (shortname.size() > 40) shortname.resize(40);
+                    L.label += " (" + shortname + ")";
+                }
+                bool visible = true;
+                if (obj.get("visible")) fb_json_bool(obj.get("visible"), visible);
+                L.visible_default = visible;
+                double alpha = 1.0;
+                if (obj.get("alpha")) {
+                    double a = 1.0;
+                    if (fb_json_num(obj.get("alpha"), a)) alpha = a;
+                }
+                L.alpha = std::clamp(alpha, 0.0, 1.0);
+                double color[3] = {1, 1, 1};
+                fb_parse_color(obj.get("color"), color);
+                for (int k = 0; k < 3; k++) color[k] = std::clamp(color[k], 0.0, 1.0);
+                L.cr = color[0];
+                L.cg = color[1];
+                L.cb = color[2];
+                double brightness = 1.0;
+                if (obj.get("brightness")) {
+                    double b = 1.0;
+                    if (fb_json_num(obj.get("brightness"), b)) brightness = b;
+                }
+                L.brightness = brightness;
+                double origin[3] = {0, 0, 0}, scale[3] = {1, 1, 1}, angles[3] = {0, 0, 0};
+                double t[3];
+                if (obj.get("origin")) {
+                    for (int k = 0; k < 3; k++) t[k] = 0;
+                    int n = fb_json_vec(obj.get("origin"), t, 3);
+                    if (n > 0)
+                        for (int k = 0; k < 3 && k < n; k++) origin[k] = t[k];
+                }
+                if (obj.get("scale")) {
+                    for (int k = 0; k < 3; k++) t[k] = 1;
+                    int n = fb_json_vec(obj.get("scale"), t, 3);
+                    if (n > 0)
+                        for (int k = 0; k < 3 && k < n; k++) scale[k] = t[k];
+                }
+                if (obj.get("angles")) {
+                    for (int k = 0; k < 3; k++) t[k] = 0;
+                    int n = fb_json_vec(obj.get("angles"), t, 3);
+                    if (n > 0)
+                        for (int k = 0; k < 3 && k < n; k++) angles[k] = t[k];
+                }
+                L.lx = origin[0];
+                L.ly = origin[1];
+                L.sx = scale[0];
+                L.sy = scale[1];
+                L.angle = angles[2];
+                double parallax[2] = {0, 0};
+                if (const Json *pd = obj.get("parallaxDepth")) {
+                    double one = 0;
+                    if (fb_json_num(pd, one)) {
+                        parallax[0] = one;
+                        parallax[1] = one;
+                    } else {
+                        double pv[2] = {0, 0};
+                        int n = fb_json_vec(pd, pv, 2);
+                        if (n > 0) {
+                            parallax[0] = pv[0];
+                            if (n > 1) parallax[1] = pv[1];
+                        }
+                    }
+                    for (int k = 0; k < 2; k++)
+                        parallax[k] = std::isfinite(parallax[k])
+                                          ? std::clamp(parallax[k], -kMaxParallaxDepth, kMaxParallaxDepth)
+                                          : 0.0;
+                }
+                L.parallax_x = parallax[0];
+                L.parallax_y = parallax[1];
+                if (obj.get("parent")) {
+                    double pv = 0;
+                    if (fb_json_num(obj.get("parent"), pv) && pv >= -2147483648.0 && pv <= 2147483647.0) {
+                        L.has_parent = true;
+                        L.parent_id = (long long)std::llround(pv);
+                    }
+                }
+                double cs = std::cos(L.angle), sn = std::sin(L.angle);
+                L.local.a = cs * L.sx;
+                L.local.b = -sn * L.sy;
+                L.local.c = sn * L.sx;
+                L.local.d = cs * L.sy;
+                L.local.tx = L.lx;
+                L.local.ty = L.ly;
+                L.w = 0.0;
+                L.h = 0.0;
+                present_ids.insert(pid);
+                layers.push_back(std::move(L));
+            }
+        }
+    }
+
     /* id -> layer index (first wins) */
     std::map<long long, int> ids;
     for (int i = 0; i < (int)layers.size(); i++) {
@@ -18098,11 +18235,14 @@ static void fb_build_eval(FbScene &sc) {
             out.skip = true;
             continue;
         }
-        if (!out.skip && out.parent_idx >= 0 && (size_t)out.parent_idx < n && out.parent_idx != idx) {
+        /* M3.43: skipped-parent placeholders keep their own world computed and do not hide their
+         * children; non-placeholder skipped parents still propagate skip to children. */
+        if (out.parent_idx >= 0 && (size_t)out.parent_idx < n && out.parent_idx != idx &&
+            (!out.skip || out.placeholder)) {
             const Layer &par = sc.eval_layers[(size_t)out.parent_idx];
-            if (par.skip) {
+            if (par.skip && !par.placeholder) {
                 out.skip = true;
-                continue;
+                if (!out.placeholder) continue;
             }
             if (out.attach_bone >= 0 && par.kind == LayerKind::Puppet && par.puppet &&
                 (size_t)out.attach_bone < par.puppet->bones.size()) {
@@ -27901,6 +28041,57 @@ extern "C" int32_t fb_win_scene_selftest(void) {
                 return -454;
             }
         }
+        /* M3.43 skipped-parent transform placeholders. Fixture we-parentfix: 64x36 clear
+         * 0.1 0.2 0.3. id 100 "skipped-light" is an unsupported light object (origin 20,18,
+         * scale 2,1, angle pi/2) skipped by the parser; its placeholder world M=[[0,-1],[2,0]],
+         * t=(20,18) must still transform child id 1 (parent 100, origin 6,0, 4x4, color
+         * 1 0.5 0) to world centre (20,30) -> pixel (20,6) R255 G128 B0 (pixels x 18..21,
+         * y 2..9; local-only would be offscreen at scene (6,0)). Invisible id 101 (parent 100,
+         * origin 0,4) placeholder chains to grandchild id 3 (parent 101, origin 0,2, 2x2, color
+         * 0.5 0.5 1) at world centre (14,18) -> pixel (14,18) R128 G128 B255. Orphan id 2
+         * (parent 999 missing, origin 50,30, 4x4, color 0.2 1 0.4) keeps its local transform
+         * -> pixel (50,6) R51 G255 B102 and the "parent id 999 not found" diagnostic. Expected
+         * values from independent node oracle calc_parentfix.js. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-parentfix";
+            char diag[4096];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "parent id 100") != nullptr || strstr(diag, "parent id 101") != nullptr ||
+                    strstr(diag, "parent id 999 not found") == nullptr || fb_win_scene_is_animated(fx)) {
+                    fb_win_scene_close(fx);
+                    return -458;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                    return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                           std::abs(at(x, y, 0) - B) <= tol;
+                };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -459;
+                }
+                if (!near3(20, 6, 255, 128, 0, 7) || !near3(20, 2, 255, 128, 0, 7) ||
+                    !near3(18, 6, 255, 128, 0, 7) || !near3(14, 18, 128, 128, 255, 7) ||
+                    !near3(13, 17, 128, 128, 255, 7)) {
+                    fb_win_scene_close(fx);
+                    return -460;
+                }
+                if (!near3(17, 6, 26, 51, 77, 5) || !near3(20, 10, 26, 51, 77, 5) ||
+                    !near3(12, 18, 26, 51, 77, 5) || !near3(50, 6, 51, 255, 102, 7) ||
+                    !near3(2, 2, 26, 51, 77, 5)) {
+                    fb_win_scene_close(fx);
+                    return -461;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -458;
+            }
+        }
         return 0;
     }
     return 0;
@@ -35529,6 +35720,92 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                     fb_win_scene_gpu_release(re5);
                 }
                 fb_win_scene_close(re5);
+            }
+        }
+        /* M3.43: skipped-parent transform placeholder fixture (we-parentfix) GPU vs CPU at
+         * 256x144 (4x the 64x36 fixture). Pixel checks: parent-transformed child (80,24),
+         * (80,8), (72,24) R255 G128 B0; grandchild via invisible placeholder (56,72), (52,68)
+         * R128 G128 B255; orphan local transform (200,24) R51 G255 B102; clear background
+         * (68,24), (80,40), (48,72), (8,8) R26 G51 B77. */
+        if (result == 0) {
+            const char *pfdir = "tests/fixtures/we-parentfix";
+            FbScene *rpf = nullptr;
+            char pfdiag[4096];
+            pfdiag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)pfdir, strlen(pfdir), &rpf, pfdiag, sizeof(pfdiag)) != 0 ||
+                !rpf) {
+                result = -282;
+            } else {
+                if (strstr(pfdiag, "parent id 100") != nullptr || strstr(pfdiag, "parent id 101") != nullptr ||
+                    strstr(pfdiag, "parent id 999 not found") == nullptr) {
+                    result = -282;
+                } else if (fb_win_scene_gpu_prepare(rpf, dev, ctx, nullptr, 0) != 0) {
+                    result = -282;
+                } else {
+                    fb_win_scene_set_time(rpf, 0.0);
+                    if (fb_win_scene_gpu_draw(rpf, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -283;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mPf = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mPf);
+                        if (FAILED(hr) || !mPf.pData) {
+                            result = -283;
+                        } else {
+                            if (fb_win_scene_compose(rpf, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -283;
+                            } else {
+                                size_t badPf = 0;
+                                int mdPf = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mPf.pData), mPf.RowPitch,
+                                                    cpu.data(), W, H, &badPf, &mdPf)) {
+                                    fprintf(stderr,
+                                            "fb_win_scene_gpu_selftest: we-parentfix: %zu/%d pixels exceed "
+                                            "tolerance (max diff %d)\n",
+                                            badPf, W * H, mdPf);
+                                    result = -284;
+                                } else {
+                                    const uint8_t *g = reinterpret_cast<const uint8_t *>(mPf.pData);
+                                    const uint8_t *c = cpu.data();
+                                    auto gp = [&](int x, int y, int ch) {
+                                        return (int)g[(size_t)y * mPf.RowPitch + (size_t)x * 4 + ch];
+                                    };
+                                    auto cp = [&](int x, int y, int ch) { return (int)c[((size_t)y * W + x) * 4 + ch]; };
+                                    auto okp = [&](int x, int y, int R, int G, int B) {
+                                        return std::abs(gp(x, y, 0) - R) <= 7 && std::abs(gp(x, y, 1) - G) <= 7 &&
+                                               std::abs(gp(x, y, 2) - B) <= 7 && std::abs(cp(x, y, 2) - R) <= 7 &&
+                                               std::abs(cp(x, y, 1) - G) <= 7 && std::abs(cp(x, y, 0) - B) <= 7;
+                                    };
+                                    if (!okp(80, 24, 255, 128, 0) || !okp(80, 8, 255, 128, 0) ||
+                                        !okp(72, 24, 255, 128, 0) || !okp(56, 72, 128, 128, 255) ||
+                                        !okp(52, 68, 128, 128, 255) || !okp(200, 24, 51, 255, 102) ||
+                                        !okp(68, 24, 26, 51, 77) || !okp(80, 40, 26, 51, 77) ||
+                                        !okp(48, 72, 26, 51, 77) || !okp(8, 8, 26, 51, 77)) {
+                                        fprintf(stderr,
+                                                "gpu_selftest parentfix pixel: child=(%d,%d,%d) childtop=(%d,%d,%d) "
+                                                "childleft=(%d,%d,%d) grand=(%d,%d,%d) grand2=(%d,%d,%d) "
+                                                "orphan=(%d,%d,%d) bg1=(%d,%d,%d) bg2=(%d,%d,%d) "
+                                                "bg3=(%d,%d,%d) bg=(%d,%d,%d)\n",
+                                                gp(80, 24, 0), gp(80, 24, 1), gp(80, 24, 2),
+                                                gp(80, 8, 0), gp(80, 8, 1), gp(80, 8, 2),
+                                                gp(72, 24, 0), gp(72, 24, 1), gp(72, 24, 2),
+                                                gp(56, 72, 0), gp(56, 72, 1), gp(56, 72, 2),
+                                                gp(52, 68, 0), gp(52, 68, 1), gp(52, 68, 2),
+                                                gp(200, 24, 0), gp(200, 24, 1), gp(200, 24, 2),
+                                                gp(68, 24, 0), gp(68, 24, 1), gp(68, 24, 2),
+                                                gp(80, 40, 0), gp(80, 40, 1), gp(80, 40, 2),
+                                                gp(48, 72, 0), gp(48, 72, 1), gp(48, 72, 2),
+                                                gp(8, 8, 0), gp(8, 8, 1), gp(8, 8, 2));
+                                        result = -285;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(rpf);
+                fb_win_scene_close(rpf);
             }
         }
     } while (0);
