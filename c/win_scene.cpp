@@ -1538,7 +1538,7 @@ static bool fb_mdl_parse(const uint8_t *data, size_t size, const std::string &la
         }
         uint32_t kind = 0;
         if (!r.u32(kind)) return bad("truncated submesh kind");
-        if (kind != 0 && kind != 2) return bad("unknown submesh kind");
+        if (kind != 0 && kind != 1 && kind != 2 && kind != 4) return bad("unknown submesh kind");
         uint32_t channel_blend_count = 1;
         if (kind == 2) {
             if (!r.u32(channel_blend_count)) return bad("truncated channelmap submesh");
@@ -1911,11 +1911,14 @@ static bool fb_mdl_parse(const uint8_t *data, size_t size, const std::string &la
                     for (size_t vi = 0; vi < nvals; vi++)
                         if (!r.f32(clip.extra_tracks[ei][vi])) return bad("truncated extra track");
                 }
-                if (r.o + 30 <= sec_end) {
-                    bool allzero = true;
-                    for (int z = 0; z < 30; z++) if (data[r.o + (size_t)z] != 0) { allzero = false; break; }
-                    if (allzero) {
-                        for (int k = 0; k < 30; k++) {
+                /* Trailing zero padding between clips varies in size (5/6/30 observed); consume a
+                 * run of zeros up to 30 bytes when at least 5 are present so the next clip aligns. */
+                if (r.o + 5 <= sec_end) {
+                    int zrun = 0;
+                    while (zrun < 30 && r.o + (size_t)zrun < sec_end && data[r.o + (size_t)zrun] == 0)
+                        zrun++;
+                    if (zrun >= 5) {
+                        for (int k = 0; k < zrun; k++) {
                             uint8_t tb = 0;
                             if (!r.u8(tb)) return bad("truncated animation trailer");
                         }
@@ -3396,6 +3399,8 @@ struct ParticleChild {
     double scale[3] = {1.0, 1.0, 1.0};
     double angles[3] = {0.0, 0.0, 0.0};
     double probability = 1.0; /* M3.51 let out by chance */
+    int flags = 0;            /* child system flags (ignored bits) */
+    int cp_start = 0;         /* control point start index into the parent */
     std::shared_ptr<ParticleSystem> sys;
 };
 struct ParticleSystem {
@@ -16210,8 +16215,12 @@ static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const s
             else return refuse("child particle system type '" + ctype + "' unsupported");
             double cprob = fb_pj_num(&cj, "probability", 1.0);
             if (!std::isfinite(cprob) || cprob < 0.0) return refuse("bad child particle system probability");
-            if (fb_pj_num(&cj, "flags", 0.0) != 0.0 || fb_pj_num(&cj, "controlpointstartindex", 0.0) != 0.0)
-                return refuse("child particle system flags/control points unsupported");
+            double cflags = fb_pj_num(&cj, "flags", 0.0);
+            if (!std::isfinite(cflags) || cflags < 0.0 || cflags != std::floor(cflags) || cflags > 4294967295.0)
+                return refuse("bad child particle system flags");
+            double cpstart = fb_pj_num(&cj, "controlpointstartindex", 0.0);
+            if (!std::isfinite(cpstart) || cpstart < 0.0 || cpstart != std::floor(cpstart) || cpstart > 7.0)
+                return refuse("bad child particle system control point start index");
             std::string cfile;
             if (!cj.get("name") || !fb_json_str(cj.get("name"), cfile) || cfile.empty())
                 return refuse("child particle system without a file");
@@ -16219,6 +16228,8 @@ static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const s
             ParticleChild pc;
             pc.tie = tie;
             pc.probability = cprob;
+            pc.flags = (int)cflags;
+            pc.cp_start = (int)cpstart;
             fb_pj_vec(&cj, "origin", pc.origin, 3, d_zero);
             fb_pj_vec(&cj, "scale", pc.scale, 3, d_one);
             fb_pj_vec(&cj, "angles", pc.angles, 3, d_zero);
@@ -16254,7 +16265,22 @@ static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const s
             ps->controls[(size_t)(int)idv] = c;
         }
     }
-    if (const Json *rd = root.get("renderer"); rd && rd->type == Json::Arr && !rd->a.empty()) {
+    /* M3.57: apply child control-point start indices now that the parent controls are parsed. */
+     for (ParticleChild &cc : ps->children) {
+         if (!cc.sys || cc.cp_start <= 0) continue;
+         for (int i = 0; i < 8; i++) {
+             int src = cc.cp_start + i;
+             if (src < 8) cc.sys->controls[i] = ps->controls[src];
+             else cc.sys->controls[i] = ParticleControl();
+         }
+         for (ParticleOp &op : cc.sys->ops) {
+             if (op.kind == ParticleOp::ControlPointAttract)
+                 op.control = std::clamp(op.control + cc.cp_start, 0, 7);
+             else if (op.kind == ParticleOp::Vortex)
+                 op.vtx_control = std::clamp(op.vtx_control + cc.cp_start, 0, 7);
+         }
+     }
+     if (const Json *rd = root.get("renderer"); rd && rd->type == Json::Arr && !rd->a.empty()) {
         if (rd->a.size() != 1) return refuse("only one particle renderer is supported");
         const Json &r = rd->a[0];
         std::string nm, ori;

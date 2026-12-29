@@ -1,0 +1,22 @@
+{
+  "material": "materials/pchildflags.json",
+  "maxcount": 8,
+  "starttime": 0.0,
+  "flags": 0,
+  "emitter": [
+    { "name": "boxrandom", "rate": 0, "instantaneous": 4, "origin": "32 18 0", "distancemin": "0 0 0", "distancemax": "0.1 0.1 0", "directions": "1 1 0" }
+  ],
+  "initializer": [
+    { "name": "lifetimerandom", "min": 5.0, "max": 5.0 },
+    { "name": "sizerandom", "min": 4.0, "max": 4.0 },
+    { "name": "colorrandom", "min": "255 255 255", "max": "255 255 255" },
+    { "name": "rotationrandom", "min": "0 0 0", "max": "0 0 0" },
+    { "name": "velocityrandom", "min": "0 0 0", "max": "0 0 0" }
+  ],
+  "operator": [ { "name": "movement", "gravity": "0 0 0", "drag": 0.0 } ],
+  "renderer": [ { "id": 1, "name": "sprite" } ],
+  "children": [
+    { "name": "particles/child_turned.json", "type": "eventfollow", "origin": "0 0 0", "scale": "2 2 1", "angles": "0 0 0.785398", "probability": 1.0, "flags": 0, "controlpointstartindex": 2 },
+    { "name": "particles/child_chance.json", "type": "eventspawn", "origin": "0 0 0", "probability": 0.5 }
+  ]
+}

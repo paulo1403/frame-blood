@@ -1,0 +1,1 @@
+{ "passes": [ { "blending": "translucent", "shader": "genericparticle", "textures": ["materials/pchildflags.tex"], "combos": {}, "constantshadervalues": { "ui_editor_properties_overbright": 1.0 } } ] }
