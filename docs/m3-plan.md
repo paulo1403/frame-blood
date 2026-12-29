@@ -703,6 +703,17 @@ deferred (`docs/linux-status.md`).
 - **M3.55 binary MDLV 3D model layers (0.117.0)**: corpus `model ... skipped (model JSON invalid)` ~25 (binary MDLV model files: versions 0004/0013/0014/0016/0017/0019/0021/0023, 3D positions/normals/uvs, submeshes, MDLS skeletons, material/texture refs). `fb_load_model3d` now detects the `MDLV` magic and parses into `Model3D` (positions, uvs, normals when available else flat; per-part texture from material JSON; default color/light/ambient; static rest-pose skinning). Unsupported submesh kinds/variants skip cleanly with `MDLV: ...`. Fixture `we-mdlvmodel`, CPU `-506`..`-509`, GPU `-330`..`-333`. Corpus diagnostic drops to 0.
 - **M3.56 effects on puppet layers (0.118.0)**: corpus diagnostic `only tint/opacity/brightness effects apply to puppet layers; other effects ignored` (38 objects). CPU raster_puppet now applies the per-texel xf/post color stages with interpolated texture UV (Pulse + ColorKey added to the allowed set); spatial effects remain unsupported and keep a narrower diagnostic. GPU path passes xf/post per triangle. Fixture `we-puppeteff`, CPU `-510`..`-513`, GPU `-334`..`-337`. Corpus 309/309 open+compose.
 - **M3.57 puppet .mdl leftover variants + child particle flags (0.119.0)**: corpus `puppet .mdl skipped (invalid animation clip)` 3 -> 2 and `(unknown submesh kind)` 2 -> 0; `particle layer skipped (child particle system flags/control points unsupported)` 2 -> 0. Parser consumes variable-length zero padding (5/6/30 bytes) between MDLA clips and accepts submesh kind 4 as a renderable triangle mesh; child systems accept `flags`/`controlpointstartindex` (control points remapped into the parent, operator control IDs shifted). Fixtures `we-mdlleft`, `we-pchildflags`. Corpus 309/309 open+compose, 0 fail, 65 unsupported-effect scenes.
+- **Segunda fase (0.119.0)**: M3.49 parser JSON tolerante; M3.50 emisores `duration`/`flags` e
+  inicializadores `mapsequence*`; M3.51 hijos de partículas (`scale`/`angles`, `probability`)
+  y `orientation`; M3.52 tope de texturas 100M px, MP4 embebidos a no soportado, `sound` en
+  silencio; M3.53 partículas `REFRACT` (fondo en CPU, `ps_refract` + `rt_snap` en GPU);
+  M3.54 variantes `.mdl` (v16 `vflags`, v13 `MDLS` sin cola); M3.55 modelos binarios `MDLV`
+  a `Model3D` (pose de reposo); M3.56 Pulse/ColorKey sobre puppets; M3.57 restos `.mdl` y
+  flags de hijos de partículas. Corpus: 309/309 abren+componen, 0 fallos; 65 escenas con
+  efectos no soportados (todos shaders GLSL de Workshop, track separado). Restos no-efecto:
+  shader aproximado 281, efectos espaciales en puppet 36, animaciones Z ignoradas 21,
+  texturas MP4 embebidas 17, objetos sin payload 8, solidos sin tamaño 4 (grupos),
+  clips de animación corruptos 2.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);
