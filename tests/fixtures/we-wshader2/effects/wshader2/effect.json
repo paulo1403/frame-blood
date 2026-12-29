@@ -1,0 +1,1 @@
+{ "name": "wshader2", "passes": [ { "material": "materials/wshader2/effect.json" } ] }
