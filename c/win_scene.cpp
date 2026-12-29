@@ -18489,7 +18489,8 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                         ef.kind != EffectKind::Colorize && ef.kind != EffectKind::Invert &&
                         ef.kind != EffectKind::Vibrance && ef.kind != EffectKind::Levels &&
                         ef.kind != EffectKind::Sepia && ef.kind != EffectKind::Temperature &&
-                        ef.kind != EffectKind::Posterize && ef.kind != EffectKind::Threshold) {
+                        ef.kind != EffectKind::Posterize && ef.kind != EffectKind::Threshold &&
+                        ef.kind != EffectKind::Pulse && ef.kind != EffectKind::ColorKey) {
                         diag.add("%s: only tint/opacity/brightness effects apply to puppet layers; other effects ignored",
                                  label.c_str());
                         break;
@@ -23230,7 +23231,7 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                         if (sa <= 0.0) continue;
                         double outa = sa * la_eff;
                         double fr = sr * cr * la_eff, fg = sg * cg * la_eff, fb = sb * cb * la_eff;
-                        fb_xf_premul(look.xf, look.post, fr, fg, fb, outa);
+                        fb_xf_premul(look.xf, look.post, fr, fg, fb, outa, u, v);
                         float *dst = row + (size_t)x * 4;
                         const float invf = (float)(1.0 - outa);
                         dst[0] = (float)(fr + dst[0] * invf);
@@ -29864,6 +29865,49 @@ extern "C" int32_t fb_win_scene_selftest(void) {
             if (!near3(2, 2, 26, 51, 77, 4)) {
                 fb_win_scene_close(fx);
                 return -509;
+            }
+            fb_win_scene_close(fx);
+        }
+
+        /* M3.56 effects on puppet layer (tint). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-puppeteff";
+            char diag[4096];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) != 0 || !fx) {
+                return -510;
+            }
+            if (strstr(diag, "only tint/opacity/brightness effects apply to puppet layers") != nullptr) {
+                fb_win_scene_close(fx);
+                return -510;
+            }
+            const int W = 64, H = 36;
+            std::vector<uint8_t> img((size_t)W * H * 4);
+            fb_win_scene_set_time(fx, 0.0);
+            if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                fb_win_scene_close(fx);
+                return -511;
+            }
+            auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+            /* left half red * 0.5 tint -> dark red */
+            if (!(at(29, 18, 2) > 90 && at(29, 18, 2) < 170 && at(29, 18, 1) < 40 && at(29, 18, 0) < 40)) {
+                fb_win_scene_close(fx);
+                return -512;
+            }
+            /* right half green * 0.5 tint -> dark green */
+            if (!(at(38, 16, 1) > 90 && at(38, 16, 1) < 170 && at(38, 16, 2) < 40 && at(38, 16, 0) < 40)) {
+                fb_win_scene_close(fx);
+                return -512;
+            }
+            /* background clear color */
+            auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                       std::abs(at(x, y, 0) - B) <= tol;
+            };
+            if (!near3(2, 2, 26, 51, 77, 4)) {
+                fb_win_scene_close(fx);
+                return -513;
             }
             fb_win_scene_close(fx);
         }
@@ -38921,6 +38965,66 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(tls);
                 fb_win_scene_close(tls);
+            }
+        }
+
+        /* M3.56 puppet effect GPU vs CPU at 256x144. */
+        if (result == 0) {
+            const char *tdir = "tests/fixtures/we-puppeteff";
+            FbScene *tls = nullptr;
+            char tdiag[4096];
+            tdiag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)tdir, strlen(tdir), &tls, tdiag, sizeof(tdiag)) != 0 || !tls) {
+                result = -334;
+            } else {
+                if (strstr(tdiag, "only tint/opacity/brightness effects apply to puppet layers") != nullptr) {
+                    fb_win_scene_close(tls);
+                    result = -334;
+                } else if (fb_win_scene_gpu_prepare(tls, dev, ctx, nullptr, 0) != 0) {
+                    result = -334;
+                } else {
+                    const int W = 256, H = 144;
+                    std::vector<uint8_t> cpu((size_t)W * H * 4);
+                    if (fb_win_scene_compose(tls, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                        fb_win_scene_gpu_release(tls);
+                        fb_win_scene_close(tls);
+                        result = -335;
+                    } else if (fb_win_scene_gpu_draw(tls, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        fb_win_scene_gpu_release(tls);
+                        fb_win_scene_close(tls);
+                        result = -335;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mt = {};
+                        HRESULT hr2 = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mt);
+                        if (FAILED(hr2) || !mt.pData) {
+                            ctx->Unmap(staging, 0);
+                            fb_win_scene_gpu_release(tls);
+                            fb_win_scene_close(tls);
+                            result = -335;
+                        } else {
+                            size_t badT = 0;
+                            int mdT = 0;
+                            if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mt.pData), mt.RowPitch,
+                                                cpu.data(), W, H, &badT, &mdT)) {
+                                ctx->Unmap(staging, 0);
+                                fb_win_scene_gpu_release(tls);
+                                fb_win_scene_close(tls);
+                                result = -336;
+                            } else {
+                                const uint8_t *g = reinterpret_cast<const uint8_t *>(mt.pData);
+                                auto gp = [&](int x, int y, int ch) {
+                                    return (int)g[(size_t)y * mt.RowPitch + (size_t)x * 4 + ch];
+                                };
+                                ctx->Unmap(staging, 0);
+                                /* left half dark red after tint */
+                                if (gp(116, 72, 0) < 90 || gp(116, 72, 0) > 170 || gp(116, 72, 1) > 40 || gp(116, 72, 2) > 40) result = -337;
+                            }
+                        }
+                    }
+                    fb_win_scene_gpu_release(tls);
+                    fb_win_scene_close(tls);
+                }
             }
         }
 
