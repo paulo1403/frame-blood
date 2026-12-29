@@ -9422,8 +9422,372 @@ static bool fb_m3_load_obj(const Vfs &vfs, const std::string &mesh_rel, const st
     return true;
 }
 
+static bool fb_load_model3d_binary(const Vfs &vfs, const std::vector<uint8_t> &bytes, const std::string &mpath,
+                                  TexCache &cache, std::shared_ptr<Model3D> &out, std::string &err) {
+    auto bad = [&](const char *why) {
+        err = std::string("MDLV: ") + why;
+        return false;
+    };
+    if (bytes.size() < 9 + 12) return bad("file too small");
+    MdlCursor r;
+    r.p = bytes.data();
+    r.n = bytes.size();
+    char magic[10];
+    if (!r.magic9(magic) || std::memcmp(magic, "MDLV", 4) != 0) return bad("missing MDLV header");
+    int ver = 0;
+    for (int i = 4; i < 8; i++) {
+        if (magic[i] < '0' || magic[i] > '9') return bad("bad MDLV version");
+        ver = ver * 10 + (magic[i] - '0');
+    }
+    uint32_t model_flags = 0, material_count = 0, submesh_count = 0;
+    if (!r.u32(model_flags) || !r.u32(material_count) || !r.u32(submesh_count)) return bad("truncated header");
+    if (submesh_count == 0 || submesh_count > 64) return bad("bad submesh count");
+    const uint32_t kKnownFlags = 0x00000001u | 0x00000002u | 0x00000004u | 0x00800000u | 0x01000000u | 0x00000008u |
+                                 0x00000020u;
+
+    struct SubInfo {
+        int kind = 0;
+        std::string material;
+        uint32_t vflags = 0;
+        size_t vstart = 0, stride = 0, vcount = 0;
+        size_t istart = 0, icount = 0;
+    };
+    std::vector<SubInfo> subs;
+    for (uint32_t si = 0; si < submesh_count; si++) {
+        const uint32_t mc = std::max<uint32_t>(material_count, 1u);
+        SubInfo s;
+        for (uint32_t mi = 0; mi < mc; mi++) {
+            std::string mp;
+            if (!r.cstr(mp)) return bad("truncated material path");
+            if (mi == 0) s.material = mp;
+        }
+        uint32_t kind = 0;
+        if (!r.u32(kind)) return bad("truncated submesh kind");
+        if (kind != 0 && kind != 1 && kind != 2) return bad("unknown submesh kind");
+        s.kind = (int)kind;
+        uint32_t channel_blend_count = 1;
+        if (kind == 2) {
+            if (!r.u32(channel_blend_count)) return bad("truncated channelmap submesh");
+        }
+        uint32_t vflags = model_flags;
+        if (ver >= 17) {
+            for (int k = 0; k < 6; k++) {
+                float f = 0;
+                if (!r.f32(f)) return bad("truncated submesh bounds");
+            }
+            if (!r.u32(vflags)) return bad("truncated vertex flags");
+        } else if (ver >= 16) {
+            if (!r.u32(vflags)) return bad("truncated vertex flags");
+        }
+        if (vflags & ~kKnownFlags) {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "unsupported vertex flags 0x%08x", vflags);
+            return bad(buf);
+        }
+        s.vflags = vflags;
+        uint32_t vbl = 0, ibl = 0;
+        if (!r.u32(vbl)) return bad("truncated vertex byte length");
+        size_t stride = 0;
+        if (vflags & 0x1u) stride += 12;
+        if (vflags & 0x2u) stride += 12;
+        if (vflags & 0x4u) stride += 16;
+        if (vflags & 0x800000u) stride += 16;
+        if (vflags & 0x1000000u) stride += 16;
+        if (vflags & 0x8u) stride += 8;
+        if (vflags & 0x20u) stride += 16;
+        if (stride == 0 || (vbl % stride) != 0) return bad("bad vertex buffer size");
+        const size_t vcount = vbl / stride;
+        if (vcount == 0 || vcount > 200000) return bad("too many or no vertices");
+        if (!r.need(vbl)) return bad("truncated vertex data");
+        s.vstart = r.o;
+        s.stride = stride;
+        s.vcount = vcount;
+        r.o += vbl;
+        if (!r.u32(ibl)) return bad("truncated index byte length");
+        if ((ibl % 2) != 0 || ((ibl / 2) % 3) != 0) return bad("bad index buffer size");
+        const size_t icount = ibl / 2;
+        if (icount == 0 || icount > 600000) return bad("too many or no indices");
+        if (!r.need(ibl)) return bad("truncated index data");
+        s.istart = r.o;
+        s.icount = icount;
+        r.o += ibl;
+        if (ver >= 23) {
+            uint32_t pad = 0;
+            if (!r.u32(pad)) return bad("truncated MDLV trailer");
+            uint16_t pad2 = 0;
+            if (!r.u16(pad2)) return bad("truncated MDLV trailer");
+        }
+        if (kind == 0 || kind == 1) subs.push_back(s);
+    }
+    if (subs.empty()) return bad("no renderable submesh");
+
+    /* Optional MDLS skeleton section. */
+    const size_t after_mesh = r.o;
+    int bone_count = 0;
+    std::vector<Mat4> skin;
+    bool has_skeleton = false;
+    if (r.need(9)) {
+        char sm[10];
+        r.magic9(sm);
+        if (std::memcmp(sm, "MDLS", 4) == 0) {
+            uint32_t sec_end = 0, bc = 0;
+            if (!r.u32(sec_end) || !r.u32(bc)) return bad("truncated skeleton header");
+            if (bc == 0 || bc > 256 || sec_end > bytes.size() || sec_end < r.o) return bad("invalid skeleton header");
+            bone_count = (int)bc;
+            std::vector<int> parent(bc, -1);
+            std::vector<Mat4> bind_local(bc), pose_local(bc);
+            std::vector<MdlBone> bones(bc);
+            for (uint32_t bi = 0; bi < bc; bi++) {
+                std::string bname, constraints;
+                uint32_t flags = 0, mbytes = 0;
+                int32_t par = -1;
+                if (!r.cstr(bname) || !r.u32(flags) || !r.i32(par) || !r.u32(mbytes)) return bad("truncated bone");
+                if (mbytes != 64) return bad("bone matrix is not 4x4");
+                for (int k = 0; k < 16; k++)
+                    if (!r.fd(bind_local[bi].m[k])) return bad("truncated bone matrix");
+                if (!r.cstr(constraints)) return bad("truncated bone constraints");
+                if (par < -1 || par >= (int32_t)bc || par == (int32_t)bi) return bad("bad bone parent");
+                parent[bi] = par;
+                bones[bi].name = bname;
+                bones[bi].parent = par;
+                bones[bi].bind_local = bind_local[bi];
+            }
+            uint8_t f0 = 0, f1 = 0, has_default = 0;
+            if (r.o + 3 <= sec_end) {
+                if (!r.u8(f0) || !r.u8(f1) || !r.u8(has_default)) return bad("truncated skeleton tail");
+            }
+            for (uint32_t bi = 0; bi < bc; bi++) pose_local[bi] = bind_local[bi];
+            if (has_default) {
+                for (uint32_t bi = 0; bi < bc; bi++)
+                    for (int k = 0; k < 16; k++)
+                        if (!r.fd(pose_local[bi].m[k])) return bad("truncated default pose");
+            }
+            if (r.o > sec_end) return bad("skeleton overruns section");
+            r.o = sec_end;
+
+            /* resolve bind/pose worlds and skin matrices */
+            std::vector<Mat4> bind_world(bc), pose_world(bc);
+            skin.assign(bc, Mat4());
+            std::vector<char> done_b(bc, 0), done_p(bc, 0);
+            auto resolve = [&](auto &&self, int i, const std::vector<Mat4> &loc, std::vector<Mat4> &world,
+                              std::vector<char> &done, int depth) -> bool {
+                if (i < 0) return false;
+                if (done[(size_t)i]) return true;
+                if (depth > 128) return false;
+                const int p = parent[(size_t)i];
+                if (p < 0) world[(size_t)i] = loc[(size_t)i];
+                else {
+                    if (!self(self, p, loc, world, done, depth + 1)) return false;
+                    world[(size_t)i] = fb_m4_mul(world[(size_t)p], loc[(size_t)i]);
+                }
+                done[(size_t)i] = 1;
+                return true;
+            };
+            for (uint32_t bi = 0; bi < bc; bi++) {
+                if (!resolve(resolve, (int)bi, bind_local, bind_world, done_b, 0) ||
+                    !resolve(resolve, (int)bi, pose_local, pose_world, done_p, 0))
+                    return bad("invalid bone hierarchy");
+                Mat4 invb;
+                if (!fb_m4_inv(bind_world[bi], invb)) return bad("singular bind matrix");
+                skin[bi] = fb_m4_mul(pose_world[bi], invb);
+            }
+            has_skeleton = true;
+        } else {
+            r.o = after_mesh;
+        }
+    }
+
+    /* Build Model3D */
+    auto m3 = std::make_shared<Model3D>();
+    std::string dir;
+    const size_t sl = mpath.find_last_of('/');
+    if (sl != std::string::npos) dir = mpath.substr(0, sl + 1);
+
+    for (const SubInfo &sub : subs) {
+        const uint8_t *vb = bytes.data() + sub.vstart;
+        struct Vtx { float x, y, z, nx, ny, nz, u, v; int bone[4]; float weight[4]; bool skinned; };
+        std::vector<Vtx> verts(sub.vcount);
+        for (size_t vi = 0; vi < sub.vcount; vi++) {
+            const uint8_t *vp = vb + vi * sub.stride;
+            size_t vo = 0;
+            auto rf = [&]() {
+                float f = 0;
+                std::memcpy(&f, vp + vo, 4);
+                vo += 4;
+                return f;
+            };
+            auto ru = [&]() {
+                uint32_t u = 0;
+                std::memcpy(&u, vp + vo, 4);
+                vo += 4;
+                return u;
+            };
+            Vtx &v = verts[vi];
+            v.x = rf(); v.y = rf(); v.z = rf(); vo = 12;
+            v.nx = v.ny = v.nz = 0.0f;
+            if (sub.vflags & 0x2u) {
+                v.nx = rf(); v.ny = rf(); v.nz = rf();
+            } else {
+                if (sub.vflags & 0x4u) vo += 0; /* handled below */
+            }
+            if (sub.vflags & 0x4u) vo += 16;
+            bool has_bones = false;
+            if (sub.vflags & 0x800000u) {
+                for (int k = 0; k < 4; k++) v.bone[k] = (int)ru();
+                has_bones = true;
+            } else {
+                for (int k = 0; k < 4; k++) v.bone[k] = 0;
+            }
+            if (sub.vflags & 0x1000000u) {
+                for (int k = 0; k < 4; k++) v.weight[k] = rf();
+                v.skinned = true;
+            } else {
+                for (int k = 0; k < 4; k++) v.weight[k] = 0.0f;
+                if (has_bones) v.skinned = true;
+                else v.skinned = false;
+            }
+            if (sub.vflags & 0x8u) {
+                v.u = rf(); v.v = rf();
+            } else {
+                v.u = v.v = 0.0f;
+            }
+            if (sub.vflags & 0x20u) {
+                const float u4 = rf(), v4 = rf();
+                (void)rf(); (void)rf();
+                if (!(sub.vflags & 0x8u)) { v.u = u4; v.v = v4; }
+            }
+            if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z) ||
+                !std::isfinite(v.u) || !std::isfinite(v.v))
+                return bad("non-finite vertex");
+            // normal finite check if present
+            if (sub.vflags & 0x2u) {
+                if (!std::isfinite(v.nx) || !std::isfinite(v.ny) || !std::isfinite(v.nz))
+                    return bad("non-finite normal");
+            }
+            /* ensure vo aligns with stride? stride accounts for flags; if we skipped tangent/normal correctly.
+               The above vo tracking may be off for normal when flag absent; but stride-based indexing uses vp+vo
+               per field with conditionals. We used rf() which advances vo, plus explicit vo=12 for position.
+               For normal present, rf advanced 12. For absent, we didn't advance normal, but vo still 12; then
+               tangent skip adds 16 if flag. Good. For blend indices absent, no advance. Good. */
+        }
+        /* Wait: vo tracking for normal absent + tangent present: we set vo=12 then if tangent flag vo+=16.
+           But if normal absent, vo should skip 0 for normal then tangent. Good. If normal present, rf advanced vo to 24 then tangent +=16. Good. */
+
+        /* apply skinning */
+        if (has_skeleton) {
+            for (Vtx &v : verts) {
+                if (!v.skinned) continue;
+                double wsum = 0.0;
+                for (int k = 0; k < 4; k++) wsum += (double)v.weight[k];
+                /* rigid with no weights: keep rest position (skip) */
+                if (!(wsum > 1e-9)) continue;
+                double sx = 0.0, sy = 0.0, sz = 0.0, sw = 0.0;
+                double snx = 0.0, sny = 0.0, snz = 0.0;
+                for (int k = 0; k < 4; k++) {
+                    const double wk = (double)v.weight[k];
+                    if (wk == 0.0) continue;
+                    const int bi = v.bone[k];
+                    if (bi < 0 || (uint32_t)bi >= (uint32_t)bone_count) return bad("blend index out of range");
+                    const Mat4 &M = skin[(size_t)bi];
+                    sx += wk * (M.m[0] * (double)v.x + M.m[4] * (double)v.y + M.m[8] * (double)v.z + M.m[12]);
+                    sy += wk * (M.m[1] * (double)v.x + M.m[5] * (double)v.y + M.m[9] * (double)v.z + M.m[13]);
+                    sz += wk * (M.m[2] * (double)v.x + M.m[6] * (double)v.y + M.m[10] * (double)v.z + M.m[14]);
+                    /* normal */
+                    snx += wk * (M.m[0] * (double)v.nx + M.m[4] * (double)v.ny + M.m[8] * (double)v.nz);
+                    sny += wk * (M.m[1] * (double)v.nx + M.m[5] * (double)v.ny + M.m[9] * (double)v.nz);
+                    snz += wk * (M.m[2] * (double)v.nx + M.m[6] * (double)v.ny + M.m[10] * (double)v.nz);
+                    sw += wk;
+                }
+                v.x = (float)(sx / sw);
+                v.y = (float)(sy / sw);
+                v.z = (float)(sz / sw);
+                const double nlen = std::sqrt(snx * snx + sny * sny + snz * snz);
+                if (nlen > 1e-9) {
+                    v.nx = (float)(snx / nlen);
+                    v.ny = (float)(sny / nlen);
+                    v.nz = (float)(snz / nlen);
+                }
+                if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) return bad("non-finite skinned vertex");
+            }
+        }
+
+        /* read indices */
+        std::vector<uint32_t> idxs(sub.icount);
+        for (size_t ii = 0; ii < sub.icount; ii++) {
+            uint16_t id = (uint16_t)(bytes.data()[sub.istart + ii * 2] | (bytes.data()[sub.istart + ii * 2 + 1] << 8));
+            if ((size_t)id >= sub.vcount) return bad("index out of range");
+            idxs[ii] = id;
+        }
+
+        /* resolve texture */
+        Model3D::Part part;
+        std::string mt = sub.material;
+        std::vector<uint8_t> mb;
+        std::string mrerr;
+        std::string mat_path = mt;
+        if (!mt.empty()) {
+            if (!fb_vfs_read(vfs, mt, mb, mrerr)) {
+                std::string m2 = mt + ".json";
+                if (fb_vfs_read(vfs, m2, mb, mrerr)) { mt = m2; mat_path = mt; }
+                else mt.clear();
+            }
+        }
+        if (!mt.empty()) {
+            Json mj;
+            std::string mjerr;
+            if (fb_parse_json(mb.data(), mb.size(), mj, mjerr) && mj.type == Json::Obj) {
+                std::string tex_rel;
+                const Json *passes = mj.get("passes");
+                if (passes && passes->type == Json::Arr && !passes->a.empty() && passes->a[0].type == Json::Obj) {
+                    const Json *textures = passes->a[0].get("textures");
+                    if (textures && textures->type == Json::Arr && !textures->a.empty()) {
+                        const Json *t0 = fb_dyn_value(&textures->a[0]);
+                        if (t0 && t0->type == Json::Str) tex_rel = t0->s;
+                    }
+                }
+                if (!tex_rel.empty()) {
+                    std::string terr;
+                    part.tex = fb_load_texture(cache, tex_rel, mat_path.empty() ? mpath : mat_path, terr);
+                }
+            }
+        }
+
+        const bool has_n = (sub.vflags & 0x2u) != 0;
+        for (size_t ii = 0; ii + 2 < sub.icount; ii += 3) {
+            Model3D::Tri t;
+            for (int k = 0; k < 3; k++) {
+                const Vtx &v = verts[idxs[ii + (size_t)k]];
+                t.pos[k][0] = (double)v.x;
+                t.pos[k][1] = (double)v.y;
+                t.pos[k][2] = (double)v.z;
+                t.uv[k][0] = (double)v.u;
+                t.uv[k][1] = (double)v.v;
+                if (has_n) {
+                    t.nrm[k][0] = (double)v.nx;
+                    t.nrm[k][1] = (double)v.ny;
+                    t.nrm[k][2] = (double)v.nz;
+                } else {
+                    t.nrm[k][0] = 0.0; t.nrm[k][1] = 0.0; t.nrm[k][2] = 0.0;
+                }
+            }
+            t.has_n = has_n;
+            part.tris.push_back(t);
+        }
+        if (part.tris.empty()) continue;
+        m3->parts.push_back(std::move(part));
+    }
+
+    if (m3->parts.empty()) return bad("no renderable submesh");
+    out = std::move(m3);
+    return true;
+}
+
+
 static bool fb_load_model3d(const Vfs &vfs, const std::vector<uint8_t> &bytes, const std::string &mpath,
                             TexCache &cache, std::shared_ptr<Model3D> &out, std::string &err) {
+    if (bytes.size() >= 4 && std::memcmp(bytes.data(), "MDLV", 4) == 0) {
+        return fb_load_model3d_binary(vfs, bytes, mpath, cache, out, err);
+    }
     Json j;
     std::string jerr;
     if (!fb_parse_json(bytes.data(), bytes.size(), j, jerr)) {
@@ -29466,6 +29830,44 @@ extern "C" int32_t fb_win_scene_selftest(void) {
             fb_win_scene_close(fx);
         }
 
+        /* M3.55 binary MDLV 3D model layer. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-mdlvmodel";
+            char diag[4096];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) != 0 || !fx) {
+                return -506;
+            }
+            if (strstr(diag, "model JSON invalid") != nullptr || strstr(diag, "MDLV: ") != nullptr) {
+                fb_win_scene_close(fx);
+                return -507;
+            }
+            const int W = 64, H = 36;
+            std::vector<uint8_t> img((size_t)W * H * 4);
+            auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+            auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                       std::abs(at(x, y, 0) - B) <= tol;
+            };
+            fb_win_scene_set_time(fx, 0.0);
+            if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                fb_win_scene_close(fx);
+                return -508;
+            }
+            /* center of the red textured quad should be red */
+            if (!(at(32, 18, 2) > 150 && at(32, 18, 1) < 40 && at(32, 18, 0) < 40)) {
+                fb_win_scene_close(fx);
+                return -509;
+            }
+            /* background clear color */
+            if (!near3(2, 2, 26, 51, 77, 4)) {
+                fb_win_scene_close(fx);
+                return -509;
+            }
+            fb_win_scene_close(fx);
+        }
+
         return 0;
     }
     return 0;
@@ -38460,6 +38862,58 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                                     ctx->Unmap(staging, 0);
                                     if (!close_to(gp(128, 72, 0), 255, 8) || !close_to(gp(128, 72, 1), 0, 8) ||
                                         !close_to(gp(128, 72, 2), 0, 8)) result = -329;
+                                }
+                            }
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(tls);
+                fb_win_scene_close(tls);
+            }
+        }
+
+        /* M3.55 binary MDLV 3D model layer GPU vs CPU at 256x144. */
+        if (result == 0) {
+            const char *tdir = "tests/fixtures/we-mdlvmodel";
+            FbScene *tls = nullptr;
+            char tdiag[4096];
+            tdiag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)tdir, strlen(tdir), &tls, tdiag, sizeof(tdiag)) != 0 || !tls) {
+                result = -330;
+            } else {
+                if (strstr(tdiag, "model JSON invalid") != nullptr || strstr(tdiag, "MDLV: ") != nullptr) {
+                    result = -330;
+                } else if (fb_win_scene_gpu_prepare(tls, dev, ctx, nullptr, 0) != 0) {
+                    result = -330;
+                } else {
+                    if (fb_win_scene_gpu_draw(tls, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -331;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mt = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mt);
+                        if (FAILED(hr) || !mt.pData) {
+                            result = -331;
+                        } else {
+                            if (fb_win_scene_compose(tls, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                ctx->Unmap(staging, 0);
+                                result = -331;
+                            } else {
+                                size_t badT = 0;
+                                int mdT = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mt.pData), mt.RowPitch,
+                                                    cpu.data(), W, H, &badT, &mdT)) {
+                                    ctx->Unmap(staging, 0);
+                                    result = -332;
+                                } else {
+                                    const uint8_t *g = reinterpret_cast<const uint8_t *>(mt.pData);
+                                    auto gp = [&](int x, int y, int ch) {
+                                        return (int)g[(size_t)y * mt.RowPitch + (size_t)x * 4 + ch];
+                                    };
+                                    auto close_to = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                                    ctx->Unmap(staging, 0);
+                                    /* center should be red (GPU staging is RGBA: ch0=R) */
+                                    if (gp(128, 72, 0) < 150 || gp(128, 72, 1) > 40 || gp(128, 72, 2) > 40) result = -333;
                                 }
                             }
                         }
