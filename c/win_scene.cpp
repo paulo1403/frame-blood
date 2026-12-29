@@ -10429,6 +10429,7 @@ struct GlslExpr {
 };
 struct GlslStmt {
     enum Kind { Decl, Assign, If, Return, Block, For, While, Break, Continue, Discard, Expr } kind = Block;
+    bool braceless = false;
     std::string type, name, op;
     GlslExprP expr;
     GlslExprP index;  /* Assign to array[name][index] */
@@ -10851,6 +10852,7 @@ struct GlslParser {
         return out;
     }
     GlslStmtP parse_stmt() {
+        if (is_sym(";")) { pos++; return nullptr; }
         if ((is_id("const") || is_id("in") || is_id("out") || is_id("inout")) && pk(1).kind == GlslTok::Id && is_type_name(pk(1).s)) pos++; /* local const/in qualifier */
         if (is_sym("{")) {
             auto b = std::make_shared<GlslStmt>();
@@ -10959,26 +10961,39 @@ struct GlslParser {
             return st;
         }
         if (cur().kind == GlslTok::Id && pk(1).kind == GlslTok::Id && is_type_name(cur().s)) {
-            auto st = std::make_shared<GlslStmt>();
-            st->kind = GlslStmt::Decl;
-            st->type = cur().s;
-            st->name = pk(1).s;
-            pos += 2;
-            if (is_sym("[")) {
+            const std::string dtype = cur().s;
+            std::vector<GlslStmtP> decls;
+            pos++; /* type */
+            for (;;) {
+                if (cur().kind != GlslTok::Id) { err = "expected variable name"; return nullptr; }
+                auto st = std::make_shared<GlslStmt>();
+                st->kind = GlslStmt::Decl;
+                st->type = dtype;
+                st->name = cur().s;
                 pos++;
-                if (cur().kind != GlslTok::Num || cur().num < 1.0 || cur().num > 256.0) {
-                    err = "expected local array size";
-                    return st;
+                if (is_sym("[")) {
+                    pos++;
+                    if (cur().kind != GlslTok::Num || cur().num < 1.0 || cur().num > 256.0) {
+                        err = "expected local array size";
+                        return st;
+                    }
+                    st->array_size = (int)cur().num;
+                    pos++;
+                    if (!expect("]")) return st;
                 }
-                st->array_size = (int)cur().num;
-                pos++;
-                if (!expect("]")) return st;
+                if (eat("=")) {
+                    st->expr = parse_ternary();
+                }
+                decls.push_back(st);
+                if (!eat(",")) break;
             }
-            if (eat("=")) {
-                st->expr = parse_ternary();
-            }
-            if (!expect(";")) return st;
-            return st;
+            if (!expect(";")) return nullptr;
+            if (decls.size() == 1) return decls[0];
+            auto blk = std::make_shared<GlslStmt>();
+            blk->kind = GlslStmt::Block;
+            blk->braceless = true;
+            blk->a = std::move(decls);
+            return blk;
         }
         if (cur().kind == GlslTok::Id && pk(1).kind == GlslTok::Sym && pk(1).s == "[") {
             auto st = std::make_shared<GlslStmt>();
@@ -11129,7 +11144,10 @@ static std::string glsl_subst_macros(const std::string &line, const std::map<std
             }
             const GlslMacro &m = it->second;
             if (!m.func) {
-                out += glsl_subst_macros(m.body, macros, depth + 1);
+                std::string _mb = glsl_subst_macros(m.body, macros, depth + 1);
+                if (!_mb.empty() && !out.empty() && (out.back() == '-' || out.back() == '+') &&
+                    (_mb.front() == '-' || _mb.front() == '+')) out += ' ';
+                out += _mb;
                 i = j;
                 continue;
             }
@@ -11426,7 +11444,47 @@ static std::string glsl_preprocess(const std::string &src) {
     std::vector<PpCond> cond;
     auto cur_active = [&]() { return cond.empty() ? true : cond.back().active; };
     std::string out;
-    for (const std::string &raw : lines) {
+    for (std::string raw : lines) {
+        /* Array-alias shorthand: "type name[] = other;" -> "#define name other" */
+        if (cur_active()) {
+            size_t _f = raw.find_first_not_of(" \t\r");
+            if (_f != std::string::npos) {
+                size_t _i = _f;
+                size_t _ts = _i;
+                while (_i < raw.size() && (std::isalnum((unsigned char)raw[_i]) || raw[_i] == '_')) _i++;
+                if (_i > _ts) {
+                    size_t _ns = raw.find_first_not_of(" \t", _i);
+                    size_t _ne = _ns;
+                    while (_ne < raw.size() && (std::isalnum((unsigned char)raw[_ne]) || raw[_ne] == '_')) _ne++;
+                    if (_ne > _ns) {
+                        std::string _name = raw.substr(_ns, _ne - _ns);
+                        size_t _b = raw.find_first_not_of(" \t", _ne);
+                        if (_b != std::string::npos && raw[_b] == '[') {
+                            size_t _c = raw.find(']', _b);
+                            if (_c != std::string::npos) {
+                                bool _empty = true;
+                                for (size_t _k = _b + 1; _k < _c; _k++) if (!std::isspace((unsigned char)raw[_k])) { _empty = false; break; }
+                                if (_empty) {
+                                    size_t _eq = raw.find('=', _c);
+                                    if (_eq != std::string::npos) {
+                                        size_t _rs = raw.find_first_not_of(" \t", _eq + 1);
+                                        size_t _re = _rs;
+                                        while (_re < raw.size() && (std::isalnum((unsigned char)raw[_re]) || raw[_re] == '_')) _re++;
+                                        if (_re > _rs) {
+                                            std::string _rhs = raw.substr(_rs, _re - _rs);
+                                            size_t _sc = raw.find(';', _re);
+                                            if (_sc != std::string::npos) {
+                                                raw = "#define " + _name + " " + _rhs;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         const size_t p = raw.find_first_not_of(" \t\r");
         if (p != std::string::npos && raw[p] == '#') {
             size_t q = p + 1;
@@ -12231,9 +12289,13 @@ static void glsl_emit_stmt(const GlslStmt &st, std::string &out, const std::stri
     case GlslStmt::Continue: out += ind + "continue;\n"; break;
     case GlslStmt::Discard: out += ind + "discard;\n"; break;
     case GlslStmt::Block:
-        out += ind + "{\n";
-        for (const auto &s : st.a) glsl_emit_stmt(*s, out, ind + "    ", prog, tv);
-        out += ind + "}\n";
+        if (st.braceless) {
+            for (const auto &s : st.a) glsl_emit_stmt(*s, out, ind, prog, tv);
+        } else {
+            out += ind + "{\n";
+            for (const auto &s : st.a) glsl_emit_stmt(*s, out, ind + "    ", prog, tv);
+            out += ind + "}\n";
+        }
         break;
     case GlslStmt::Expr:
         if (st.expr) {
@@ -12512,8 +12574,8 @@ static bool glsl_compile_vertexfx(const std::string &src, ShaderFx &fx, std::str
             if (tn == "vec2") h += "    float2 a_Position = i.pos;\n";
             else if (tn == "vec3") h += "    float3 a_Position = float3(i.pos, 0.0);\n";
             else h += "    float4 a_Position = float4(i.pos, 0.0, 1.0);\n";
-        } else if (nm == "a_TexCoord" && tn == "vec2") {
-            h += "    float2 a_TexCoord = i.uv;\n";
+        } else if (nm.rfind("a_TexCoord", 0) == 0 && tn == "vec2") {
+            h += "    float2 " + nm + " = i.uv;\n";
         } else if (nm == "a_Color" && tn == "vec4") {
             h += "    float4 a_Color = i.col;\n";
         } else {
@@ -16268,7 +16330,8 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &tex
                 std::string effdir;
                 size_t sl = file.find_last_of('/');
                 if (sl != std::string::npos) effdir = file.substr(0, sl);
-                for (const Json &p : iter_passes->a) {
+                for (size_t _pi = 0; _pi < iter_passes->a.size(); _pi++) {
+                    const Json &p = iter_passes->a[_pi];
                     if (p.type != Json::Obj) continue;
                     std::string shader_rel;
                     /* material indirection may leave a pass without shader; skip */
@@ -16611,15 +16674,73 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &tex
                     if (fx->vertex)
                         fb_load_shader_uniforms(*fx->vertex, inst_passes, def_passes, label, diag, false, &vfs);
                     if (fx->prog && fx->prog->samplers.size() > 1) {
+                        /* Parse per-sampler default texture from shader comments (e.g. "default":"util/white"). */
+                        std::map<std::string, std::string> sampler_defaults;
+                        auto parse_sampler_defaults = [&](const std::string &src) {
+                            size_t pos = 0;
+                            while (pos < src.size()) {
+                                size_t u = src.find("uniform", pos);
+                                if (u == std::string::npos) break;
+                                size_t pp = u + 7;
+                                while (pp < src.size() && std::isspace((unsigned char)src[pp])) pp++;
+                                if (pp + 9 > src.size() || src.compare(pp, 9, "sampler2D") != 0) { pos = u + 7; continue; }
+                                pp += 9;
+                                while (pp < src.size() && std::isspace((unsigned char)src[pp])) pp++;
+                                size_t ns = pp;
+                                while (pp < src.size() && (std::isalnum((unsigned char)src[pp]) || src[pp] == '_')) pp++;
+                                std::string sname = src.substr(ns, pp - ns);
+                                size_t nl = src.find('\n', pp);
+                                if (nl == std::string::npos) nl = src.size();
+                                std::string line = src.substr(pp, nl - pp);
+                                size_t dp2 = line.find("\"default\"");
+                                if (dp2 != std::string::npos) {
+                                    size_t col = line.find(':', dp2);
+                                    if (col != std::string::npos) {
+                                        size_t q1 = line.find('"', col);
+                                        if (q1 != std::string::npos) {
+                                            size_t q2 = line.find('"', q1 + 1);
+                                            if (q2 != std::string::npos) {
+                                                std::string def = line.substr(q1 + 1, q2 - q1 - 1);
+                                                if (!def.empty() && sampler_defaults.find(sname) == sampler_defaults.end())
+                                                    sampler_defaults[sname] = def;
+                                            }
+                                        }
+                                    }
+                                }
+                                pos = nl + 1;
+                            }
+                        };
+                        parse_sampler_defaults(src);
+                        /* Resolve the pass whose textures array to use: def pass p first, then the
+                           matching instance pass (by index). */
                         const Json *ptex = p.get("textures");
+                        const Json *inst_p = nullptr;
+                        if (inst_passes && inst_passes->type == Json::Arr && _pi < inst_passes->a.size())
+                            inst_p = &inst_passes->a[_pi];
+                        else if (inst_passes && inst_passes->type == Json::Arr && !inst_passes->a.empty())
+                            inst_p = &inst_passes->a.back();
+                        if ((!ptex || (ptex->type != Json::Obj && ptex->type != Json::Arr)) && inst_p)
+                            ptex = inst_p->get("textures");
                         for (size_t si = 1; si < fx->prog->samplers.size(); si++) {
                             const std::string &sname = fx->prog->samplers[si];
                             std::string tref;
                             if (ptex && ptex->type == Json::Obj && ptex->get(sname.c_str()))
                                 fb_json_str(ptex->get(sname.c_str()), tref);
-                            if (tref.empty()) {
-                                fail_msg = "pass sampler '" + sname + "' has no textures entry";
-                                break;
+                            if (tref.empty() && ptex && ptex->type == Json::Arr) {
+                                if (si < ptex->a.size()) {
+                                    const Json &el = ptex->a[si];
+                                    if (el.type == Json::Str) tref = el.s;
+                                    /* null/missing -> default */
+                                }
+                            }
+                            if (tref.empty() || tref == "null") {
+                                auto it = sampler_defaults.find(sname);
+                                if (it != sampler_defaults.end()) tref = it->second;
+                            }
+                            if (tref.empty() || tref == "null") tref = "util/white";
+                            if (tref.rfind("_rt_", 0) == 0) {
+                                /* render-target reference: not a loadable texture; skip binding this sampler */
+                                continue;
                             }
                             std::string terr;
                             auto tex = fb_load_texture(texcache, tref, file, terr);
@@ -30600,6 +30721,40 @@ extern "C" int32_t fb_win_scene_selftest(void) {
             }
         }
 
+        /* M3.60: Workshop-style custom shader fixture 3 (array textures + new syntax). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-wshader3";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) != 0 || !fx) {
+                return -530;
+            }
+            if (strstr(diag, "unsupported") != nullptr || strstr(diag, "ignored") != nullptr ||
+                strstr(diag, "no textures entry") != nullptr) {
+                fb_win_scene_close(fx);
+                return -531;
+            }
+            const int W = 64, H = 36;
+            std::vector<uint8_t> img((size_t)W * H * 4);
+            auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+            auto inr = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+            fb_win_scene_set_time(fx, 0.0);
+            if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                fb_win_scene_close(fx);
+                return -532;
+            }
+            if (!inr(at(16, 18, 2), 166, 4) || !inr(at(16, 18, 1), 140, 4) || !inr(at(16, 18, 0), 115, 4)) {
+                fb_win_scene_close(fx);
+                return -532;
+            }
+            if (!inr(at(2, 2, 2), 26, 4) || !inr(at(2, 2, 1), 51, 4) || !inr(at(2, 2, 0), 77, 4)) {
+                fb_win_scene_close(fx);
+                return -533;
+            }
+            fb_win_scene_close(fx);
+        }
+
         return 0;
     }
     return 0;
@@ -39820,6 +39975,60 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(ws2);
                 fb_win_scene_close(ws2);
+            }
+        }
+        /* M3.60: Workshop-style custom shader 3 GPU vs CPU at 256x144. */
+        if (result == 0) {
+            const char *wdir3 = "tests/fixtures/we-wshader3";
+            FbScene *ws3 = nullptr;
+            char wdiag3[1024];
+            wdiag3[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)wdir3, strlen(wdir3), &ws3, wdiag3, sizeof(wdiag3)) != 0 || !ws3) {
+                result = -354;
+            } else {
+                if (strstr(wdiag3, "unsupported") != nullptr || strstr(wdiag3, "ignored") != nullptr ||
+                    strstr(wdiag3, "no textures entry") != nullptr) {
+                    result = -354;
+                } else if (fb_win_scene_gpu_prepare(ws3, dev, ctx, nullptr, 0) != 0) {
+                    result = -355;
+                } else {
+                    fb_win_scene_set_time(ws3, 0.0);
+                    if (fb_win_scene_gpu_draw(ws3, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -356;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mws3 = {};
+                        HRESULT hrw3 = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mws3);
+                        if (FAILED(hrw3) || !mws3.pData) {
+                            result = -356;
+                        } else {
+                            if (fb_win_scene_compose(ws3, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -356;
+                            } else {
+                                size_t badW3 = 0; int mdW3 = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mws3.pData), mws3.RowPitch,
+                                                    cpu.data(), W, H, &badW3, &mdW3)) {
+                                    fprintf(stderr, "fb_win_scene_gpu_selftest: we-wshader3: %zu/%d pixels exceed tolerance (max diff %d)\n", badW3, W * H, mdW3);
+                                    result = -356;
+                                } else {
+                                    const uint8_t *gw3 = reinterpret_cast<const uint8_t *>(mws3.pData) + (size_t)72 * mws3.RowPitch;
+                                    const uint8_t *cw3 = cpu.data() + (size_t)72 * (size_t)W * 4;
+                                    auto close_to3 = [](int v, int e) { return v >= e - 8 && v <= e + 8; };
+                                    if (!close_to3(gw3[64 * 4 + 0], 166) || !close_to3(gw3[64 * 4 + 1], 140) ||
+                                        !close_to3(gw3[64 * 4 + 2], 115) || !close_to3(cw3[64 * 4 + 2], 166) ||
+                                        !close_to3(cw3[64 * 4 + 1], 140) || !close_to3(cw3[64 * 4 + 0], 115)) {
+                                        fprintf(stderr, "gpu_selftest wshader3 pixel: gpu=(%d,%d,%d) cpu=(%d,%d,%d)\n",
+                                                gw3[64 * 4 + 0], gw3[64 * 4 + 1], gw3[64 * 4 + 2], cw3[64 * 4 + 2], cw3[64 * 4 + 1], cw3[64 * 4 + 0]);
+                                        result = -356;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(ws3);
+                fb_win_scene_close(ws3);
             }
         }
     } while (0);

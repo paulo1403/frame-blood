@@ -1,0 +1,1 @@
+{ "passes": [ { "shader": "wshader3", "blending": "normal", "textures": [null, "util/white"] } ] }
