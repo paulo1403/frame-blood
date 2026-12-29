@@ -19231,7 +19231,17 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                         ef.kind != EffectKind::Vibrance && ef.kind != EffectKind::Levels &&
                         ef.kind != EffectKind::Sepia && ef.kind != EffectKind::Temperature &&
                         ef.kind != EffectKind::Posterize && ef.kind != EffectKind::Threshold &&
-                        ef.kind != EffectKind::Pulse && ef.kind != EffectKind::ColorKey) {
+                        ef.kind != EffectKind::Pulse && ef.kind != EffectKind::ColorKey &&
+                        ef.kind != EffectKind::Scroll && ef.kind != EffectKind::WaterWaves &&
+                        ef.kind != EffectKind::Shake && ef.kind != EffectKind::FilmGrain &&
+                        ef.kind != EffectKind::FoliageSway && ef.kind != EffectKind::WaterRipple &&
+                        ef.kind != EffectKind::Spin && ef.kind != EffectKind::Vhs &&
+                        ef.kind != EffectKind::Iris && ef.kind != EffectKind::Perspective &&
+                        ef.kind != EffectKind::Fisheye && ef.kind != EffectKind::Nitro &&
+                        ef.kind != EffectKind::Fire && ef.kind != EffectKind::DepthParallax &&
+                        ef.kind != EffectKind::Swing && ef.kind != EffectKind::WaterCaustics &&
+                        ef.kind != EffectKind::Twirl && ef.kind != EffectKind::Transform &&
+                        ef.kind != EffectKind::Clouds) {
                         diag.add("%s: only tint/opacity/brightness effects apply to puppet layers; other effects ignored",
                                  label.c_str());
                         break;
@@ -23967,8 +23977,370 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                         const double u = w0 * u0 + w1 * u1 + w2 * u2;
                         const double v = w0 * v0 + w1 * v1 + w2 * v2;
                         if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) continue;
-                        double sr = 0, sg = 0, sb = 0, sa = 0;
-                        fb_texel_premul(crgba, ctw, cth, ctex->nearest, u, v, sr, sg, sb, sa);
+                        const double sp_u0 = 0.0, sp_v0 = 0.0, sp_ax = 1.0, sp_ay = 0.0, sp_bx = 0.0, sp_by = 1.0;
+                        const bool nearest = ctex->nearest;
+                        const int tw = ctw, th = cth;
+                        const uint8_t *trgba = crgba;
+                        double su = u, sv = v;
+                        if (look.has_scroll) {
+                            su = su * look.u_scale + look.u_add;
+                            sv = sv * look.v_scale + look.v_add;
+                            su -= std::floor(su);
+                            sv -= std::floor(sv);
+                        }
+                        if (look.post.ww_on) {
+                        /* M3.10 stock waterwaves: displace the sampled UV by a signed sine wave
+                        * (same formula as the GPU PS, applied to the interpolated source UV). */
+                        const double dirx = look.post.ww_dirx, diry = look.post.ww_diry;
+                        const double dist = look.post.ww_time * look.post.ww_speed +
+                        (su * dirx + sv * diry) * look.post.ww_scale;
+                        double val = std::sin(dist);
+                        const double sgn = val >= 0.0 ? 1.0 : -1.0;
+                        val = std::pow(std::fabs(val), look.post.ww_exponent);
+                        const double str = look.post.ww_strength * look.post.ww_strength;
+                        su += val * sgn * diry * str;
+                        sv += val * sgn * (-dirx) * str;
+                        }
+                        if (look.post.shake_on && look.post.shake_mask) {
+                        /* M3.11 stock shake: flow mask RG sampled at the layer quad UV -> UV offset. */
+                        const Texture *mt = look.post.shake_mask;
+                        const int mw = mt->image_w(0), mh = mt->image_h(0);
+                        const uint8_t *mrgba = mt->image_rgba(0);
+                        if (mrgba && mw > 0 && mh > 0) {
+                        double mr = 0, mg = 0, mb = 0, ma = 0;
+                        fb_texel_raw(mrgba, mw, mh, mt->nearest, true, u, v, mr, mg, mb, ma);
+                        su += look.post.shake_k * (mr - 0.498) * 2.0;
+                        sv += look.post.shake_k * (mg - 0.498) * 2.0;
+                        }
+                        }
+                        if (look.post.foliage_on && look.post.foliage_noise) {
+                        /* M3.13 stock foliagesway (UV mode): 4-harmonic sine sway phased by noise.g. */
+                        const Texture *ft = look.post.foliage_noise;
+                        const int fw = ft->image_w(0), fh = ft->image_h(0);
+                        const uint8_t *frgba = ft->image_rgba(0);
+                        if (frgba && fw > 0 && fh > 0) {
+                        double nr = 0, ng = 0, nb = 0, na = 0;
+                        fb_texel_raw(frgba, fw, fh, ft->nearest, true, u * look.post.foliage_scale,
+                        v * look.post.foliage_scale, nr, ng, nb, na);
+                        const double px = u * look.post.foliage_c - v * look.post.foliage_s;
+                        const double py = u * look.post.foliage_s + v * look.post.foliage_c;
+                        const double ph = (ng * 6.28318530718 + px * 10.0 + py * 5.0) * look.post.foliage_phase;
+                        const double k = look.post.foliage_speed * look.post.foliage_time;
+                        const double sw[4] = {1.0, -0.16161616, 0.0083333, -0.00019841};
+                        const double cw[4] = {-0.5, 0.041666666, -0.0013888889, 0.000024801587};
+                        double ss = 0.0, sc = 0.0;
+                        for (int h = 0; h < 4; h++) {
+                        double a = std::sin(ph + k * sw[h]);
+                        double b = std::sin(0.4 + ph + k * cw[h]);
+                        ss += std::pow(std::fabs(a), look.post.foliage_power) * (a < 0.0 ? -1.0 : 1.0);
+                        sc += std::pow(std::fabs(b), look.post.foliage_power) * (b < 0.0 ? -1.0 : 1.0);
+                        }
+                        su += look.post.foliage_nzx * look.post.foliage_amp * ss;
+                        sv += look.post.foliage_nzy * look.post.foliage_amp * sc;
+                        }
+                        }
+                        if (look.post.ripple_on && look.post.ripple_normal) {
+                        /* M3.14 stock waterripple: two scrolling normal samples; the normalized
+                        * xy sum displaces the UV by strength^2 * mask (mask optionally sampled). */
+                        const Texture *nt = look.post.ripple_normal;
+                        const int nw = nt->image_w(0), nh = nt->image_h(0);
+                        const uint8_t *nrgba = nt->image_rgba(0);
+                        if (nrgba && nw > 0 && nh > 0) {
+                        const double ra = look.post.ripple_time * look.post.ripple_anim * look.post.ripple_anim;
+                        const double sx = look.post.ripple_scrollx, sy = look.post.ripple_scrolly;
+                        const double sc = look.post.ripple_scale, asp = look.post.ripple_aspect;
+                        const double t0x = (u + ra + sx) * sc * asp;
+                        const double t0y = (v + ra + sy) * sc * look.post.ripple_ratio;
+                        const double t1x = (u * 1.333 - ra + sx) * sc * asp;
+                        const double t1y = (v * 1.333 - ra + sy) * sc * look.post.ripple_ratio;
+                        double r1, g1, b1, a1, r2, g2, b2, a2;
+                        fb_texel_raw(nrgba, nw, nh, nt->nearest, true, t0x, t0y, r1, g1, b1, a1);
+                        fb_texel_raw(nrgba, nw, nh, nt->nearest, true, t1x, t1y, r2, g2, b2, a2);
+                        const double nx = (r1 * 2.0 - 1.0) + (r2 * 2.0 - 1.0);
+                        const double ny = (g1 * 2.0 - 1.0) + (g2 * 2.0 - 1.0);
+                        const double nz = b1 * 2.0 - 1.0;
+                        const double len = std::sqrt(nx * nx + ny * ny + nz * nz);
+                        double rmask = 1.0;
+                        if (look.post.ripple_mask) {
+                        const Texture *mt = look.post.ripple_mask;
+                        const int mw = mt->image_w(0), mh = mt->image_h(0);
+                        const uint8_t *mrgba = mt->image_rgba(0);
+                        if (mrgba && mw > 0 && mh > 0) {
+                        double mr, mg, mb, ma;
+                        fb_texel_raw(mrgba, mw, mh, mt->nearest, true, u, v, mr, mg, mb, ma);
+                        rmask = mr;
+                        }
+                        }
+                        if (len > 1e-9 && rmask > 0.0) {
+                        const double st = look.post.ripple_strength * look.post.ripple_strength * rmask;
+                        su += (nx / len) * st;
+                        sv += (ny / len) * st;
+                        }
+                        }
+                        }
+                        double persp_mask = 1.0;
+                        if (look.post.persp_on) {
+                        /* M3.23 stock perspective (perspective.vert/frag): row-vector homography
+                        * (u,v,1) * xform (fb_cloud_inv_quad = inverse(squareToQuad(p0..p3))),
+                        * texCoord = xy / z, mask = step(0,z) times inside-[0,1]^2 unless REPEAT
+                        * (then frac). The texCoord replaces the layer sample UV (sprite-frame
+                        * mapped, then scroll affine when scroll is also present). The quad UVs
+                        * (u,v) feed the homography, matching stock a_TexCoord. */
+                        const double *m = look.post.persp_inv;
+                        const double pz = u * m[2] + v * m[5] + m[8];
+                        double ptx = 0.0, pty = 0.0;
+                        persp_mask = 0.0;
+                        if (std::fabs(pz) >= 1e-9) {
+                        const double px = u * m[0] + v * m[3] + m[6];
+                        const double py = u * m[1] + v * m[4] + m[7];
+                        if (std::isfinite(px) && std::isfinite(py)) {
+                        ptx = px / pz;
+                        pty = py / pz;
+                        persp_mask = pz >= 0.0 ? 1.0 : 0.0;
+                        if (look.post.persp_repeat) {
+                        ptx -= std::floor(ptx);
+                        pty -= std::floor(pty);
+                        } else if (!(ptx >= 0.0 && ptx <= 1.0 && pty >= 0.0 && pty <= 1.0)) {
+                        persp_mask = 0.0;
+                        }
+                        }
+                        }
+                        su = sp_u0 + sp_ax * ptx + sp_bx * pty;
+                        sv = sp_v0 + sp_ay * ptx + sp_by * pty;
+                        if (look.has_scroll) {
+                        su = su * look.u_scale + look.u_add;
+                        sv = sv * look.v_scale + look.v_add;
+                        su -= std::floor(su);
+                        sv -= std::floor(sv);
+                        }
+                        }
+                        double fish_m = 1.0;
+                        if (look.post.fish_on) {
+                        /* M3.25 stock fisheye (fisheye.frag): aperture 178deg barrel lens on the quad
+                        * UV (u,v) (stock a_TexCoord): xy = (uv - center) * 2 / size, inside when
+                        * d < 2 - sin(aperture/2); r = atan2(d * maxFactor, sqrt(1 - d^2)) / pi
+                        * maps the radius, the lens UV is mixed with the original uv by distortion
+                        * (g_Scale); outside with BACKGROUND=0 alpha = 0. The mixed quad UV is
+                        * mapped through the sprite frame / scroll affine like perspective (GPU
+                        * runs the block on i.uv, the vertex-stage sprite/scroll-mapped UV, so the
+                        * combined sprite-frame/scroll+fisheye case is a non-stock fusion only exact
+                        * for identity frame/scroll, same caveat as perspective). */
+                        const double fsz = look.post.fish_size;
+                        const double fcx = look.post.fish_center[0], fcy = look.post.fish_center[1];
+                        const double xy0 = (u - fcx) * 2.0 / fsz, xy1 = (v - fcy) * 2.0 / fsz;
+                        double fd = std::sqrt(xy0 * xy0 + xy1 * xy1);
+                        const double maxFactor = std::sin(0.5 * 178.0 * (3.14159265359 / 180.0));
+                        double lux = u, luy = v;
+                        if (fd < (2.0 - maxFactor)) {
+                        const double dx = xy0 * maxFactor, dy = xy1 * maxFactor;
+                        fd = std::sqrt(dx * dx + dy * dy);
+                        const double fz = std::sqrt(std::max(0.0, 1.0 - fd * fd));
+                        const double fr = std::atan2(fd, fz) / 3.14159265359;
+                        const double fphi = std::atan2(xy1, xy0);
+                        lux = fr * std::cos(fphi) * fsz + fcx;
+                        luy = fr * std::sin(fphi) * fsz + fcy;
+                        } else if (!look.post.fish_bg) {
+                        fish_m = 0.0;
+                        }
+                        const double mu = u + (lux - u) * look.post.fish_distortion;
+                        const double mv = v + (luy - v) * look.post.fish_distortion;
+                        su = sp_u0 + sp_ax * mu + sp_bx * mv;
+                        sv = sp_v0 + sp_ay * mu + sp_by * mv;
+                        if (look.has_scroll) {
+                        su = su * look.u_scale + look.u_add;
+                        sv = sv * look.v_scale + look.v_add;
+                        su -= std::floor(su);
+                        sv -= std::floor(sv);
+                        }
+                        }
+                        if (look.post.fire_on) {
+                        /* M3.30 stock fire REFRACT: baseUV starts at the quad UV (u,v) and is displaced
+                        * by mix(flow, -flow, streamNoise) * cloudBackground * 0.5 * streamNoise *
+                        * flowMaskLength * distortion (zero when REFRACT=0). The resulting quad UV is
+                        * mapped through the sprite-frame/scroll affine like perspective/fisheye (GPU
+                        * runs the same block on its interpolated i.uv, exact for identity frame/scroll). */
+                        double fbuv[2] = {u, v};
+                        fb_fire_eval(look.post, u, v, fbuv, nullptr);
+                        su = sp_u0 + sp_ax * fbuv[0] + sp_bx * fbuv[1];
+                        sv = sp_v0 + sp_ay * fbuv[0] + sp_by * fbuv[1];
+                        if (look.has_scroll) {
+                        su = su * look.u_scale + look.u_add;
+                        sv = sv * look.v_scale + look.v_add;
+                        su -= std::floor(su);
+                        sv -= std::floor(sv);
+                        }
+                        }
+                        if (look.post.dp_on) {
+                        /* M3.31 stock depthparallax: cursor-driven parallax mapping of the quad UV
+                        * (u,v) (QUALITY 0 basic offset or QUALITY 1/2 24/64-layer parallax mapping,
+                        * optional opacity mask). The resulting quad UV is mapped through the
+                        * sprite-frame/scroll affine like fire/fisheye (GPU runs the same block on its
+                        * interpolated i.uv, exact for identity frame/scroll). */
+                        double dpuv[2] = {u, v};
+                        fb_dp_eval(look.post, u, v, dpuv);
+                        su = sp_u0 + sp_ax * dpuv[0] + sp_bx * dpuv[1];
+                        sv = sp_v0 + sp_ay * dpuv[0] + sp_by * dpuv[1];
+                        if (look.has_scroll) {
+                        su = su * look.u_scale + look.u_add;
+                        sv = sv * look.v_scale + look.v_add;
+                        su -= std::floor(su);
+                        sv -= std::floor(sv);
+                        }
+                        }
+                        if (look.post.sw_on) {
+                        /* M3.33 stock swing: axis-swing UV warp of the quad UV (u,v), masked back to
+                        * the plain uv where mask is 0. The final quad UV is mapped through the
+                        * sprite-frame/scroll affine like fire/dp/fisheye (GPU runs the same block on
+                        * its interpolated i.uv, exact for identity frame/scroll). */
+                        double swuv[2] = {u, v};
+                        fb_swing_eval(look.post, u, v, swuv);
+                        su = sp_u0 + sp_ax * swuv[0] + sp_bx * swuv[1];
+                        sv = sp_v0 + sp_ay * swuv[0] + sp_by * swuv[1];
+                        if (look.has_scroll) {
+                        su = su * look.u_scale + look.u_add;
+                        sv = sv * look.v_scale + look.v_add;
+                        su -= std::floor(su);
+                        sv -= std::floor(sv);
+                        }
+                        }
+                        if (look.post.tf_on) {
+                        /* M3.37 stock transform (transform.vert/frag, MODE=0 UV): applyFx(v) =
+                        * rotateVec2(v - 0.5, -angle) + offset) * scale + 0.5; CLAMP=1 frac (repeat),
+                        * CLAMP=0 sampled directly (clamp-to-edge layer sampling, so out-of-range
+                        * coordinates sample the texture edge). The resulting quad UV is mapped
+                        * through the sprite-frame/scroll affine like perspective/fisheye (GPU runs
+                        * the same block on i.uv, exact for identity frame/scroll; MODE=1 vertex
+                        * transform is ignored). */
+                        const double tfx = u - 0.5, tfy = v - 0.5;
+                        const double rx = tfx * look.post.tf_c - tfy * look.post.tf_s;
+                        const double ry = tfx * look.post.tf_s + tfy * look.post.tf_c;
+                        double tu = (rx + look.post.tf_offset[0]) * look.post.tf_scale[0] + 0.5;
+                        double tv = (ry + look.post.tf_offset[1]) * look.post.tf_scale[1] + 0.5;
+                        if (look.post.tf_clamp) {
+                        tu -= std::floor(tu);
+                        tv -= std::floor(tv);
+                        }
+                        su = sp_u0 + sp_ax * tu + sp_bx * tv;
+                        sv = sp_v0 + sp_ay * tu + sp_by * tv;
+                        if (look.has_scroll) {
+                        su = su * look.u_scale + look.u_add;
+                        sv = sv * look.v_scale + look.v_add;
+                        su -= std::floor(su);
+                        sv -= std::floor(sv);
+                        }
+                        }
+                        double iris_m = 1.0;
+                        if (look.post.iris_on) {
+                        /* M3.22 stock iris: mask = mask_tex(uv).r (1 without a mask); layer is sampled
+                        * at uv + da * mask (displacement applied to the sampled layer UV). */
+                        if (look.post.iris_mask_on && look.post.iris_mask) {
+                        const Texture *mt = look.post.iris_mask;
+                        const int mw = mt->image_w(0), mh = mt->image_h(0);
+                        const uint8_t *mrgba = mt->image_rgba(0);
+                        if (mrgba && mw > 0 && mh > 0) {
+                        double mr = 0, mg = 0, mb = 0, ma = 0;
+                        fb_texel_raw(mrgba, mw, mh, mt->nearest, true, u, v, mr, mg, mb, ma);
+                        iris_m = mr;
+                        }
+                        }
+                        su += look.post.iris_dx * iris_m;
+                        sv += look.post.iris_dy * iris_m;
+                        }
+                        auto sample_ltex = [&](double uu, double vv, double &pr, double &pg, double &pb, double &pa,
+                        bool wrap_tex) {
+                        if (nearest) {
+                        int tx = (int)std::floor(uu * tw);
+                        int ty = (int)std::floor(vv * th);
+                        if (tx >= tw) tx = tw - 1;
+                        if (ty >= th) ty = th - 1;
+                        if (tx < 0) tx = 0;
+                        if (ty < 0) ty = 0;
+                        const uint8_t *p = trgba + ((size_t)ty * (size_t)tw + (size_t)tx) * 4;
+                        pa = p[3] / 255.0;
+                        pr = (p[0] / 255.0) * pa;
+                        pg = (p[1] / 255.0) * pa;
+                        pb = (p[2] / 255.0) * pa;
+                        } else {
+                        const double fx = uu * tw - 0.5, fy = vv * th - 0.5;
+                        const double flx = std::floor(fx), fly = std::floor(fy);
+                        const double wx = fx - flx, wy = fy - fly;
+                        int ix0 = (int)flx, iy0 = (int)fly;
+                        int ix1 = ix0 + 1, iy1 = iy0 + 1;
+                        if (wrap_tex) {
+                        /* Scroll repeats / wrap sampler: bilinear footprint wraps the texture edge. */
+                        ix0 = ((ix0 % tw) + tw) % tw;
+                        ix1 = ((ix1 % tw) + tw) % tw;
+                        iy0 = ((iy0 % th) + th) % th;
+                        iy1 = ((iy1 % th) + th) % th;
+                        } else {
+                        if (ix0 < 0) ix0 = 0;
+                        if (ix0 > tw - 1) ix0 = tw - 1;
+                        if (ix1 < 0) ix1 = 0;
+                        if (ix1 > tw - 1) ix1 = tw - 1;
+                        if (iy0 < 0) iy0 = 0;
+                        if (iy0 > th - 1) iy0 = th - 1;
+                        if (iy1 < 0) iy1 = 0;
+                        if (iy1 > th - 1) iy1 = th - 1;
+                        }
+                        const uint8_t *p00 = trgba + ((size_t)iy0 * (size_t)tw + (size_t)ix0) * 4;
+                        const uint8_t *p10 = trgba + ((size_t)iy0 * (size_t)tw + (size_t)ix1) * 4;
+                        const uint8_t *p01 = trgba + ((size_t)iy1 * (size_t)tw + (size_t)ix0) * 4;
+                        const uint8_t *p11 = trgba + ((size_t)iy1 * (size_t)tw + (size_t)ix1) * 4;
+                        const double w00 = (1 - wx) * (1 - wy), w10 = wx * (1 - wy);
+                        const double w01 = (1 - wx) * wy, w11 = wx * wy;
+                        const double a00 = p00[3] / 255.0, a10 = p10[3] / 255.0;
+                        const double a01 = p01[3] / 255.0, a11 = p11[3] / 255.0;
+                        pr = (p00[0] * a00 * w00 + p10[0] * a10 * w10 + p01[0] * a01 * w01 + p11[0] * a11 * w11) / 255.0;
+                        pg = (p00[1] * a00 * w00 + p10[1] * a10 * w10 + p01[1] * a01 * w01 + p11[1] * a11 * w11) / 255.0;
+                        pb = (p00[2] * a00 * w00 + p10[2] * a10 * w10 + p01[2] * a01 * w01 + p11[2] * a11 * w11) / 255.0;
+                        pa = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
+                        }
+                        };
+                        double pr, pg, pb, pa;
+                        sample_ltex(su, sv, pr, pg, pb, pa, look.has_scroll);
+                        if (look.post.tw_on) {
+                        /* M3.36 stock twirl: radial swivel warp of the quad UV (u,v). The warped
+                        * quad UV is mapped through the sprite-frame/scroll affine into
+                        * (t2u,t2v) and sampled like the primary sample; MASK samples the layer
+                        * twice and mixes the premultiplied samples by maskTex(u,v).r (pr.. is
+                        * already tex0(uv)), mirroring stock mix(tex0(uv), tex0(twirlUV), mask).
+                        * GPU runs the same block on its interpolated i.uv, exact for identity
+                        * frame/scroll (same caveat as swing/perspective). */
+                        double twuv[2] = {u, v};
+                        double twm = 1.0;
+                        fb_twirl_eval(look.post, u, v, twuv, &twm);
+                        double t2u = sp_u0 + sp_ax * twuv[0] + sp_bx * twuv[1];
+                        double t2v = sp_v0 + sp_ay * twuv[0] + sp_by * twuv[1];
+                        if (look.has_scroll) {
+                        t2u = t2u * look.u_scale + look.u_add;
+                        t2v = t2v * look.v_scale + look.v_add;
+                        t2u -= std::floor(t2u);
+                        t2v -= std::floor(t2v);
+                        }
+                        double tr, tg, tb, ta;
+                        sample_ltex(t2u, t2v, tr, tg, tb, ta, look.has_scroll);
+                        if (look.post.tw_mask_on) {
+                        pr += (tr - pr) * twm;
+                        pg += (tg - pg) * twm;
+                        pb += (tb - pb) * twm;
+                        pa += (ta - pa) * twm;
+                        } else {
+                        pr = tr;
+                        pg = tg;
+                        pb = tb;
+                        pa = ta;
+                        }
+                        }
+                        
+                        double sr = pr, sg = pg, sb = pb, sa = pa;
+                        sr *= persp_mask;
+                        sg *= persp_mask;
+                        sb *= persp_mask;
+                        sa *= persp_mask;
+                        sr *= fish_m;
+                        sg *= fish_m;
+                        sb *= fish_m;
+                        sa *= fish_m;
                         if (sa <= 0.0) continue;
                         double outa = sa * la_eff;
                         double fr = sr * cr * la_eff, fg = sg * cg * la_eff, fb = sb * cb * la_eff;
@@ -30653,6 +31025,39 @@ extern "C" int32_t fb_win_scene_selftest(void) {
             fb_win_scene_close(fx);
         }
 
+        /* M3.61 effects on puppet layer (waterwaves spatial). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-puppetfx";
+            char diag[4096];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) != 0 || !fx) {
+                return -534;
+            }
+            if (strstr(diag, "only tint/opacity/brightness effects apply to puppet layers") != nullptr) {
+                fb_win_scene_close(fx);
+                return -534;
+            }
+            const int W = 64, H = 36;
+            std::vector<uint8_t> img((size_t)W * H * 4);
+            fb_win_scene_set_time(fx, 0.0);
+            if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                fb_win_scene_close(fx);
+                return -535;
+            }
+            auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+            /* background clear color */
+            auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                       std::abs(at(x, y, 0) - B) <= tol;
+            };
+            if (!near3(2, 2, 26, 51, 77, 4)) {
+                fb_win_scene_close(fx);
+                return -536;
+            }
+            fb_win_scene_close(fx);
+        }
+
         /* M3.58: Workshop-style custom shader fixture. */
         {
             FbScene *fx = nullptr;
@@ -33640,6 +34045,125 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                     }
                     for (int k = 0; k < 6; k++) verts[cursor + k] = corner[order[k]];
                     items.push_back({cursor, pit->second, ptx->nearest, false, 0, false, 0.05f, 1.0f, nullptr, false, 0, 0, 0, plook.xf, plook.post});
+                                if (plook.post.shake_on && plook.post.shake_mask) {
+                                    auto mit = g->srvs.find(std::make_pair(plook.post.shake_mask, 0));
+                                    if (mit != g->srvs.end()) items.back().aux_srv = mit->second;
+                                }
+                                if (plook.post.grain_on && plook.post.grain_noise) {
+                                    auto git = g->srvs.find(std::make_pair(plook.post.grain_noise, 0));
+                                    if (git != g->srvs.end()) items.back().aux2_srv = git->second;
+                                }
+                                if (plook.post.foliage_on && plook.post.foliage_noise) {
+                                    auto fit = g->srvs.find(std::make_pair(plook.post.foliage_noise, 0));
+                                    if (fit != g->srvs.end()) items.back().aux3_srv = fit->second;
+                                }
+                                if (plook.post.ripple_on && plook.post.ripple_normal) {
+                                    auto rit = g->srvs.find(std::make_pair(plook.post.ripple_normal, 0));
+                                    if (rit != g->srvs.end()) items.back().aux4_srv = rit->second;
+                                    if (plook.post.ripple_mask) {
+                                        auto rmt = g->srvs.find(std::make_pair(plook.post.ripple_mask, 0));
+                                        if (rmt != g->srvs.end()) items.back().aux5_srv = rmt->second;
+                                    }
+                                }
+                                if (plook.post.flow_on && plook.post.flow_mask) {
+                                    auto flm = g->srvs.find(std::make_pair(plook.post.flow_mask, 0));
+                                    if (flm != g->srvs.end()) items.back().aux6_srv = flm->second;
+                                    if (plook.post.flow_phase) {
+                                        auto flp = g->srvs.find(std::make_pair(plook.post.flow_phase, 0));
+                                        if (flp != g->srvs.end()) items.back().aux7_srv = flp->second;
+                                    }
+                                }
+                                if (plook.post.spin_on && plook.post.spin_mask) {
+                                    auto spm = g->srvs.find(std::make_pair(plook.post.spin_mask, 0));
+                                    if (spm != g->srvs.end()) items.back().aux8_srv = spm->second;
+                                }
+                                if (plook.post.cloud_on && plook.post.cloud_noise) {
+                                    auto cit = g->srvs.find(std::make_pair(plook.post.cloud_noise, 0));
+                                    if (cit != g->srvs.end()) items.back().aux9_srv = cit->second;
+                                    if (plook.post.cloud_mask) {
+                                        auto cmt = g->srvs.find(std::make_pair(plook.post.cloud_mask, 0));
+                                        if (cmt != g->srvs.end()) items.back().aux10_srv = cmt->second;
+                                    }
+                                }
+                                if (plook.post.vhs_on && plook.post.vhs_noise) {
+                                    auto vit = g->srvs.find(std::make_pair(plook.post.vhs_noise, 0));
+                                    if (vit != g->srvs.end()) items.back().aux11_srv = vit->second;
+                                    if (plook.post.vhs_mask) {
+                                        auto vmt = g->srvs.find(std::make_pair(plook.post.vhs_mask, 0));
+                                        if (vmt != g->srvs.end()) items.back().aux12_srv = vmt->second;
+                                    }
+                                }
+                                if (plook.post.iris_on && plook.post.iris_mask_on && plook.post.iris_mask) {
+                                    auto imt = g->srvs.find(std::make_pair(plook.post.iris_mask, 0));
+                                    if (imt != g->srvs.end()) items.back().aux13_srv = imt->second;
+                                }
+                                if (plook.post.refl_on && plook.post.refl_mask_on && plook.post.refl_mask) {
+                                    auto rmt = g->srvs.find(std::make_pair(plook.post.refl_mask, 0));
+                                    if (rmt != g->srvs.end()) items.back().aux14_srv = rmt->second;
+                                }
+                                if (plook.post.nitro_on && plook.post.nitro_noise) {
+                                    auto nnt = g->srvs.find(std::make_pair(plook.post.nitro_noise, 0));
+                                    if (nnt != g->srvs.end()) items.back().aux15_srv = nnt->second;
+                                }
+                                if (plook.post.nitro_on && plook.post.nitro_mask_on && plook.post.nitro_mask) {
+                                    auto nmt = g->srvs.find(std::make_pair(plook.post.nitro_mask, 0));
+                                    if (nmt != g->srvs.end()) items.back().aux16_srv = nmt->second;
+                                }
+                                if (plook.post.fire_on && plook.post.fire_flow) {
+                                    auto fft = g->srvs.find(std::make_pair(plook.post.fire_flow, 0));
+                                    if (fft != g->srvs.end()) items.back().aux17_srv = fft->second;
+                                }
+                                if (plook.post.fire_on && plook.post.fire_noise) {
+                                    auto fnt = g->srvs.find(std::make_pair(plook.post.fire_noise, 0));
+                                    if (fnt != g->srvs.end()) items.back().aux18_srv = fnt->second;
+                                }
+                                if (plook.post.dp_on && plook.post.dp_depth) {
+                                    auto dit = g->srvs.find(std::make_pair(plook.post.dp_depth, 0));
+                                    if (dit != g->srvs.end()) items.back().aux19_srv = dit->second;
+                                }
+                                if (plook.post.dp_on && plook.post.dp_mask_on && plook.post.dp_mask) {
+                                    auto dmt = g->srvs.find(std::make_pair(plook.post.dp_mask, 0));
+                                    if (dmt != g->srvs.end()) items.back().aux20_srv = dmt->second;
+                                }
+                                if (plook.post.sw_on && plook.post.sw_mask_on && plook.post.sw_mask_tex) {
+                                    auto smt = g->srvs.find(std::make_pair(plook.post.sw_mask_tex, 0));
+                                    if (smt != g->srvs.end()) items.back().aux21_srv = smt->second;
+                                }
+                                if (plook.post.sw_on && plook.post.sw_noise && plook.post.sw_noise_tex) {
+                                    auto snt = g->srvs.find(std::make_pair(plook.post.sw_noise_tex, 0));
+                                    if (snt != g->srvs.end()) items.back().aux22_srv = snt->second;
+                                }
+                                if (plook.post.wc_on) {
+                                    auto wcsrv = [&](const Texture *t) -> ID3D11ShaderResourceView * {
+                                        if (!t) return nullptr;
+                                        auto it2 = g->srvs.find(std::make_pair(t, 0));
+                                        return it2 != g->srvs.end() ? it2->second : nullptr;
+                                    };
+                                    if (plook.post.wc_mask_on) items.back().aux23_srv = wcsrv(plook.post.wc_mask_tex);
+                                    items.back().aux24_srv = wcsrv(plook.post.wc_pattern_tex);
+                                    items.back().aux25_srv = wcsrv(plook.post.wc_noise_tex);
+                                    items.back().aux26_srv = wcsrv(plook.post.wc_offset_tex);
+                                    items.back().aux27_srv = wcsrv(plook.post.wc_glow_tex);
+                                }
+                                if (plook.post.tw_on && plook.post.tw_mask_on && plook.post.tw_mask_tex) {
+                                    auto tmt = g->srvs.find(std::make_pair(plook.post.tw_mask_tex, 0));
+                                    if (tmt != g->srvs.end()) items.back().aux28_srv = tmt->second;
+                                }
+                                if (plook.post.tw_on && plook.post.tw_noise && plook.post.tw_noise_tex) {
+                                    auto tnt = g->srvs.find(std::make_pair(plook.post.tw_noise_tex, 0));
+                                    if (tnt != g->srvs.end()) items.back().aux29_srv = tnt->second;
+                                }
+                                if (plook.post.xr_on) {
+                                    auto xrsrv = [&](const Texture *t) -> ID3D11ShaderResourceView * {
+                                        if (!t) return nullptr;
+                                        auto it2 = g->srvs.find(std::make_pair(t, 0));
+                                        return it2 != g->srvs.end() ? it2->second : nullptr;
+                                    };
+                                    items.back().aux30_srv = xrsrv(plook.post.xr_blend_tex);
+                                    items.back().aux31_srv = xrsrv(plook.post.xr_sprite_tex);
+                                    if (plook.post.xr_opmask) items.back().aux32_srv = xrsrv(plook.post.xr_opmask_tex);
+                                }
+                    
                     cursor += 6;
                 }
                 /* M3.2r: channel submeshes drawn after the primary mesh, alpha scaled by extra-track weight. */
@@ -33679,6 +34203,125 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                         }
                         for (int k = 0; k < 6; k++) verts[cursor + k] = c4[order[k]];
                         items.push_back({cursor, cit->second, ctx->nearest, false, 0, false, 0.05f, 1.0f, nullptr, false, 0, 0, 0, plook.xf, plook.post});
+                                if (plook.post.shake_on && plook.post.shake_mask) {
+                                    auto mit = g->srvs.find(std::make_pair(plook.post.shake_mask, 0));
+                                    if (mit != g->srvs.end()) items.back().aux_srv = mit->second;
+                                }
+                                if (plook.post.grain_on && plook.post.grain_noise) {
+                                    auto git = g->srvs.find(std::make_pair(plook.post.grain_noise, 0));
+                                    if (git != g->srvs.end()) items.back().aux2_srv = git->second;
+                                }
+                                if (plook.post.foliage_on && plook.post.foliage_noise) {
+                                    auto fit = g->srvs.find(std::make_pair(plook.post.foliage_noise, 0));
+                                    if (fit != g->srvs.end()) items.back().aux3_srv = fit->second;
+                                }
+                                if (plook.post.ripple_on && plook.post.ripple_normal) {
+                                    auto rit = g->srvs.find(std::make_pair(plook.post.ripple_normal, 0));
+                                    if (rit != g->srvs.end()) items.back().aux4_srv = rit->second;
+                                    if (plook.post.ripple_mask) {
+                                        auto rmt = g->srvs.find(std::make_pair(plook.post.ripple_mask, 0));
+                                        if (rmt != g->srvs.end()) items.back().aux5_srv = rmt->second;
+                                    }
+                                }
+                                if (plook.post.flow_on && plook.post.flow_mask) {
+                                    auto flm = g->srvs.find(std::make_pair(plook.post.flow_mask, 0));
+                                    if (flm != g->srvs.end()) items.back().aux6_srv = flm->second;
+                                    if (plook.post.flow_phase) {
+                                        auto flp = g->srvs.find(std::make_pair(plook.post.flow_phase, 0));
+                                        if (flp != g->srvs.end()) items.back().aux7_srv = flp->second;
+                                    }
+                                }
+                                if (plook.post.spin_on && plook.post.spin_mask) {
+                                    auto spm = g->srvs.find(std::make_pair(plook.post.spin_mask, 0));
+                                    if (spm != g->srvs.end()) items.back().aux8_srv = spm->second;
+                                }
+                                if (plook.post.cloud_on && plook.post.cloud_noise) {
+                                    auto cit = g->srvs.find(std::make_pair(plook.post.cloud_noise, 0));
+                                    if (cit != g->srvs.end()) items.back().aux9_srv = cit->second;
+                                    if (plook.post.cloud_mask) {
+                                        auto cmt = g->srvs.find(std::make_pair(plook.post.cloud_mask, 0));
+                                        if (cmt != g->srvs.end()) items.back().aux10_srv = cmt->second;
+                                    }
+                                }
+                                if (plook.post.vhs_on && plook.post.vhs_noise) {
+                                    auto vit = g->srvs.find(std::make_pair(plook.post.vhs_noise, 0));
+                                    if (vit != g->srvs.end()) items.back().aux11_srv = vit->second;
+                                    if (plook.post.vhs_mask) {
+                                        auto vmt = g->srvs.find(std::make_pair(plook.post.vhs_mask, 0));
+                                        if (vmt != g->srvs.end()) items.back().aux12_srv = vmt->second;
+                                    }
+                                }
+                                if (plook.post.iris_on && plook.post.iris_mask_on && plook.post.iris_mask) {
+                                    auto imt = g->srvs.find(std::make_pair(plook.post.iris_mask, 0));
+                                    if (imt != g->srvs.end()) items.back().aux13_srv = imt->second;
+                                }
+                                if (plook.post.refl_on && plook.post.refl_mask_on && plook.post.refl_mask) {
+                                    auto rmt = g->srvs.find(std::make_pair(plook.post.refl_mask, 0));
+                                    if (rmt != g->srvs.end()) items.back().aux14_srv = rmt->second;
+                                }
+                                if (plook.post.nitro_on && plook.post.nitro_noise) {
+                                    auto nnt = g->srvs.find(std::make_pair(plook.post.nitro_noise, 0));
+                                    if (nnt != g->srvs.end()) items.back().aux15_srv = nnt->second;
+                                }
+                                if (plook.post.nitro_on && plook.post.nitro_mask_on && plook.post.nitro_mask) {
+                                    auto nmt = g->srvs.find(std::make_pair(plook.post.nitro_mask, 0));
+                                    if (nmt != g->srvs.end()) items.back().aux16_srv = nmt->second;
+                                }
+                                if (plook.post.fire_on && plook.post.fire_flow) {
+                                    auto fft = g->srvs.find(std::make_pair(plook.post.fire_flow, 0));
+                                    if (fft != g->srvs.end()) items.back().aux17_srv = fft->second;
+                                }
+                                if (plook.post.fire_on && plook.post.fire_noise) {
+                                    auto fnt = g->srvs.find(std::make_pair(plook.post.fire_noise, 0));
+                                    if (fnt != g->srvs.end()) items.back().aux18_srv = fnt->second;
+                                }
+                                if (plook.post.dp_on && plook.post.dp_depth) {
+                                    auto dit = g->srvs.find(std::make_pair(plook.post.dp_depth, 0));
+                                    if (dit != g->srvs.end()) items.back().aux19_srv = dit->second;
+                                }
+                                if (plook.post.dp_on && plook.post.dp_mask_on && plook.post.dp_mask) {
+                                    auto dmt = g->srvs.find(std::make_pair(plook.post.dp_mask, 0));
+                                    if (dmt != g->srvs.end()) items.back().aux20_srv = dmt->second;
+                                }
+                                if (plook.post.sw_on && plook.post.sw_mask_on && plook.post.sw_mask_tex) {
+                                    auto smt = g->srvs.find(std::make_pair(plook.post.sw_mask_tex, 0));
+                                    if (smt != g->srvs.end()) items.back().aux21_srv = smt->second;
+                                }
+                                if (plook.post.sw_on && plook.post.sw_noise && plook.post.sw_noise_tex) {
+                                    auto snt = g->srvs.find(std::make_pair(plook.post.sw_noise_tex, 0));
+                                    if (snt != g->srvs.end()) items.back().aux22_srv = snt->second;
+                                }
+                                if (plook.post.wc_on) {
+                                    auto wcsrv = [&](const Texture *t) -> ID3D11ShaderResourceView * {
+                                        if (!t) return nullptr;
+                                        auto it2 = g->srvs.find(std::make_pair(t, 0));
+                                        return it2 != g->srvs.end() ? it2->second : nullptr;
+                                    };
+                                    if (plook.post.wc_mask_on) items.back().aux23_srv = wcsrv(plook.post.wc_mask_tex);
+                                    items.back().aux24_srv = wcsrv(plook.post.wc_pattern_tex);
+                                    items.back().aux25_srv = wcsrv(plook.post.wc_noise_tex);
+                                    items.back().aux26_srv = wcsrv(plook.post.wc_offset_tex);
+                                    items.back().aux27_srv = wcsrv(plook.post.wc_glow_tex);
+                                }
+                                if (plook.post.tw_on && plook.post.tw_mask_on && plook.post.tw_mask_tex) {
+                                    auto tmt = g->srvs.find(std::make_pair(plook.post.tw_mask_tex, 0));
+                                    if (tmt != g->srvs.end()) items.back().aux28_srv = tmt->second;
+                                }
+                                if (plook.post.tw_on && plook.post.tw_noise && plook.post.tw_noise_tex) {
+                                    auto tnt = g->srvs.find(std::make_pair(plook.post.tw_noise_tex, 0));
+                                    if (tnt != g->srvs.end()) items.back().aux29_srv = tnt->second;
+                                }
+                                if (plook.post.xr_on) {
+                                    auto xrsrv = [&](const Texture *t) -> ID3D11ShaderResourceView * {
+                                        if (!t) return nullptr;
+                                        auto it2 = g->srvs.find(std::make_pair(t, 0));
+                                        return it2 != g->srvs.end() ? it2->second : nullptr;
+                                    };
+                                    items.back().aux30_srv = xrsrv(plook.post.xr_blend_tex);
+                                    items.back().aux31_srv = xrsrv(plook.post.xr_sprite_tex);
+                                    if (plook.post.xr_opmask) items.back().aux32_srv = xrsrv(plook.post.xr_opmask_tex);
+                                }
+                    
                         cursor += 6;
                     }
                     if (overflow) break;
@@ -40029,6 +40672,61 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(ws3);
                 fb_win_scene_close(ws3);
+            }
+        }
+        /* M3.61 puppet spatial effect GPU vs CPU at 256x144. */
+        if (result == 0) {
+            const char *tdir = "tests/fixtures/we-puppetfx";
+            FbScene *tls = nullptr;
+            char tdiag[4096];
+            tdiag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)tdir, strlen(tdir), &tls, tdiag, sizeof(tdiag)) != 0 || !tls) {
+                result = -358;
+            } else {
+                if (strstr(tdiag, "only tint/opacity/brightness effects apply to puppet layers") != nullptr) {
+                    fb_win_scene_close(tls);
+                    result = -358;
+                } else if (fb_win_scene_gpu_prepare(tls, dev, ctx, nullptr, 0) != 0) {
+                    fb_win_scene_close(tls);
+                    result = -358;
+                } else {
+                    const int W = 256, H = 144;
+                    std::vector<uint8_t> cpu((size_t)W * H * 4);
+                    if (fb_win_scene_compose(tls, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                        fb_win_scene_gpu_release(tls);
+                        fb_win_scene_close(tls);
+                        result = -359;
+                    } else {
+                        fb_win_scene_set_time(tls, 0.0);
+                        if (fb_win_scene_gpu_draw(tls, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                            fb_win_scene_gpu_release(tls);
+                            fb_win_scene_close(tls);
+                            result = -359;
+                        } else {
+                            ctx->CopyResource(staging, target);
+                            D3D11_MAPPED_SUBRESOURCE mt = {};
+                            HRESULT hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mt);
+                            if (FAILED(hr) || !mt.pData) {
+                                fb_win_scene_gpu_release(tls);
+                                fb_win_scene_close(tls);
+                                result = -359;
+                            } else {
+                                size_t badT = 0; int mdT = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mt.pData), mt.RowPitch,
+                                                    cpu.data(), W, H, &badT, &mdT)) {
+                                    ctx->Unmap(staging, 0);
+                                    fb_win_scene_gpu_release(tls);
+                                    fb_win_scene_close(tls);
+                                    result = -360;
+                                } else {
+                                    ctx->Unmap(staging, 0);
+                                }
+                            }
+                        }
+                    }
+                    fb_win_scene_gpu_release(tls);
+                    fb_win_scene_close(tls);
+                }
             }
         }
     } while (0);
