@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -10607,7 +10608,7 @@ static bool glsl_tokenize(const std::string &src, std::vector<GlslTok> &out, std
             }
         }
         if (matched) continue;
-        static const std::string singles = "+-*/(){}[],;.=<>!?:";
+        static const std::string singles = "+-*/%(){}[],;.=<>!?:";
         if (singles.find((char)c) != std::string::npos) {
             GlslTok t;
             t.kind = GlslTok::Sym;
@@ -10751,7 +10752,7 @@ struct GlslParser {
     }
     GlslExprP parse_mul() {
         auto e = parse_unary();
-        while (err.empty() && (is_sym("*") || is_sym("/"))) {
+        while (err.empty() && (is_sym("*") || is_sym("/") || is_sym("%"))) {
             auto b = mk(GlslExpr::Binary);
             b->s = cur().s;
             pos++;
@@ -10845,7 +10846,7 @@ struct GlslParser {
         return out;
     }
     GlslStmtP parse_stmt() {
-        if (is_id("const") && pk(1).kind == GlslTok::Id && is_type_name(pk(1).s)) pos++; /* local const qualifier */
+        if ((is_id("const") || is_id("in") || is_id("out") || is_id("inout")) && pk(1).kind == GlslTok::Id && is_type_name(pk(1).s)) pos++; /* local const/in qualifier */
         if (is_sym("{")) {
             auto b = std::make_shared<GlslStmt>();
             b->kind = GlslStmt::Block;
@@ -11595,7 +11596,7 @@ static bool glsl_parse(const std::string &src, GlslProgram &prog, std::string &e
             int array_size = 1;
             if (p.is_sym("[")) {
                 p.pos++;
-                if (p.cur().kind != GlslTok::Num || p.cur().num < 1.0 || p.cur().num > 32.0) {
+                if (p.cur().kind != GlslTok::Num || p.cur().num < 1.0 || p.cur().num > 64.0) {
                     err = "expected uniform array size";
                     return false;
                 }
@@ -11736,7 +11737,7 @@ static bool glsl_parse(const std::string &src, GlslProgram &prog, std::string &e
             std::vector<std::pair<std::string, std::string>> params;
             if (!p.is_sym(")")) {
                 for (;;) {
-                    if (p.is_id("const")) p.pos++;
+                    if (p.is_id("const") || p.is_id("in") || p.is_id("out") || p.is_id("inout")) p.pos++;
                     if (p.cur().kind != GlslTok::Id || !p.is_type_name(p.cur().s)) {
                         err = "expected parameter type";
                         return false;
@@ -11870,7 +11871,7 @@ static std::string glsl_type_of(const GlslExpr &e, const GlslProgram *prog,
             e.s == "sin" || e.s == "cos" || e.s == "tan")
             return "float";
         if (e.s == "atan" && e.args.size() == 1) return "float";
-        if (e.s == "normalize" || e.s == "reflect" || e.s == "clamp" || e.s == "mix" || e.s == "mod" ||
+        if (e.s == "normalize" || e.s == "reflect" || e.s == "clamp" || e.s == "mix" || e.s == "lerp" || e.s == "mod" ||
             e.s == "atan" || e.s == "min" || e.s == "max" || e.s == "pow" || e.s == "step" || e.s == "smoothstep") {
             if (!e.args.empty()) return glsl_type_of(*e.args[0], prog, tv);
             return "float";
@@ -12255,8 +12256,8 @@ static bool glsl_compile_shaderfx(const std::string &src, ShaderFx &fx, std::str
     int slots = 0;
     for (const ShaderUniform &su : out.uniforms) slots += su.rows;
     for (const ShaderArrayUniform &au : out.array_uniforms) slots += au.count;
-    if (slots > 16) {
-        err = "too many uniform slots (max 16)";
+    if (slots > 256) {
+        err = "too many uniform slots (max 256)";
         return false;
     }
     std::string h;
@@ -12345,8 +12346,8 @@ static bool glsl_compile_vertexfx(const std::string &src, ShaderFx &fx, std::str
     int slots = 0;
     for (const ShaderUniform &su : out.uniforms) slots += su.rows;
     for (const ShaderArrayUniform &au : out.array_uniforms) slots += au.count;
-    if (slots > 16) {
-        err = "too many uniform slots (max 16)";
+    if (slots > 256) {
+        err = "too many uniform slots (max 256)";
         return false;
     }
     std::string h;
@@ -12485,6 +12486,7 @@ static GlslVal glsl_binary(const GlslVal &a, const GlslVal &b, const std::string
         else if (op == "-") r.v[i] = x - y;
         else if (op == "*") r.v[i] = x * y;
         else if (op == "/") r.v[i] = y != 0.0f ? x / y : 0.0f;
+        else if (op == "%") r.v[i] = y != 0.0f ? x - y * std::floor(x / y) : 0.0f;
         else r.v[i] = 0.0f;
     }
     return r;
@@ -12935,7 +12937,7 @@ static bool glsl_eval_expr(const GlslExpr &e, GlslEvalEnv &env, GlslVal &out) {
         };
         if (e.s == "abs") return unary([](float x) { return std::fabs(x); });
         if (e.s == "floor") return unary([](float x) { return std::floor(x); });
-        if (e.s == "fract") return unary([](float x) { return x - std::floor(x); });
+        if (e.s == "fract" || e.s == "frac") return unary([](float x) { return x - std::floor(x); });
         if (e.s == "sin") return unary([](float x) { return std::sin(x); });
         if (e.s == "cos") return unary([](float x) { return std::cos(x); });
         if (e.s == "sqrt") return unary([](float x) { return x > 0.0f ? std::sqrt(x) : 0.0f; });
@@ -12949,7 +12951,7 @@ static bool glsl_eval_expr(const GlslExpr &e, GlslEvalEnv &env, GlslVal &out) {
         if (e.s == "sign")
             return unary([](float x) { return x > 0.0f ? 1.0f : (x < 0.0f ? -1.0f : 0.0f); });
         if (e.s == "round") return unary([](float x) { return std::round(x); });
-        if (e.s == "atan") {
+        if (e.s == "atan" || e.s == "atan2") {
             if (a.size() >= 2) {
                 out.n = std::max(a[0].n, a[1].n);
                 for (int i = 0; i < out.n; i++) out.v[i] = std::atan2(glsl_comp(a[0], i), glsl_comp(a[1], i));
@@ -13005,7 +13007,7 @@ static bool glsl_eval_expr(const GlslExpr &e, GlslEvalEnv &env, GlslVal &out) {
             out = glsl_vnum(s);
             return true;
         }
-        if (e.s == "mix" && a.size() >= 3) {
+        if ((e.s == "mix" || e.s == "lerp") && a.size() >= 3) {
             out.n = std::max(a[0].n, std::max(a[1].n, a[2].n));
             for (int i = 0; i < out.n; i++) {
                 const float x = glsl_comp(a[0], i), y = glsl_comp(a[1], i), t = glsl_comp(a[2], i);
@@ -13364,6 +13366,84 @@ static void fb_shaderfx_apply_cpu(const float *src, float *dst, int w, int h, co
     }
 }
 
+static bool fb_vfs_shader_exists(const Vfs &vfs, const std::string &base, const std::string &rel) {
+    /* True if rel (or rel + extension) resolves through the VFS (incl. stock assets). */
+    const char *exts[] = {"", ".frag", ".glsl", ".vert"};
+    const char *prefixes[] = {"", "shaders/"};
+    for (const char *pref : prefixes) {
+        for (const char *e : exts) {
+            std::string c = std::string(pref) + rel + e;
+            if (base.empty()) {
+                if (fb_vfs_exists(vfs, c)) return true;
+            } else {
+                if (fb_vfs_exists(vfs, base + "/" + c)) return true;
+            }
+        }
+    }
+    return false;
+}
+static bool fb_passes_have_custom_shader(const Json *passes, const Vfs &vfs, int depth = 0) {
+    if (!passes || passes->type != Json::Arr || depth > 4) return false;
+    for (const Json &p : passes->a) {
+        if (p.type != Json::Obj) continue;
+        /* materials array / material string indirection */
+        std::string mat;
+        if (p.get("material") && fb_json_str(p.get("material"), mat) && !mat.empty()) {
+            Json mdef;
+            if (fb_load_json_vfs(vfs, mat, mdef) && mdef.type == Json::Obj) {
+                if (fb_passes_have_custom_shader(mdef.get("passes"), vfs, depth + 1)) return true;
+                /* material json might itself be a pass container with shader */
+                std::string sh;
+                if (mdef.get("shader") && fb_json_str(mdef.get("shader"), sh) && !sh.empty()) {
+                    std::string ls;
+                    for (char ch : sh) ls.push_back((char)std::tolower((unsigned char)ch));
+                    if ((ls.size() >= 5 && ls.compare(ls.size() - 5, 5, ".frag") == 0) ||
+                        (ls.size() >= 5 && ls.compare(ls.size() - 5, 5, ".glsl") == 0) ||
+                        fb_vfs_shader_exists(vfs, "", sh))
+                        return true;
+                }
+            }
+        }
+        if (const Json *mats = p.get("materials"); mats && mats->type == Json::Arr) {
+            for (const Json &m : mats->a) {
+                std::string mpath;
+                if (!fb_json_str(&m, mpath) || mpath.empty()) continue;
+                Json mdef;
+                if (fb_load_json_vfs(vfs, mpath, mdef) && mdef.type == Json::Obj) {
+                    if (fb_passes_have_custom_shader(mdef.get("passes"), vfs, depth + 1)) return true;
+                }
+            }
+        }
+        /* shaders array */
+        if (const Json *shs = p.get("shaders"); shs && shs->type == Json::Arr) {
+            for (const Json &s : shs->a) {
+                std::string sh;
+                if (!fb_json_str(&s, sh) || sh.empty()) continue;
+                std::string ls;
+                for (char ch : sh) ls.push_back((char)std::tolower((unsigned char)ch));
+                if ((ls.size() >= 5 && ls.compare(ls.size() - 5, 5, ".frag") == 0) ||
+                    (ls.size() >= 5 && ls.compare(ls.size() - 5, 5, ".glsl") == 0) ||
+                    fb_vfs_shader_exists(vfs, "", sh))
+                    return true;
+            }
+        }
+        std::string sh;
+        if (p.get("shader") && fb_json_str(p.get("shader"), sh) && !sh.empty()) {
+            std::string ls;
+            for (char ch : sh) ls.push_back((char)std::tolower((unsigned char)ch));
+            if ((ls.size() >= 5 && ls.compare(ls.size() - 5, 5, ".frag") == 0) ||
+                (ls.size() >= 5 && ls.compare(ls.size() - 5, 5, ".glsl") == 0) ||
+                fb_vfs_shader_exists(vfs, "", sh))
+                return true;
+        }
+        /* vertexshader alone can mark a custom shader pass */
+        std::string vs;
+        if (p.get("vertexshader") && fb_json_str(p.get("vertexshader"), vs) && !vs.empty() &&
+            (fb_vfs_shader_exists(vfs, "", vs)))
+            return true;
+    }
+    return false;
+}
 static int fb_detect_effect_kind(const std::string &file, const Vfs &vfs) {
     int k = fb_effect_kind_token(file);
     if (k >= 0) return k;
@@ -13374,32 +13454,21 @@ static int fb_detect_effect_kind(const std::string &file, const Vfs &vfs) {
         k = fb_effect_kind_token(nm);
         if (k >= 0) return k;
     }
-    const Json *passes = def.get("passes");
-    if (passes && passes->type == Json::Arr) {
-        for (const Json &p : passes->a) {
-            if (p.type != Json::Obj) continue;
-            std::string mat;
-            if (p.get("material") && fb_json_str(p.get("material"), mat)) {
-                k = fb_effect_kind_token(mat);
-                if (k >= 0) return k;
-            }
-            if (const Json *mats = p.get("materials"); mats && mats->type == Json::Arr) {
-                for (const Json &m : mats->a)
-                    if (fb_json_str(&m, mat)) {
-                        k = fb_effect_kind_token(mat);
-                        if (k >= 0) return k;
-                    }
-            }
+    /* top-level shaders array */
+    if (const Json *shs = def.get("shaders"); shs && shs->type == Json::Arr) {
+        for (const Json &s : shs->a) {
             std::string sh;
-            if (p.get("shader") && fb_json_str(p.get("shader"), sh) && !sh.empty()) {
+            if (fb_json_str(&s, sh) && !sh.empty()) {
                 std::string ls;
                 for (char ch : sh) ls.push_back((char)std::tolower((unsigned char)ch));
                 if ((ls.size() >= 5 && ls.compare(ls.size() - 5, 5, ".frag") == 0) ||
-                    (ls.size() >= 5 && ls.compare(ls.size() - 5, 5, ".glsl") == 0))
+                    (ls.size() >= 5 && ls.compare(ls.size() - 5, 5, ".glsl") == 0) ||
+                    fb_vfs_shader_exists(vfs, "", sh))
                     return (int)EffectKind::CustomShader;
             }
         }
     }
+    if (fb_passes_have_custom_shader(def.get("passes"), vfs)) return (int)EffectKind::CustomShader;
     return -1;
 }
 
@@ -15945,21 +16014,93 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &tex
              * extra sampler2D names to project textures). */
             std::vector<std::shared_ptr<ShaderFx>> passes;
             std::string fail_msg;
+            /* Resolve material indirection: a pass may reference a material JSON whose passes
+             * carry the shader (Workshop layout). Collect the effective pass list. */
+            const Json *eff_passes = def_passes;
+            std::vector<Json> mat_passes_storage;
+            /* We iterate over def_passes; if a pass has "material", load it and use its passes. */
             if (def_passes && def_passes->type == Json::Arr) {
                 std::string effdir;
                 size_t sl = file.find_last_of('/');
                 if (sl != std::string::npos) effdir = file.substr(0, sl);
                 for (const Json &p : def_passes->a) {
                     if (p.type != Json::Obj) continue;
+                    std::string mat;
+                    if (p.get("material") && fb_json_str(p.get("material"), mat) && !mat.empty()) {
+                        Json mdef;
+                        std::string merr;
+                        if (fb_load_json_vfs(vfs, mat, mdef) && mdef.type == Json::Obj && mdef.get("passes") &&
+                            mdef.get("passes")->type == Json::Arr) {
+                            for (const Json &mp : mdef.get("passes")->a) mat_passes_storage.push_back(mp);
+                            continue;
+                        }
+                    }
+                    if (const Json *mats = p.get("materials"); mats && mats->type == Json::Arr) {
+                        bool loaded = false;
+                        for (const Json &m : mats->a) {
+                            std::string mpath;
+                            if (!fb_json_str(&m, mpath) || mpath.empty()) continue;
+                            Json mdef;
+                            if (fb_load_json_vfs(vfs, mpath, mdef) && mdef.type == Json::Obj && mdef.get("passes") &&
+                                mdef.get("passes")->type == Json::Arr) {
+                                for (const Json &mp : mdef.get("passes")->a) mat_passes_storage.push_back(mp);
+                                loaded = true;
+                            }
+                        }
+                        if (loaded) continue;
+                    }
+                    /* pass-through (already has shader or other) */
+                    mat_passes_storage.push_back(p);
+                }
+            }
+            const Json *iter_passes = nullptr;
+            Json iter_arr;
+            if (!mat_passes_storage.empty()) {
+                iter_arr.type = Json::Arr;
+                iter_arr.a = mat_passes_storage;
+                iter_passes = &iter_arr;
+            } else {
+                iter_passes = def_passes;
+            }
+            if (iter_passes && iter_passes->type == Json::Arr) {
+                std::string effdir;
+                size_t sl = file.find_last_of('/');
+                if (sl != std::string::npos) effdir = file.substr(0, sl);
+                for (const Json &p : iter_passes->a) {
+                    if (p.type != Json::Obj) continue;
                     std::string shader_rel;
-                    if (!p.get("shader") || !fb_json_str(p.get("shader"), shader_rel) || shader_rel.empty()) continue;
+                    /* material indirection may leave a pass without shader; skip */
+                    if (!p.get("shader") || !fb_json_str(p.get("shader"), shader_rel) || shader_rel.empty()) {
+                        /* maybe shaders array */
+                        if (const Json *shs = p.get("shaders"); shs && shs->type == Json::Arr && !shs->a.empty()) {
+                            if (fb_json_str(&shs->a[0], shader_rel) == false || shader_rel.empty()) continue;
+                        } else {
+                            continue;
+                        }
+                    }
+                    /* candidate paths, including extension variants */
+                    auto addc_ext = [&](std::vector<std::string> &cc, const std::string &base) {
+                        const char *exts[] = {"", ".frag", ".glsl"};
+                        for (const char *e : exts) {
+                            std::string s = base;
+                            /* avoid double extension */
+                            std::string ls;
+                            for (char ch : s) ls.push_back((char)std::tolower((unsigned char)ch));
+                            bool hasext = (ls.size() >= 5 && (ls.compare(ls.size()-5,5,".frag")==0 || ls.compare(ls.size()-5,5,".glsl")==0));
+                            if (!hasext) s += e;
+                            if (std::find(cc.begin(), cc.end(), s) == cc.end()) cc.push_back(s);
+                        }
+                    };
                     std::vector<std::string> cands;
                     auto addc = [&](const std::string &s) {
-                        if (!s.empty() && std::find(cands.begin(), cands.end(), s) == cands.end()) cands.push_back(s);
+                        if (s.empty()) return;
+                        if (std::find(cands.begin(), cands.end(), s) == cands.end()) cands.push_back(s);
                     };
                     addc(shader_rel);
-                    if (!effdir.empty()) addc(effdir + "/" + shader_rel);
+                    addc_ext(cands, shader_rel);
+                    if (!effdir.empty()) { addc(effdir + "/" + shader_rel); addc_ext(cands, effdir + "/" + shader_rel); }
                     addc("shaders/" + shader_rel);
+                    addc_ext(cands, "shaders/" + shader_rel);
                     std::string src, got_path;
                     for (const auto &c : cands) {
                         std::vector<uint8_t> bytes;
@@ -15974,15 +16115,208 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &tex
                         fail_msg = "shader '" + shader_rel + "' not found";
                         break;
                     }
+                    /* Combo injection: defaults from // [COMBO] comments + instance/def combos. */
+                    std::map<std::string, std::string> combovals;
+                    /* parse defaults from source comments */
+                    {
+                        size_t posc = 0;
+                        while (true) {
+                            size_t cmt = src.find("// [COMBO]", posc);
+                            if (cmt == std::string::npos) break;
+                            size_t nl = src.find('\n', cmt);
+                            if (nl == std::string::npos) nl = src.size();
+                            std::string line = src.substr(cmt, nl - cmt);
+                            /* extract JSON after // [COMBO] */
+                            size_t brace = line.find('{');
+                            if (brace != std::string::npos) {
+                                size_t endb = line.rfind('}');
+                                if (endb != std::string::npos && endb > brace) {
+                                    std::string jstr = line.substr(brace, endb - brace + 1);
+                                    Json cj;
+                                    std::string cerr;
+                                    if (fb_parse_json((const uint8_t*)jstr.data(), jstr.size(), cj, cerr) && cj.type == Json::Obj) {
+                                        std::string cname;
+                                        if (cj.get("combo") && fb_json_str(cj.get("combo"), cname) && !cname.empty()) {
+                                            /* default value */
+                                            const Json *dv = cj.get("default");
+                                            std::string dstr;
+                                            if (dv) {
+                                                if (dv->type == Json::Num) {
+                                                    char buf[64];
+                                                    snprintf(buf, sizeof(buf), "%.0f", dv->n);
+                                                    dstr = buf;
+                                                } else if (dv->type == Json::Str) {
+                                                    dstr = dv->s;
+                                                } else if (dv->type == Json::Bool) {
+                                                    dstr = dv->b ? "1" : "0";
+                                                }
+                                            }
+                                            if (dstr.empty()) dstr = "0";
+                                            if (combovals.find(cname) == combovals.end()) combovals[cname] = dstr;
+                                        }
+                                    }
+                                }
+                            }
+                            posc = nl + 1;
+                        }
+                    }
+                    /* override with def_passes combos (material or effect) */
+                    const Json *cb = p.get("combos");
+                    if (cb && cb->type == Json::Obj) {
+                        for (const auto &kv : cb->o) {
+                            std::string v;
+                            if (kv.second.type == Json::Num) { char b[64]; snprintf(b,sizeof(b),"%.0f",kv.second.n); v=b; }
+                            else if (kv.second.type == Json::Str) v = kv.second.s;
+                            else if (kv.second.type == Json::Bool) v = kv.second.b ? "1" : "0";
+                            if (!v.empty()) combovals[kv.first] = v;
+                        }
+                    }
+                    /* override with inst_passes combos */
+                    if (inst_passes && inst_passes->type == Json::Arr) {
+                        for (const Json &ip : inst_passes->a) {
+                            if (ip.type != Json::Obj) continue;
+                            const Json *icb = ip.get("combos");
+                            if (icb && icb->type == Json::Obj) {
+                                for (const auto &kv : icb->o) {
+                                    std::string v;
+                                    if (kv.second.type == Json::Num) { char b[64]; snprintf(b,sizeof(b),"%.0f",kv.second.n); v=b; }
+                                    else if (kv.second.type == Json::Str) v = kv.second.s;
+                                    else if (kv.second.type == Json::Bool) v = kv.second.b ? "1" : "0";
+                                    if (!v.empty()) combovals[kv.first] = v;
+                                }
+                            }
+                        }
+                    }
+                    /* normalize texSample2D -> texture2D; uint -> int */
+                    std::string norm_src = src;
+                    {
+                        size_t posn = 0;
+                        while ((posn = norm_src.find("texSample2D", posn)) != std::string::npos) {
+                            norm_src.replace(posn, 11, "texture2D");
+                            posn += 10;
+                        }
+                        /* uint -> int */
+                        size_t pu = 0;
+                        while ((pu = norm_src.find("uint", pu)) != std::string::npos) {
+                            /* ensure word boundary */
+                            bool leftOk = (pu == 0) || !(std::isalnum((unsigned char)norm_src[pu-1]) || norm_src[pu-1]=='_');
+                            bool rightOk = (pu+4 >= norm_src.size()) || !(std::isalnum((unsigned char)norm_src[pu+4]) || norm_src[pu+4]=='_');
+                            if (leftOk && rightOk) {
+                                norm_src.replace(pu, 4, "int");
+                                pu += 4;
+                            } else {
+                                pu += 4;
+                            }
+                        }
+                    }
+                    /* include resolution */
+                    /* simple recursive include expander */
+                    std::function<std::string(const std::string&,int)> resolve_includes = [&](const std::string &s, int depth) -> std::string {
+                        if (depth > 8) return s;
+                        std::string out;
+                        size_t i = 0;
+                        while (i < s.size()) {
+                            size_t nl = s.find('\n', i);
+                            if (nl == std::string::npos) nl = s.size();
+                            std::string line = s.substr(i, nl - i);
+                            /* detect #include "..." */
+                            size_t p = line.find_first_not_of(" \t\r");
+                            if (p != std::string::npos && line[p] == '#') {
+                                size_t q = p + 1;
+                                while (q < line.size() && (line[q]==' '||line[q]=='\t')) q++;
+                                size_t ns = q;
+                                while (q < line.size() && (std::isalnum((unsigned char)line[q])||line[q]=='_')) q++;
+                                std::string dir = line.substr(ns, q-ns);
+                                if (dir == "include") {
+                                    /* extract quoted name */
+                                    size_t aq = line.find('"', q);
+                                    if (aq != std::string::npos) {
+                                        size_t bq = line.find('"', aq+1);
+                                        if (bq != std::string::npos) {
+                                            std::string incname = line.substr(aq+1, bq-aq-1);
+                                            /* try candidates */
+                                            std::vector<std::string> icands;
+                                            auto addic = [&](const std::string &x){ if(!x.empty() && std::find(icands.begin(),icands.end(),x)==icands.end()) icands.push_back(x); };
+                                            addic(incname);
+                                            if (!effdir.empty()) addic(effdir + "/" + incname);
+                                            addic("shaders/" + incname);
+                                            std::string incsrc;
+                                            for (const auto &ic : icands) {
+                                                std::vector<uint8_t> ib;
+                                                std::string ie;
+                                                if (fb_vfs_read(vfs, ic, ib, ie)) { incsrc.assign(ib.begin(),ib.end()); break; }
+                                            }
+                                            if (!incsrc.empty()) {
+                                                out += resolve_includes(incsrc, depth+1);
+                                                out += '\n';
+                                                i = nl + 1;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            out += line;
+                            out += '\n';
+                            i = nl + 1;
+                            if (nl == s.size()) break;
+                        }
+                        return out;
+                    };
+                    std::string resolved = resolve_includes(norm_src, 0);
+                    /* prepend combo defines */
+                    {
+                        size_t posn = 0;
+                        while ((posn = resolved.find("texSample2D", posn)) != std::string::npos) { resolved.replace(posn, 11, "texture2D"); posn += 10; }
+                        size_t pu = 0;
+                        while ((pu = resolved.find("uint", pu)) != std::string::npos) {
+                            bool leftOk = (pu == 0) || !(std::isalnum((unsigned char)resolved[pu-1]) || resolved[pu-1]=='_');
+                            bool rightOk = (pu+4 >= resolved.size()) || !(std::isalnum((unsigned char)resolved[pu+4]) || resolved[pu+4]=='_');
+                            if (leftOk && rightOk) resolved.replace(pu, 4, "int");
+                            pu += 4;
+                        }
+                        size_t pc = 0;
+                        while ((pc = resolved.find("CAST3(", pc)) != std::string::npos) { resolved.replace(pc, 6, "vec3("); pc += 6; }
+                    }
+                    std::string combo_prefix;
+                    for (const auto &kv : combovals) combo_prefix += "#define " + kv.first + " " + kv.second + "\n";
+                    std::string final_src = combo_prefix + resolved;
                     auto fx = std::make_shared<ShaderFx>();
                     std::string serr;
-                    if (!glsl_compile_shaderfx(src, *fx, serr)) {
+                    if (!glsl_compile_shaderfx(final_src, *fx, serr)) {
                         fail_msg = "shader '" + got_path + "' ignored (" + serr + ")";
                         break;
                     }
                     /* M3.4l: optional vertex stage for this pass ("vertexshader": path .vert/.glsl). */
                     std::string vs_rel;
-                    if (p.get("vertexshader") && fb_json_str(p.get("vertexshader"), vs_rel) && !vs_rel.empty()) {
+                    bool has_vs_field = p.get("vertexshader") && fb_json_str(p.get("vertexshader"), vs_rel) && !vs_rel.empty();
+                    /* auto-detect vertex shader by extension if not specified */
+                    if (!has_vs_field) {
+                        /* try replacing .frag/.glsl with .vert, or appending .vert */
+                        std::string base = shader_rel;
+                        /* strip extension */
+                        std::string ls;
+                        for (char ch : base) ls.push_back((char)std::tolower((unsigned char)ch));
+                        if (ls.size() >= 5 && (ls.compare(ls.size()-5,5,".frag")==0 || ls.compare(ls.size()-5,5,".glsl")==0)) base = base.substr(0, base.size()-5);
+                        std::vector<std::string> vtry;
+                        vtry.push_back(base + ".vert");
+                        vtry.push_back(base + ".glsl");
+                        for (const auto &vt : vtry) {
+                            std::vector<uint8_t> vb;
+                            std::string verr;
+                            if (fb_vfs_read(vfs, vt, vb, verr) || fb_vfs_read(vfs, "shaders/" + vt, vb, verr) || (!effdir.empty() && fb_vfs_read(vfs, effdir + "/" + vt, vb, verr))) {
+                                /* ensure candidate actually exists */
+                                std::vector<uint8_t> tb;
+                                std::string te;
+                                if (fb_vfs_read(vfs, vt, tb, te) || fb_vfs_read(vfs, "shaders/"+vt, tb, te) || (!effdir.empty() && fb_vfs_read(vfs, effdir+"/"+vt, tb, te))) {
+                                    vs_rel = vt;
+                                    has_vs_field = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (has_vs_field) {
                         std::vector<std::string> vcands;
                         auto addvc = [&](const std::string &s) {
                             if (!s.empty() && std::find(vcands.begin(), vcands.end(), s) == vcands.end())
@@ -16001,17 +16335,75 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &tex
                                 break;
                             }
                         }
+                        /* extension variants for vertex */
                         if (vsrc.empty()) {
-                            fail_msg = "vertex shader '" + vs_rel + "' not found";
-                            break;
+                            std::vector<std::string> vcands2;
+                            const char *exts[] = {"", ".vert", ".glsl"};
+                            for (const char *e : exts) {
+                                std::string s = vs_rel;
+                                std::string ls;
+                                for (char ch : s) ls.push_back((char)std::tolower((unsigned char)ch));
+                                bool hasext = (ls.size() >= 5 && (ls.compare(ls.size()-5,5,".vert")==0 || ls.compare(ls.size()-5,5,".glsl")==0));
+                                if (!hasext) s += e;
+                                if (std::find(vcands2.begin(), vcands2.end(), s) == vcands2.end()) vcands2.push_back(s);
+                            }
+                            for (const auto &s : vcands2) {
+                                std::vector<std::string> tries;
+                                tries.push_back(s);
+                                if (!effdir.empty()) tries.push_back(effdir + "/" + s);
+                                tries.push_back("shaders/" + s);
+                                for (const auto &t : tries) {
+                                    std::vector<uint8_t> bytes;
+                                    std::string rerr;
+                                    if (fb_vfs_read(vfs, t, bytes, rerr)) {
+                                        vsrc.assign(bytes.begin(), bytes.end());
+                                        vgot = t;
+                                        break;
+                                    }
+                                }
+                                if (!vsrc.empty()) break;
+                            }
                         }
-                        auto vfx = std::make_shared<ShaderFx>();
-                        std::string verr;
-                        if (!glsl_compile_vertexfx(vsrc, *vfx, verr)) {
-                            fail_msg = "vertex shader '" + vgot + "' ignored (" + verr + ")";
-                            break;
+                        if (!vsrc.empty()) {
+                            std::string vnorm = vsrc;
+                            size_t posn = 0;
+                            while ((posn = vnorm.find("texSample2D", posn)) != std::string::npos) {
+                                vnorm.replace(posn, 11, "texture2D");
+                                posn += 10;
+                            }
+                            /* uint -> int */
+                            {
+                                size_t pu = 0;
+                                while ((pu = vnorm.find("uint", pu)) != std::string::npos) {
+                                    bool leftOk = (pu == 0) || !(std::isalnum((unsigned char)vnorm[pu-1]) || vnorm[pu-1]=='_');
+                                    bool rightOk = (pu+4 >= vnorm.size()) || !(std::isalnum((unsigned char)vnorm[pu+4]) || vnorm[pu+4]=='_');
+                                    if (leftOk && rightOk) { vnorm.replace(pu, 4, "int"); }
+                                    pu += 4;
+                                }
+                            }
+                            std::string vresolved = resolve_includes(vnorm, 0);
+                            {
+                                size_t posn = 0;
+                                while ((posn = vresolved.find("texSample2D", posn)) != std::string::npos) { vresolved.replace(posn, 11, "texture2D"); posn += 10; }
+                                size_t pu = 0;
+                                while ((pu = vresolved.find("uint", pu)) != std::string::npos) {
+                                    bool leftOk = (pu == 0) || !(std::isalnum((unsigned char)vresolved[pu-1]) || vresolved[pu-1]=='_');
+                                    bool rightOk = (pu+4 >= vresolved.size()) || !(std::isalnum((unsigned char)vresolved[pu+4]) || vresolved[pu+4]=='_');
+                                    if (leftOk && rightOk) vresolved.replace(pu, 4, "int");
+                                    pu += 4;
+                                }
+                            }
+                            std::string vprefix;
+                            for (const auto &kv : combovals) vprefix += "#define " + kv.first + " " + kv.second + "\n";
+                            std::string vfinal = vprefix + vresolved;
+                            auto vfx = std::make_shared<ShaderFx>();
+                            std::string verr;
+                            if (!glsl_compile_vertexfx(vfinal, *vfx, verr)) {
+                                fail_msg = "vertex shader '" + vgot + "' ignored (" + verr + ")";
+                                break;
+                            }
+                            fx->vertex = std::move(vfx);
                         }
-                        fx->vertex = std::move(vfx);
                     }
                     fb_load_shader_uniforms(*fx, inst_passes, def_passes, label, diag, true, &vfs);
                     if (fx->vertex)
@@ -29938,6 +30330,40 @@ extern "C" int32_t fb_win_scene_selftest(void) {
             fb_win_scene_close(fx);
         }
 
+        /* M3.58: Workshop-style custom shader fixture. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-wshader1";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) == 0 && fx) {
+                if (strstr(diag, "unsupported") != nullptr || strstr(diag, "ignored") != nullptr) {
+                    fb_win_scene_close(fx);
+                    return -522;
+                }
+                const int W = 64, H = 36;
+                std::vector<uint8_t> img((size_t)W * H * 4);
+                auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+                auto inr = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                fb_win_scene_set_time(fx, 0.0);
+                if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                    fb_win_scene_close(fx);
+                    return -523;
+                }
+                if (!inr(at(16, 18, 2), 102, 4) || !inr(at(16, 18, 1), 77, 4) || !inr(at(16, 18, 0), 51, 4)) {
+                    fb_win_scene_close(fx);
+                    return -524;
+                }
+                if (!inr(at(2, 2, 2), 26, 4) || !inr(at(2, 2, 1), 51, 4) || !inr(at(2, 2, 0), 77, 4)) {
+                    fb_win_scene_close(fx);
+                    return -525;
+                }
+                fb_win_scene_close(fx);
+            } else {
+                return -522;
+            }
+        }
+
         return 0;
     }
     return 0;
@@ -31872,7 +32298,7 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
         }
         {
             D3D11_BUFFER_DESC cbd = {};
-            cbd.ByteWidth = 256;
+            cbd.ByteWidth = 1024;
             cbd.Usage = D3D11_USAGE_DYNAMIC;
             cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -33844,19 +34270,19 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                         D3D11_MAPPED_SUBRESOURCE scm = {};
                         if (FAILED(ctx->Map(g->cb_shader, 0, D3D11_MAP_WRITE_DISCARD, 0, &scm)) || !scm.pData)
                             return -5;
-                        memset(scm.pData, 0, 256);
+                        memset(scm.pData, 0, 1024);
                         float *ud = reinterpret_cast<float *>(scm.pData);
                         const std::vector<ShaderUniform> &suv =
                             pl.uniforms.empty() ? pfx.uniforms : pl.uniforms;
                         size_t uslot = 0;
                         for (size_t ui = 0; ui < suv.size(); ui++) {
                             const ShaderUniform &u = suv[ui];
-                            for (int r = 0; r < u.rows && uslot < 16; r++, uslot++)
+                            for (int r = 0; r < u.rows && uslot < 64; r++, uslot++)
                                 for (int c = 0; c < u.comps && c < 4; c++)
                                     ud[uslot * 4 + (size_t)c] = u.val[(size_t)r * (size_t)u.comps + (size_t)c];
                         }
                         for (const ShaderArrayUniform &au : pfx.array_uniforms)
-                            for (int e = 0; e < au.count && uslot < 16; e++, uslot++)
+                            for (int e = 0; e < au.count && uslot < 64; e++, uslot++)
                                 for (int c = 0; c < 4; c++)
                                     ud[uslot * 4 + (size_t)c] = au.data[(size_t)e * 4 + (size_t)c];
                         ctx->Unmap(g->cb_shader, 0);
@@ -39053,7 +39479,60 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
             }
         }
-
+        /* M3.58: Workshop-style custom shader GPU vs CPU at 256x144. */
+        if (result == 0) {
+            const char *wdir = "tests/fixtures/we-wshader1";
+            FbScene *ws = nullptr;
+            char wdiag[1024];
+            wdiag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)wdir, strlen(wdir), &ws, wdiag, sizeof(wdiag)) != 0 || !ws) {
+                result = -346;
+            } else {
+                if (strstr(wdiag, "unsupported") != nullptr || strstr(wdiag, "ignored") != nullptr) {
+                    result = -346;
+                } else if (fb_win_scene_gpu_prepare(ws, dev, ctx, nullptr, 0) != 0) {
+                    result = -347;
+                } else {
+                    fb_win_scene_set_time(ws, 0.0);
+                    if (fb_win_scene_gpu_draw(ws, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -348;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mws = {};
+                        HRESULT hrw = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mws);
+                        if (FAILED(hrw) || !mws.pData) {
+                            result = -349;
+                        } else {
+                            if (fb_win_scene_compose(ws, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -349;
+                            } else {
+                                size_t badW = 0; int mdW = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mws.pData), mws.RowPitch,
+                                                    cpu.data(), W, H, &badW, &mdW)) {
+                                    fprintf(stderr, "fb_win_scene_gpu_selftest: we-wshader1: %zu/%d pixels exceed tolerance (max diff %d)\n", badW, W * H, mdW);
+                                    result = -349;
+                                } else {
+                                    const uint8_t *gw = reinterpret_cast<const uint8_t *>(mws.pData) + (size_t)72 * mws.RowPitch;
+                                    const uint8_t *cw = cpu.data() + (size_t)72 * (size_t)W * 4;
+                                    auto close_to = [](int v, int e) { return v >= e - 8 && v <= e + 8; };
+                                    /* layer center at world (16,18)-> pixel (64,72) in 256x144: RGB ~(102,77,51) */
+                                    if (!close_to(gw[64 * 4 + 0], 102) || !close_to(gw[64 * 4 + 1], 77) ||
+                                        !close_to(gw[64 * 4 + 2], 51) || !close_to(cw[64 * 4 + 2], 102) ||
+                                        !close_to(cw[64 * 4 + 1], 77) || !close_to(cw[64 * 4 + 0], 51)) {
+                                        fprintf(stderr, "gpu_selftest wshader1 pixel: gpu=(%d,%d,%d) cpu=(%d,%d,%d)\n",
+                                                gw[64 * 4 + 0], gw[64 * 4 + 1], gw[64 * 4 + 2], cw[64 * 4 + 2], cw[64 * 4 + 1], cw[64 * 4 + 0]);
+                                        result = -349;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                }
+                fb_win_scene_gpu_release(ws);
+                fb_win_scene_close(ws);
+            }
+        }
     } while (0);
 
     if (staging) staging->Release();

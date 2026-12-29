@@ -714,6 +714,7 @@ deferred (`docs/linux-status.md`).
   shader aproximado 281, efectos espaciales en puppet 36, animaciones Z ignoradas 21,
   texturas MP4 embebidas 17, objetos sin payload 8, solidos sin tamaño 4 (grupos),
   clips de animación corruptos 2.
+- **M3.58 Workshop shader effects pack 1 (0.120.0)**: primer slice del track de shaders custom de Workshop. Deteccion del layout real (material indirection, .frag/.vert auto, includes, combos, alias). Fixture we-wshader1 + selftests CPU -522..-525, GPU -346..-349. Corpus: 309/309, 0 fallos; 65 -> 0 escenas con efectos no soportados.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);
