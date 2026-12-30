@@ -1624,3 +1624,46 @@ extern "C" int32_t fb_win_pick_file(const char *initial_utf8, const char *title_
     return result;
 }
 
+static HICON g_fb_icon_big = NULL;
+static HICON g_fb_icon_small = NULL;
+static std::string g_fb_icon_path;
+
+extern "C" int32_t fb_win_set_window_icon(const char *ico_path_utf8) {
+    if (!ico_path_utf8 || !ico_path_utf8[0]) return -1;
+    if (g_fb_icon_big == NULL || g_fb_icon_path != std::string(ico_path_utf8)) {
+        if (g_fb_icon_big) { DestroyIcon(g_fb_icon_big); g_fb_icon_big = NULL; }
+        if (g_fb_icon_small && g_fb_icon_small != g_fb_icon_big) { DestroyIcon(g_fb_icon_small); g_fb_icon_small = NULL; }
+        std::wstring wpath = fb_utf8_to_wide(ico_path_utf8);
+        int cx_big = GetSystemMetrics(SM_CXICON);
+        int cy_big = GetSystemMetrics(SM_CYICON);
+        HICON big = (HICON)LoadImageW(NULL, wpath.c_str(), IMAGE_ICON, cx_big, cy_big, LR_LOADFROMFILE);
+        if (!big) {
+            big = (HICON)LoadImageW(NULL, wpath.c_str(), IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE);
+        }
+        if (!big) return -2;
+        int cx_small = GetSystemMetrics(SM_CXSMICON);
+        int cy_small = GetSystemMetrics(SM_CYSMICON);
+        HICON sm = (HICON)LoadImageW(NULL, wpath.c_str(), IMAGE_ICON, cx_small, cy_small, LR_LOADFROMFILE);
+        if (!sm) sm = big;
+        g_fb_icon_big = big;
+        g_fb_icon_small = sm;
+        g_fb_icon_path = ico_path_utf8;
+    }
+    struct Ctx { DWORD pid; HICON big; HICON sm; int count; } ctx;
+    ctx.pid = GetCurrentProcessId();
+    ctx.big = g_fb_icon_big;
+    ctx.sm = g_fb_icon_small;
+    ctx.count = 0;
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        Ctx *c = (Ctx *)lp;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid != c->pid) return TRUE;
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)c->big);
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)c->sm);
+        c->count++;
+        return TRUE;
+    }, (LPARAM)&ctx);
+    if (ctx.count > 0) return 1;
+    return 0;
+}

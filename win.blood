@@ -49,6 +49,8 @@ pub extern service Desktop {
     fn fb_win_pick_folder(@ptr initial: [u8], @ptr title: [u8], mut out: [u8]) -> i32 = "fb_win_pick_folder";
     @target(os: "windows")
     fn fb_win_pick_file(@ptr initial: [u8], @ptr title: [u8], @ptr filter_name: [u8], @ptr filter_spec: [u8], mut out: [u8]) -> i32 = "fb_win_pick_file";
+    @target(os: "windows")
+    fn fb_win_set_window_icon(@ptr path: [u8]) -> i32 = "fb_win_set_window_icon";
 }
 
 /// Sets the desktop wallpaper to `path` (absolute). Returns false on failure or non-Windows.
@@ -197,3 +199,14 @@ pub fn pick_file(initial: str, title: str, filter_name: str, filter_spec: str) -
     while len < 4096 && v[len] != 0 { len += 1 }
     .Some(std.text.from_utf8_lossy(v[0..len]))
 }
+
+
+/// Sets the application/window icon from an .ico file. Returns 1 if at least one window got the icon, 0 if no window found, negative on failure.
+pub fn set_window_icon(path: str) -> i32 needs { frame_blood.win.Desktop } {
+    if !(std.os.target() is .Windows) { return -1 }
+    let pb = std.bytes.Bytes.new()
+    pb.push_str(path)
+    pb.push_byte(0)
+    Desktop.fb_win_set_window_icon(pb.view_of())
+}
+
