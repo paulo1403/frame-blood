@@ -2,19 +2,46 @@
 namespace frame_blood_ui.panel
 
 @derive(Copy, Eq)
-priv enum Page { Library, Settings }
+priv enum Page { Home, Library, Settings }
 
 priv enum Msg {
     Navigate { page: Page }
     Search { query: str }
-    List { event: hero.ListEvent }
-    Apply
-    Play
-    ToggleMode
-    ToggleAutostart
-    Refresh
     PathInput { value: str }
     OpenPath
+    SetSourceFilter { source: str }
+    List { event: hero.ListEvent }
+    Tick
+    ToggleMode
+    ToggleAutostart
+    // Home
+    HomePause
+    HomeNext
+    HomeStop
+    HomeVolume { value: f32 }
+    RotationPathInput { value: str }
+    RotationEveryInput { value: str }
+    ToggleRotationShuffle
+    RotationVolume { value: f32 }
+    StartRotation
+    // Library
+    KindFilterAll
+    KindFilterScene
+    KindFilterVideo
+    KindFilterImage
+    Apply
+    Play
+    OpenFolder
+    AddFolderInput { value: str }
+    AddFolder
+    Rescan
+    // Settings
+    ToggleSource { id: str }
+    RemoveCustomFolder { path: str }
+    SettingsVolume { value: f32 }
+    SettingsEveryInput { value: str }
+    ToggleSettingsShuffle
+    DarkSwitch { value: bool }
     Dismiss { key: str }
 }
 
@@ -27,72 +54,55 @@ priv struct Entry {
 
 priv struct Model {
     theme: hero.theme.Theme
-    page: Page = .Library
-    entries: Vec<Entry> = []
+    page: Page = .Home
+    settings: frame_blood_ui.settings.Settings = frame_blood_ui.settings.default_settings()
+    // sources
+    specs: Vec<frame_blood_ui.sources.SourceSpec> = []
+    entries: Vec<frame_blood_ui.sources.Entry> = []
+    filtered: Vec<frame_blood_ui.sources.Entry> = []
+    // filters
+    kind_filter: u8 = 0  // 0 All,1 Scene,2 Video,3 Image
+    source_filter: str = "All"
+    search_query: str = ""
+    // list
     list: hero.Collection
-    selected: u64 = 0
+    selected_path: str = ""
     has_selection: bool = false
+    // previews
+    lib_target_key: str = ""
+    lib_uploaded_key: str = ""
+    lib_need_upload: bool = false
+    home_target_key: str = ""
+    home_uploaded_key: str = ""
+    home_need_upload: bool = false
+    // host
+    host: Option<frame_blood.hostctl.HostState> = .None
+    host_fresh: bool = false
+    // rotation inputs
+    rotation_path: str = ""
+    rotation_every: str = "30"
+    // library
+    add_folder_input: str = ""
+    path_input: str = ""
+    // engine
+    engine_exe: str = ""
+    engine_present: bool = false
+    // ui
     notices: Vec<hero.Toast> = []
     notice_seq: u64 = 1
     autostart: bool = false
-    path_input: str = ""
 }
 
-/// Default library folder scanned by the panel: %USERPROFILE%\Pictures\frame-blood.
-fn library_dir() -> str needs { std.sys.Env } {
-    let home = std.sys.Env.var("USERPROFILE") ?? std.sys.Env.var("HOME") ?? ""
-    if home.is_empty() { return "" }
-    std.path.join(std.path.join(home, "Pictures"), "frame-blood")
+fn engine_path() -> str needs { std.sys.Process, std.sys.Fs } {
+    let self_exe = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => { return "" } }
+    if self_exe.is_empty() { return "" }
+    let dir0 = std.path.parent(self_exe) ?? "."
+    let dir = if dir0.is_empty() { "." } else { dir0 }
+    let engine_name = if std.os.target() is .Windows { "frame-blood.exe" } else { "frame-blood" }
+    std.path.join(dir, engine_name)
 }
 
-/// Saved recent targets (last scene, last video, last live playlist) plus the library folder scan.
-fn discover() -> Vec<Entry> needs { std.sys.Fs, std.sys.Env } {
-    let out: Vec<Entry> = []
-    match frame_blood.config.load_scene() {
-        .Some(cfg) => {
-            let label = "${frame_blood.library.stem_of(cfg.path)} (last scene)"
-            out.push(Entry { path: cfg.path.clone(), label: label, detail: cfg.path.clone(), kind: .Scene })
-        }
-        .None => ()
-    }
-    match frame_blood.config.load_video() {
-        .Some(cfg) => {
-            let label = "${frame_blood.library.stem_of(cfg.path)} (last video)"
-            out.push(Entry { path: cfg.path.clone(), label: label, detail: cfg.path.clone(), kind: .Video })
-        }
-        .None => ()
-    }
-    match frame_blood.config.load() {
-        .Some(cfg) => {
-            let label = "${frame_blood.library.stem_of(cfg.path)} (last playlist)"
-            out.push(Entry { path: cfg.path.clone(), label: label, detail: cfg.path.clone(), kind: .Image })
-        }
-        .None => ()
-    }
-    let dir = library_dir()
-    if dir.is_empty() { return out }
-    let exists = std.sys.Fs.exists(dir) ?? false
-    if !exists { return out }
-    let listed = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => { return out } }
-    for de in listed {
-        if de.hidden || de.name.starts_with(".") { continue }
-        if de.kind is .Dir {
-            let proj = std.path.join(dir, de.name)
-            let is_scene = std.sys.Fs.exists(std.path.join(proj, "scene.json")) ?? false
-            if is_scene {
-                out.push(Entry { path: proj, label: de.name.clone(), detail: "Wallpaper Engine scene project", kind: .Scene })
-            }
-        } else if de.kind is .File {
-            if frame_blood.library.classify_file(de.name) is .Some(kind) {
-                let full = std.path.join(dir, de.name)
-                out.push(Entry { path: full, label: frame_blood.library.stem_of(de.name), detail: de.name.clone(), kind: kind })
-            }
-        }
-    }
-    out
-}
-
-fn list_items(entries: Vec<Entry>) -> Vec<hero.Item> {
+fn list_items(entries: Vec<frame_blood_ui.sources.Entry>) -> Vec<hero.Item> {
     let items: Vec<hero.Item> = []
     for e in entries {
         let icon: hero.theme.IconName = match e.kind {
@@ -103,7 +113,7 @@ fn list_items(entries: Vec<Entry>) -> Vec<hero.Item> {
         items.push(hero.Item {
             key: e.path.clone()
             label: e.label.clone()
-            detail: e.detail.clone()
+            detail: "${frame_blood.library.kind_label(e.kind)} · ${e.source}"
             icon: .Some(icon)
             hint: frame_blood.library.kind_label(e.kind)
         })
@@ -111,21 +121,21 @@ fn list_items(entries: Vec<Entry>) -> Vec<hero.Item> {
     items
 }
 
-fn create_model() -> Model needs { std.sys.Fs, std.sys.Env, frame_blood.win.Desktop } {
-    let entries = discover()
-    let items = list_items(entries)
-    let autostart = if std.os.target() is .Windows {
-        match frame_blood.win.autostart_status() {
-            .Some(value) => !value.is_empty()
-            .None => false
-        }
-    } else { false }
-    Model {
-        theme: hero.theme.Theme.skin(.Dark, .BloodRed)
-        entries: entries
-        list: hero.Collection.new(items, .Single)
-        autostart: autostart
+fn kind_filter_to_option(kf: u8) -> Option<frame_blood.library.MediaKind> {
+    match kf {
+        1 => .Some(.Scene)
+        2 => .Some(.Video)
+        3 => .Some(.Image)
+        _ => .None
     }
+}
+
+fn selected_entry(s: Model) -> Option<frame_blood_ui.sources.Entry> {
+    if !s.has_selection || s.selected_path.is_empty() { return .None }
+    for e in s.entries {
+        if e.path == s.selected_path { return .Some(e.clone()) }
+    }
+    .None
 }
 
 fn notice(mut s: Model, title: str, detail: str, color: hero.core.Color) {
@@ -134,15 +144,8 @@ fn notice(mut s: Model, title: str, detail: str, color: hero.core.Color) {
     s.notices.push(hero.Toast { key: "notice-${s.notice_seq}", title: title.clone(), detail: detail.clone(), color: color })
 }
 
-/// Spawns the frame-blood engine executable sitting next to this panel (detached: wallpaper hosts
-/// keep running on their own after the panel closes).
 fn spawn_engine(move args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Fs } {
-    let self_exe = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => { return false } }
-    if self_exe.is_empty() { return false }
-    let dir0 = std.path.parent(self_exe) ?? "."
-    let dir = if dir0.is_empty() { "." } else { dir0 }
-    let engine_name = if std.os.target() is .Windows { "frame-blood.exe" } else { "frame-blood" }
-    let engine = std.path.join(dir, engine_name)
+    let engine = engine_path()
     let exists = std.sys.Fs.exists(engine) ?? false
     if !exists { return false }
     let cmd = std.sys.command(engine)
@@ -166,88 +169,168 @@ fn spawn_engine(move args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Fs
     }
 }
 
-fn start_media(mut s: Model, kind: frame_blood.library.MediaKind, path: str) needs { std.sys.Process, std.sys.Fs } {
-    let args: Vec<str> = match kind {
-        .Image => ["live", path.clone()]
-        .Video => ["video", path.clone()]
-        .Scene => ["scene", path.clone()]
-    }
-    if spawn_engine(move args) {
-        let verb = match kind {
-            .Image => "Live playlist started"
-            .Video => "Video wallpaper started"
-            .Scene => "Scene wallpaper started"
+fn create_model() -> Model needs { std.sys.Fs, std.sys.Env, std.sys.Process, frame_blood.win.Desktop } {
+    let settings = frame_blood_ui.settings.load()
+    let ep = engine_path()
+    let epresent = if ep.is_empty() { false } else { (std.sys.Fs.exists(ep) ?? false) }
+    let specs = frame_blood_ui.sources.apply_settings(frame_blood_ui.sources.default_sources(), settings.disabled_sources, settings.custom_folders)
+    let entries = frame_blood_ui.sources.scan(specs, settings.disabled_sources)
+    let filtered = entries.clone()
+    let items = list_items(filtered)
+    let autostart = if std.os.target() is .Windows {
+        match frame_blood.win.autostart_status() {
+            .Some(value) => !value.is_empty()
+            .None => false
         }
-        notice(mut s, verb, path, .Success)
-    } else {
-        notice(mut s, "Could not start the host", path, .Danger)
+    } else { false }
+    let theme = hero.theme.Theme.skin(if settings.dark { .Dark } else { .Light }, .BloodRed)
+    Model {
+        theme: theme
+        settings: settings
+        specs: specs
+        entries: entries
+        filtered: filtered
+        list: hero.Collection.new(items, .Single)
+        autostart: autostart
+        engine_exe: ep
+        engine_present: epresent
+        rotation_every: "${settings.every_secs}"
+    }
+}
+
+fn recompute_filter(mut s: Model) {
+    let kf = kind_filter_to_option(s.kind_filter)
+    let sf = if s.source_filter == "All" { "" } else { s.source_filter }
+    s.filtered = frame_blood_ui.sources.filter(s.entries, kf, sf, s.search_query)
+    s.list.replace(list_items(s.filtered))
+}
+
+fn refresh_host(mut s: Model) needs { std.sys.Fs, std.sys.Env } {
+    match frame_blood.hostctl.read_state() {
+        .Some(st) => {
+            let now = frame_blood.hostctl.now_ms()
+            if frame_blood.hostctl.is_fresh(st, now) {
+                let key = frame_blood_ui.preview.cache_key(st.path, 320, 180)
+                if key != s.home_target_key {
+                    s.home_target_key = key.clone()
+                    s.home_need_upload = true
+                }
+                s.host = .Some(st)
+                s.host_fresh = true
+            } else {
+                s.host = .None
+                s.host_fresh = false
+            }
+        }
+        .None => {
+            s.host = .None
+            s.host_fresh = false
+        }
+    }
+}
+
+fn do_uploads(mut s: Model, mut sh: ui.Window) needs { std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost } {
+    if !s.engine_present { return }
+    // library
+    if s.lib_need_upload {
+        s.lib_need_upload = false
+        if s.has_selection && !s.selected_path.is_empty() {
+            match frame_blood_ui.preview.ensure_preview(s.engine_exe.clone(), s.selected_path.clone(), 320, 180) {
+                .Some(bytes) => {
+                    let ok = sh.upload_external(ui.ExternalSlot { raw: 1u32 }, bytes.view_of(), 320, 180, ui.PixelOrder.Bgra8)
+                    if ok { s.lib_uploaded_key = s.lib_target_key.clone() }
+                    else { s.lib_uploaded_key = "" }
+                }
+                .None => { s.lib_uploaded_key = "" }
+            }
+        }
+    }
+    // home
+    if s.home_need_upload {
+        s.home_need_upload = false
+        if s.host_fresh {
+            match s.host {
+                .Some(st) => {
+                    let path = st.path.clone()
+                    match frame_blood_ui.preview.ensure_preview(s.engine_exe.clone(), path, 320, 180) {
+                        .Some(bytes) => {
+                            let ok = sh.upload_external(ui.ExternalSlot { raw: 2u32 }, bytes.view_of(), 320, 180, ui.PixelOrder.Bgra8)
+                            if ok { s.home_uploaded_key = s.home_target_key.clone() }
+                            else { s.home_uploaded_key = "" }
+                        }
+                        .None => { s.home_uploaded_key = "" }
+                    }
+                }
+                .None => ()
+            }
+        }
     }
 }
 
 fn do_apply(mut s: Model) needs { frame_blood.win.User32 } {
-    if !s.has_selection || s.selected >= s.entries.len() {
+    if !s.has_selection || s.selected_path.is_empty() {
         notice(mut s, "Nothing selected", "Pick an image from the library list first.", .Warning)
         return
     }
-    let kind = s.entries[s.selected].kind
-    let path = s.entries[s.selected].path.clone()
-    if kind != .Image {
-        notice(mut s, "Not a static image", "Use Play for videos and scene projects, or Apply on an image.", .Warning)
+    let entry = match selected_entry(s) {
+        .Some(e) => e
+        .None => { notice(mut s, "Nothing selected", "Pick an image.", .Warning); return }
+    }
+    if entry.kind != .Image {
+        notice(mut s, "Not a static image", "Use Play for videos and scene projects.", .Warning)
         return
     }
-    if frame_blood.win.apply_static(path) {
-        notice(mut s, "Wallpaper applied", path, .Success)
+    if frame_blood.win.apply_static(entry.path) {
+        notice(mut s, "Wallpaper applied", entry.path, .Success)
     } else {
-        notice(mut s, "Could not set the wallpaper", path, .Danger)
+        notice(mut s, "Could not set the wallpaper", entry.path, .Danger)
     }
+}
+
+fn start_media_kind(s: Model, kind: frame_blood.library.MediaKind, path: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let args: Vec<str> = match kind {
+        .Image => {
+            let every = s.settings.every_secs
+            if every == 0 { ["live", path.clone()] } else { ["live", path.clone(), "--every", "${every}"] }
+        }
+        .Video => ["video", path.clone(), "--volume", "${s.settings.volume}"]
+        .Scene => ["scene", path.clone()]
+    }
+    spawn_engine(move args)
 }
 
 fn do_play(mut s: Model) needs { std.sys.Process, std.sys.Fs } {
-    if !s.has_selection || s.selected >= s.entries.len() {
+    if !s.has_selection || s.selected_path.is_empty() {
         notice(mut s, "Nothing selected", "Pick a wallpaper from the library list first.", .Warning)
         return
     }
-    let kind = s.entries[s.selected].kind
-    let path = s.entries[s.selected].path.clone()
-    start_media(mut s, kind, path)
+    let entry = match selected_entry(s) {
+        .Some(e) => e
+        .None => { notice(mut s, "Nothing selected", "Pick a wallpaper.", .Warning); return }
+    }
+    if start_media_kind(s, entry.kind, entry.path) {
+        let verb = match entry.kind {
+            .Image => "Live playlist started"
+            .Video => "Video wallpaper started"
+            .Scene => "Scene wallpaper started"
+        }
+        notice(mut s, verb, entry.path, .Success)
+    } else {
+        notice(mut s, "Could not start the host", entry.path, .Danger)
+    }
 }
 
-fn do_open_path(mut s: Model) needs { std.sys.Fs, std.sys.Process, frame_blood.win.User32 } {
-    let raw = s.path_input.trim()
-    if raw.is_empty() {
-        notice(mut s, "Empty path", "Paste a path to an image, video or scene project folder.", .Warning)
-        return
+fn rescan(mut s: Model) needs { std.sys.Fs, std.sys.Env } {
+    s.specs = frame_blood_ui.sources.apply_settings(frame_blood_ui.sources.default_sources(), s.settings.disabled_sources, s.settings.custom_folders)
+    s.entries = frame_blood_ui.sources.scan(s.specs, s.settings.disabled_sources)
+    // keep selection if present
+    if s.has_selection {
+        let found = false
+        for e in s.entries { if e.path == s.selected_path { found = true } }
+        if !found { s.has_selection = false; s.selected_path = "" }
     }
-    let path = std.path.normalize_in(std.path.host_flavor(), raw)
-    let exists = std.sys.Fs.exists(path) ?? false
-    if !exists {
-        notice(mut s, "Not found", path, .Danger)
-        return
-    }
-    let is_scene = std.sys.Fs.exists(std.path.join(path, "scene.json")) ?? false
-    if is_scene {
-        start_media(mut s, .Scene, path)
-        return
-    }
-    match frame_blood.library.classify_file(path) {
-        .Some(.Image) => {
-            if frame_blood.win.apply_static(path) {
-                notice(mut s, "Wallpaper applied", path, .Success)
-            } else {
-                notice(mut s, "Could not set the wallpaper", path, .Danger)
-            }
-        }
-        .Some(.Video) => start_media(mut s, .Video, path)
-        .Some(.Scene) => start_media(mut s, .Scene, path)
-        .None => {
-            if frame_blood.library.classify_file(frame_blood.library.base_name(path)) is .Some(.Image) ||
-                frame_blood.library.classify_file(frame_blood.library.base_name(path)) is .Some(.Video) {
-                start_media(mut s, .Image, path)
-            } else {
-                notice(mut s, "Unsupported path", "Use an image (png, jpg, bmp, gif), a video (mp4, webm, mkv) or a folder containing scene.json.", .Warning)
-            }
-        }
-    }
+    recompute_filter(mut s)
+    notice(mut s, "Library rescanned", "${s.entries.len()} wallpaper targets found.", .Accent)
 }
 
 fn do_toggle_autostart(mut s: Model) needs { frame_blood.win.Desktop } {
@@ -272,22 +355,91 @@ fn do_toggle_autostart(mut s: Model) needs { frame_blood.win.Desktop } {
     }
 }
 
-fn toggle_theme(mut s: Model) {
-    s.theme = hero.theme.Theme.skin(if s.theme.is_dark() { .Light } else { .Dark }, s.theme.preset)
+fn toggle_theme(mut s: Model) needs { std.sys.Fs, std.sys.Env } {
+    s.settings.dark = !s.settings.dark
+    let _ = frame_blood_ui.settings.save(s.settings)
+    s.theme = hero.theme.Theme.skin(if s.settings.dark { .Dark } else { .Light }, s.theme.preset)
 }
 
-fn refresh(mut s: Model) needs { std.sys.Fs, std.sys.Env } {
-    let entries = discover()
-    s.entries = entries
-    s.has_selection = false
-    s.selected = 0
-    s.list.search("")
-    s.list.replace(list_items(s.entries))
-    notice(mut s, "Library rescanned", "${s.entries.len()} wallpaper targets found.", .Accent)
+fn distinct_sources(entries: Vec<frame_blood_ui.sources.Entry>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in entries {
+        if !out.contains(e.source) { out.push(e.source.clone()) }
+    }
+    out
+}
+
+// ---------------- Views ----------------
+
+fn home_view(s: Model, mut v: ui.View<Msg>, narrow: bool) {
+    let t = s.theme
+    hero.card(mut v, "nowplaying", t, hero.Card {}) { mut v =>
+        hero.card_title(mut v, "Now playing", t)
+        if s.host_fresh {
+            match s.host {
+                .Some(st) => {
+                    if s.home_uploaded_key == s.home_target_key && !s.home_target_key.is_empty() {
+                        v.image("preview", ui.Size { w: 320.0, h: 180.0 }, ui.ImageId.external(ui.ExternalSlot { raw: 2u32 }))
+                    } else {
+                        hero.hero_icon(mut v, "ph", .Image, 48.0, t.accent, "preview")
+                    }
+                    v.row("meta", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        hero.chip(mut v, "kind", st.kind.clone(), t, hero.Chip { color: .Accent })
+                        hero.text(mut v, "title", st.title.clone(), t, hero.Text {})
+                    }
+                    hero.description(mut v, "path", st.path.clone(), t)
+                    v.row("state", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        let state_label = if st.paused { "Paused" } else { "Playing" }
+                        hero.chip(mut v, "state", state_label, t, hero.Chip { color: if st.paused { .Warning } else { .Success } })
+                        if st.count > 1 {
+                            hero.description(mut v, "idx", "${st.index + 1} of ${st.count}", t)
+                        }
+                    }
+                    v.row("controls", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        let pause_label = if st.paused { "Resume" } else { "Pause" }
+                        hero.button(mut v, "pause", pause_label, t, hero.Button { variant: .Outline, icon: .Some(.Play) }, .HomePause)
+                        if st.kind == "live" {
+                            hero.button(mut v, "next", "Next", t, hero.Button { variant: .Outline, icon: .Some(.ChevronRight) }, .HomeNext)
+                        }
+                        hero.button(mut v, "stop", "Stop", t, hero.Button { variant: .Danger, icon: .Some(.X) }, .HomeStop)
+                    }
+                    hero.slider(mut v, "volume", "Volume", st.volume.to_f32(), t, hero.Slider { min: 0.0, max: 100.0, step: 1.0, width: if narrow { 260.0 } else { 320.0 } }, { value => .HomeVolume { value: value } })
+                }
+                .None => {
+                    hero.alert(mut v, "empty", t, hero.Alert { title: "No wallpaper running", description: "Pick a wallpaper from the Library or start a rotation below.", color: .Accent }, .None)
+                }
+            }
+        } else {
+            hero.alert(mut v, "empty", t, hero.Alert { title: "No wallpaper running", description: "Pick a wallpaper from the Library or start a rotation below.", color: .Accent }, .None)
+        }
+    }
+    hero.card(mut v, "rotation", t, hero.Card {}) { mut v =>
+        hero.card_title(mut v, "Rotation", t)
+        hero.card_description(mut v, "Start a live wallpaper rotation from a folder.", t)
+        v.col("form", ui.Box { gap: 8.0 }) { mut v =>
+            v.row("folder", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.col("input", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                    hero.input(mut v, "rot_path", "C:\\Pictures\\frame-blood", s.rotation_path, t, hero.Input { secondary: true, clearable: true }) { move value => .RotationPathInput(move value) }
+                }
+            }
+            v.row("every", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                hero.description(mut v, "every_lbl", "Every (seconds)", t)
+                v.col("every_input", ui.Box { w: .Fixed(120.0), h: .Hug }) { mut v =>
+                    hero.input(mut v, "rot_every", "30", s.rotation_every, t, hero.Input { secondary: true }) { move value => .RotationEveryInput(move value) }
+                }
+                hero.switch(mut v, "shuffle", "Shuffle", s.settings.shuffle, t, hero.Choice { color: .Accent }, .ToggleRotationShuffle)
+            }
+            hero.slider(mut v, "rot_volume", "Volume", s.settings.volume.to_f32(), t, hero.Slider { min: 0.0, max: 100.0, step: 1.0, width: if narrow { 260.0 } else { 320.0 } }, { value => .RotationVolume { value: value } })
+            hero.button(mut v, "start", "Start rotation", t, hero.Button { icon: .Some(.Play) }, .StartRotation)
+        }
+    }
 }
 
 fn library_view(s: Model, mut v: ui.View<Msg>, narrow: bool) {
     let t = s.theme
+    if !s.engine_present {
+        hero.alert(mut v, "noengine", t, hero.Alert { title: "frame-blood.exe not found", description: "Build or place frame-blood.exe next to this panel to enable Play/Apply/Preview.", color: .Warning }, .None)
+    }
     hero.card(mut v, "open", t, hero.Card {}) { mut v =>
         hero.card_title(mut v, "Open anything", t)
         hero.card_description(mut v, "Paste a path to an image, a video or a Wallpaper Engine scene project folder.", t)
@@ -302,32 +454,64 @@ fn library_view(s: Model, mut v: ui.View<Msg>, narrow: bool) {
         v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             hero.card_title(mut v, "Library", t)
             v.spacer("space", .Fill, .Hug)
-            hero.button(mut v, "refresh", "Rescan", t, hero.Button { variant: .Ghost, icon: .Some(.RefreshCw), icon_only: narrow }, .Refresh)
+            hero.button(mut v, "rescan", "Rescan", t, hero.Button { variant: .Ghost, icon: .Some(.RefreshCw), icon_only: narrow }, .Rescan)
         }
-        hero.card_description(mut v, "Scanning Pictures\\frame-blood (images, videos, scene projects) plus the last scene, video and playlist you used.", t)
-        hero.search_field(mut v, "filter", "Search wallpapers", s.list.query(), t, hero.Input { width: if narrow { .Fill } else { .Fixed(340.0) } }) { move query => .Search(move query) }
+        hero.card_description(mut v, "Scanning Steam Workshop, Wallpaper Engine projects, Pictures, Videos and custom folders.", t)
+        // kind filter chips
+        v.row("kinds", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            hero.button(mut v, "kf_all", "All", t, hero.Button { variant: if s.kind_filter == 0 { .Primary } else { .Ghost }, size: .Sm }, .KindFilterAll)
+            hero.button(mut v, "kf_scene", "Scenes", t, hero.Button { variant: if s.kind_filter == 1 { .Primary } else { .Ghost }, size: .Sm }, .KindFilterScene)
+            hero.button(mut v, "kf_video", "Videos", t, hero.Button { variant: if s.kind_filter == 2 { .Primary } else { .Ghost }, size: .Sm }, .KindFilterVideo)
+            hero.button(mut v, "kf_image", "Images", t, hero.Button { variant: if s.kind_filter == 3 { .Primary } else { .Ghost }, size: .Sm }, .KindFilterImage)
+        }
+        // source filter
+        v.row("sources", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            hero.button(mut v, "src_all", "All sources", t, hero.Button { variant: if s.source_filter == "All" { .Primary } else { .Ghost }, size: .Sm }, .SetSourceFilter { source: "All" })
+            for src in distinct_sources(s.entries) {
+                let active = s.source_filter == src
+                hero.button(mut v, "src_${src}", src.clone(), t, hero.Button { variant: if active { .Primary } else { .Ghost }, size: .Sm }, .SetSourceFilter { source: src.clone() })
+            }
+        }
+        hero.search_field(mut v, "filter", "Search wallpapers", s.search_query, t, hero.Input { width: if narrow { .Fill } else { .Fixed(340.0) } }) { move query => .Search(move query) }
+        hero.description(mut v, "count", "${s.filtered.len()} of ${s.entries.len()} wallpapers", t)
         if s.entries.is_empty() {
-            hero.alert(mut v, "empty", t, hero.Alert { title: "No wallpapers found", description: "Copy images, videos or Wallpaper Engine scene folders into Pictures\\frame-blood, or paste a path above.", color: .Accent }, .None)
-        } else if s.list.len() == 0 {
-            hero.description(mut v, "nomatch", "No wallpapers match this search.", t)
+            hero.alert(mut v, "empty", t, hero.Alert { title: "No wallpapers found", description: "Copy images, videos or Wallpaper Engine scene folders into Pictures\\frame-blood, or add a custom folder below.", color: .Accent }, .None)
+        } else if s.filtered.len() == 0 {
+            hero.description(mut v, "nomatch", "No wallpapers match this filter.", t)
         } else {
             hero.list_box(mut v, "rows", s.list, t, hero.ListBox { row_height: 54.0, rows: 6, revision: .Some(1) }) { e => .List(e) }
         }
-        if s.has_selection && s.selected < s.entries.len() {
-            let kind = s.entries[s.selected].kind
-            let label = s.entries[s.selected].label.clone()
-            let path = s.entries[s.selected].path.clone()
-            hero.separator(mut v, "sep", .Horizontal, t)
-            v.row("selected", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                hero.chip(mut v, "kind", frame_blood.library.kind_label(kind), t, hero.Chip { color: .Accent })
-                hero.text(mut v, "name", label, t, hero.Text {})
-                v.spacer("space", .Fill, .Hug)
-                let apply_spec = hero.Button { icon: .Some(.Monitor), disabled: kind != .Image }
-                hero.button(mut v, "apply", "Apply", t, apply_spec, .Apply)
-                let play_spec = hero.Button { variant: .Outline, icon: .Some(.Play) }
-                hero.button(mut v, "play", "Play", t, play_spec, .Play)
+        if s.has_selection {
+            let entry_opt = selected_entry(s)
+            match entry_opt {
+                .Some(entry) => {
+                    hero.separator(mut v, "sep", .Horizontal, t)
+                    if s.lib_uploaded_key == s.lib_target_key && !s.lib_target_key.is_empty() {
+                        v.image("preview", ui.Size { w: 320.0, h: 180.0 }, ui.ImageId.external(ui.ExternalSlot { raw: 1u32 }))
+                    } else {
+                        hero.hero_icon(mut v, "ph", .Image, 48.0, t.accent, "preview")
+                        hero.description(mut v, "nopreview", "Preview unavailable", t)
+                    }
+                    v.row("selected", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                        hero.chip(mut v, "kind", frame_blood.library.kind_label(entry.kind), t, hero.Chip { color: .Accent })
+                        hero.text(mut v, "name", entry.label.clone(), t, hero.Text {})
+                        v.spacer("space", .Fill, .Hug)
+                        let apply_spec = hero.Button { icon: .Some(.Monitor), disabled: entry.kind != .Image || !s.engine_present }
+                        hero.button(mut v, "apply", "Apply", t, apply_spec, .Apply)
+                        let play_spec = hero.Button { variant: .Outline, icon: .Some(.Play), disabled: !s.engine_present }
+                        hero.button(mut v, "play", "Play", t, play_spec, .Play)
+                    }
+                    hero.description(mut v, "path", entry.path.clone(), t)
+                }
+                .None => ()
             }
-            hero.description(mut v, "path", path, t)
+        }
+        // add folder
+        v.row("addfolder", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.col("input", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                hero.input(mut v, "addf", "Add custom folder path", s.add_folder_input, t, hero.Input { secondary: true, clearable: true }) { move value => .AddFolderInput(move value) }
+            }
+            hero.button(mut v, "add", "Add", t, hero.Button {}, .AddFolder)
         }
     }
 }
@@ -336,20 +520,58 @@ fn settings_view(s: Model, mut v: ui.View<Msg>) {
     let t = s.theme
     hero.card(mut v, "appearance", t, hero.Card {}) { mut v =>
         hero.card_title(mut v, "Appearance", t)
-        hero.switch(mut v, "dark", "Dark appearance", t.is_dark(), t, hero.Choice { color: .Accent }, .ToggleMode)
-        hero.card_description(mut v, "BloodHeroUI theme (HeroUI v3 design system on pkg/ui) shared by every control in this window.", t)
+        hero.switch(mut v, "dark", "Dark appearance", s.settings.dark, t, hero.Choice { color: .Accent }, .ToggleMode)
+        hero.card_description(mut v, "BloodHeroUI theme shared by every control in this window.", t)
     }
     hero.card(mut v, "startup", t, hero.Card {}) { mut v =>
         hero.card_title(mut v, "Startup", t)
         hero.switch(mut v, "autostart", "Start frame-blood at sign-in", s.autostart, t, hero.Choice { color: .Success }, .ToggleAutostart)
         hero.card_description(mut v, "Windows autostart entry under HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run.", t)
     }
+    hero.card(mut v, "sources", t, hero.Card {}) { mut v =>
+        hero.card_title(mut v, "Library sources", t)
+        for spec in s.specs {
+            if spec.auto {
+                let checked = !s.settings.disabled_sources.contains(spec.id)
+                v.row("src_${spec.id}", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    hero.switch(mut v, "sw_${spec.id}", spec.label.clone(), checked, t, hero.Choice { color: .Accent }, .ToggleSource { id: spec.id.clone() })
+                    hero.description(mut v, "root_${spec.id}", spec.root.clone(), t)
+                }
+            }
+        }
+        // custom folders
+        for cf in s.settings.custom_folders {
+            v.row("cf_${cf}", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                hero.text(mut v, "cfp_${cf}", cf.clone(), t, hero.Text {})
+                v.spacer("space", .Fill, .Hug)
+                hero.button(mut v, "rm_${cf}", "Remove", t, hero.Button { variant: .Ghost, size: .Sm }, .RemoveCustomFolder { path: cf.clone() })
+            }
+        }
+        v.row("addcf", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.col("input", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                hero.input(mut v, "set_addf", "Add custom folder path", s.add_folder_input, t, hero.Input { secondary: true, clearable: true }) { move value => .AddFolderInput(move value) }
+            }
+            hero.button(mut v, "add", "Add", t, hero.Button { size: .Sm }, .AddFolder)
+        }
+    }
+    hero.card(mut v, "playback", t, hero.Card {}) { mut v =>
+        hero.card_title(mut v, "Playback defaults", t)
+        hero.slider(mut v, "volume", "Volume", s.settings.volume.to_f32(), t, hero.Slider { min: 0.0, max: 100.0, step: 1.0, width: 300.0 }, { value => .SettingsVolume { value: value } })
+        v.row("every", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            hero.description(mut v, "every_lbl", "Every (seconds)", t)
+            v.col("every_input", ui.Box { w: .Fixed(120.0), h: .Hug }) { mut v =>
+                hero.input(mut v, "set_every", "${s.settings.every_secs}", "${s.settings.every_secs}", t, hero.Input { secondary: true }) { move value => .SettingsEveryInput(move value) }
+            }
+        }
+        hero.switch(mut v, "shuffle", "Shuffle rotation", s.settings.shuffle, t, hero.Choice { color: .Accent }, .ToggleSettingsShuffle)
+    }
     hero.card(mut v, "about", t, hero.Card {}) { mut v =>
         hero.card_title(mut v, "About", t)
-        hero.description(mut v, "about_text", "frame-blood: native live wallpaper engine written in Blood. Static images, live playlists, video wallpapers, Wallpaper Engine scenes and 3D models.", t)
+        hero.description(mut v, "about_text", "frame-blood: native live wallpaper engine written in Blood. Static images, live playlists, video wallpapers, Wallpaper Engine scenes, 3D models, particles and shaders.", t)
         v.row("badges", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             hero.chip(mut v, "ui", "BloodHeroUI 0.1.4", t, hero.Chip { color: .Accent, icon: .Some(.Sparkles) })
             hero.chip(mut v, "engine", "Blood 0.0.23", t, hero.Chip { icon: .Some(.Layers) })
+            hero.chip(mut v, "ver", "v0.131.0", t, hero.Chip {})
         }
     }
 }
@@ -363,16 +585,24 @@ fn draw_view(s: Model, mut v: ui.View<Msg>) {
                 hero.hero_icon(mut v, "logo", .Sparkles, 22.0, t.accent, "frame-blood")
                 hero.heading(mut v, "title", "frame-blood", t, .H2)
                 v.spacer("space", .Fill, .Hug)
-                hero.chip(mut v, "version", "v0.130.0", t, hero.Chip {})
+                hero.chip(mut v, "version", "v0.131.0", t, hero.Chip {})
                 hero.button(mut v, "mode", if t.is_dark() { "Light" } else { "Dark" }, t, hero.Button { variant: .Outline, icon: .Some(.SunMoon), icon_only: narrow }, .ToggleMode)
             }
             hero.description(mut v, "tagline", "Live wallpapers, videos and Wallpaper Engine scenes on your desktop.", t)
             let tabs: Vec<hero.Item> = [
+                hero.Item { key: "home", label: "Home", icon: .Some(.House) },
                 hero.Item { key: "library", label: "Library", icon: .Some(.LayoutGrid) },
                 hero.Item { key: "settings", label: "Settings", icon: .Some(.Settings) }
             ]
-            hero.tabs(mut v, "tabs", tabs, if s.page == .Library { 0 } else { 1 }, t, hero.Tabs { secondary: true }) { n => .Navigate { page: if n.index == 0 { .Library } else { .Settings } } }
-            if s.page == .Library {
+            let active = match s.page {
+                .Home => 0
+                .Library => 1
+                .Settings => 2
+            }
+            hero.tabs(mut v, "tabs", tabs, active, t, hero.Tabs { secondary: true }) { n => .Navigate { page: if n.index == 0 { .Home } else if n.index == 1 { .Library } else { .Settings } } }
+            if s.page == .Home {
+                home_view(s, mut v, narrow)
+            } else if s.page == .Library {
                 library_view(s, mut v, narrow)
             } else {
                 settings_view(s, mut v)
@@ -382,33 +612,299 @@ fn draw_view(s: Model, mut v: ui.View<Msg>) {
     }
 }
 
-/// Opens the frame-blood control panel window and runs it until closed.
-pub fn open() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, frame_blood.win.User32, frame_blood.win.Desktop, ui.WindowHost } {
-    let model = create_model()
-    ui.app.run("frame-blood", 980.0, 680.0, move model,
-        { (s: Model, mut v: ui.View<Msg>) -> () => draw_view(s, mut v) },
-        { (mut s: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> () => handle(mut s, move msg, mut cmds) })
-}
-
 fn handle(mut s: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, frame_blood.win.User32, frame_blood.win.Desktop, ui.WindowHost } {
     match move msg {
         .Navigate { page } => s.page = page
-        .Search { query } => s.list.search(query)
+        .Search { query } => { s.search_query = query; recompute_filter(mut s) }
+        .PathInput { value } => s.path_input = value
+        .OpenPath => do_open_path(mut s)
         .List { event } => {
             let _ = s.list.apply(event, mut cmds)
             if event is .Pick(index) {
-                s.selected = index
-                s.has_selection = index < s.entries.len()
+                if index < s.filtered.len() {
+                    s.selected_path = s.filtered[index].path.clone()
+                    s.has_selection = true
+                    let key = frame_blood_ui.preview.cache_key(s.selected_path, 320, 180)
+                    if key != s.lib_target_key {
+                        s.lib_target_key = key.clone()
+                        s.lib_need_upload = true
+                    }
+                }
             }
         }
-        .Apply => do_apply(mut s)
-        .Play => do_play(mut s)
+        .Tick => {
+            refresh_host(mut s)
+            if s.host_fresh && s.host is .Some(_) {
+                let key = match s.host { .Some(st) => frame_blood_ui.preview.cache_key(st.path, 320, 180), .None => "" }
+                if !key.is_empty() && key != s.home_target_key {
+                    s.home_target_key = key
+                    s.home_need_upload = true
+                }
+            }
+        }
         .ToggleMode => toggle_theme(mut s)
         .ToggleAutostart => do_toggle_autostart(mut s)
-        .Refresh => refresh(mut s)
-        .PathInput { value } => s.path_input = value
-        .OpenPath => do_open_path(mut s)
+        .HomePause => {
+            let _ = frame_blood.hostctl.send("toggle_pause")
+            refresh_host(mut s)
+        }
+        .HomeNext => {
+            let _ = frame_blood.hostctl.send("next")
+            refresh_host(mut s)
+        }
+        .HomeStop => {
+            let _ = frame_blood.hostctl.send("stop")
+            refresh_host(mut s)
+        }
+        .HomeVolume { value } => {
+            let vol = value.to_u64()
+            let v = vol
+            if v > 100 { v = 100 }
+            let _ = frame_blood.hostctl.send("volume ${v}")
+            s.settings.volume = v
+            let _ = frame_blood_ui.settings.save(s.settings)
+            refresh_host(mut s)
+        }
+        .RotationPathInput { value } => s.rotation_path = value
+        .RotationEveryInput { value } => s.rotation_every = value
+        .ToggleRotationShuffle => {
+            s.settings.shuffle = !s.settings.shuffle
+            let _ = frame_blood_ui.settings.save(s.settings)
+        }
+        .RotationVolume { value } => {
+            let vol = value.to_u64()
+            let v = vol
+            if v > 100 { v = 100 }
+            s.settings.volume = v
+            let _ = frame_blood_ui.settings.save(s.settings)
+        }
+        .StartRotation => {
+            let raw = s.rotation_path.trim()
+            if raw.is_empty() {
+                notice(mut s, "Empty folder", "Enter a folder path.", .Warning)
+                return
+            }
+            let path = std.path.normalize_in(std.path.host_flavor(), raw)
+            let exists = std.sys.Fs.exists(path) ?? false
+            if !exists {
+                notice(mut s, "Not found", path, .Danger)
+                return
+            }
+            let stat = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => { notice(mut s, "Cannot read", path, .Danger); return } }
+            if !(stat.kind is .Dir) {
+                notice(mut s, "Not a folder", path, .Warning)
+                return
+            }
+            let every_str = s.rotation_every.trim()
+            let every = std.num.parse_u64(every_str) ?? 0
+            if every == 0 {
+                // allow single image? require >=1 for rotation
+                // if path is image file, use live with every 0
+                let is_file = stat.kind is .File
+                if !is_file {
+                    notice(mut s, "Invalid interval", "Every (seconds) must be >= 1 for folder rotation.", .Warning)
+                    return
+                }
+            }
+            // save defaults
+            s.settings.every_secs = if every == 0 { s.settings.every_secs } else { every }
+            let _ = frame_blood_ui.settings.save(s.settings)
+            let args: Vec<str> = if every == 0 {
+                ["live", path.clone()]
+            } else {
+                let a: Vec<str> = ["live", path.clone(), "--every", "${every}"]
+                if s.settings.shuffle { a.push("--shuffle") }
+                a.push("--volume")
+                a.push("${s.settings.volume}")
+                a
+            }
+            if spawn_engine(move args) {
+                notice(mut s, "Rotation started", path, .Success)
+            } else {
+                notice(mut s, "Could not start the host", path, .Danger)
+            }
+            refresh_host(mut s)
+        }
+        .KindFilterAll => { s.kind_filter = 0; recompute_filter(mut s) }
+        .KindFilterScene => { s.kind_filter = 1; recompute_filter(mut s) }
+        .KindFilterVideo => { s.kind_filter = 2; recompute_filter(mut s) }
+        .KindFilterImage => { s.kind_filter = 3; recompute_filter(mut s) }
+        .SetSourceFilter { source } => { s.source_filter = source; recompute_filter(mut s) }
+        .Apply => do_apply(mut s)
+        .Play => do_play(mut s)
+        .OpenFolder => {
+            notice(mut s, "Open folder", "Use your file manager to open the wallpaper's folder.", .Accent)
+        }
+        .AddFolderInput { value } => s.add_folder_input = value
+        .AddFolder => {
+            let raw = s.add_folder_input.trim()
+            if raw.is_empty() { notice(mut s, "Empty path", "Enter a folder path.", .Warning); return }
+            let path = std.path.normalize_in(std.path.host_flavor(), raw)
+            let exists = std.sys.Fs.exists(path) ?? false
+            if !exists { notice(mut s, "Not found", path, .Danger); return }
+            let stat = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => { notice(mut s, "Cannot read", path, .Danger); return } }
+            if !(stat.kind is .Dir) { notice(mut s, "Not a folder", path, .Warning); return }
+            if !s.settings.custom_folders.contains(path) {
+                s.settings.custom_folders.push(path.clone())
+                let _ = frame_blood_ui.settings.save(s.settings)
+            }
+            s.add_folder_input = ""
+            rescan(mut s)
+            notice(mut s, "Folder added", path, .Success)
+        }
+        .Rescan => rescan(mut s)
+        .ToggleSource { id } => {
+            if s.settings.disabled_sources.contains(id) {
+                // remove from disabled
+                let newd: Vec<str> = []
+                for d in s.settings.disabled_sources { if d != id { newd.push(d.clone()) } }
+                s.settings.disabled_sources = newd
+            } else {
+                s.settings.disabled_sources.push(id)
+            }
+            let _ = frame_blood_ui.settings.save(s.settings)
+            rescan(mut s)
+        }
+        .RemoveCustomFolder { path } => {
+            let newc: Vec<str> = []
+            for c in s.settings.custom_folders { if c != path { newc.push(c.clone()) } }
+            s.settings.custom_folders = newc
+            let _ = frame_blood_ui.settings.save(s.settings)
+            rescan(mut s)
+            notice(mut s, "Folder removed", path, .Success)
+        }
+        .SettingsVolume { value } => {
+            let vol = value.to_u64()
+            let v = vol
+            if v > 100 { v = 100 }
+            s.settings.volume = v
+            let _ = frame_blood_ui.settings.save(s.settings)
+        }
+        .SettingsEveryInput { value } => {
+            let n = std.num.parse_u64(value.trim()) ?? s.settings.every_secs
+            if n >= 1 { s.settings.every_secs = n }
+            let _ = frame_blood_ui.settings.save(s.settings)
+            s.rotation_every = "${s.settings.every_secs}"
+        }
+        .ToggleSettingsShuffle => {
+            s.settings.shuffle = !s.settings.shuffle
+            let _ = frame_blood_ui.settings.save(s.settings)
+        }
+        .DarkSwitch { value } => {
+            s.settings.dark = value
+            let _ = frame_blood_ui.settings.save(s.settings)
+            s.theme = hero.theme.Theme.skin(if value { .Dark } else { .Light }, s.theme.preset)
+        }
         .Dismiss { key } => s.notices.retain { notice => notice.key != key }
     }
 }
 
+fn do_open_path(mut s: Model) needs { std.sys.Fs, std.sys.Env, std.sys.Process, frame_blood.win.User32 } {
+    let raw = s.path_input.trim()
+    if raw.is_empty() {
+        notice(mut s, "Empty path", "Paste a path to an image, video or scene project folder.", .Warning)
+        return
+    }
+    let path = std.path.normalize_in(std.path.host_flavor(), raw)
+    let exists = std.sys.Fs.exists(path) ?? false
+    if !exists {
+        notice(mut s, "Not found", path, .Danger)
+        return
+    }
+    let is_scene = std.sys.Fs.exists(std.path.join(path, "scene.json")) ?? false
+    if is_scene {
+        if spawn_engine(["scene", path.clone()]) { notice(mut s, "Scene wallpaper started", path, .Success) }
+        else { notice(mut s, "Could not start the host", path, .Danger) }
+        refresh_host(mut s)
+        return
+    }
+    match frame_blood.library.classify_file(path) {
+        .Some(.Image) => {
+            if frame_blood.win.apply_static(path) { notice(mut s, "Wallpaper applied", path, .Success) }
+            else { notice(mut s, "Could not set the wallpaper", path, .Danger) }
+        }
+        .Some(.Video) => {
+            if spawn_engine(["video", path.clone(), "--volume", "${s.settings.volume}"]) { notice(mut s, "Video wallpaper started", path, .Success) }
+            else { notice(mut s, "Could not start the host", path, .Danger) }
+            refresh_host(mut s)
+        }
+        .Some(.Scene) => {
+            if spawn_engine(["scene", path.clone()]) { notice(mut s, "Scene wallpaper started", path, .Success) }
+            else { notice(mut s, "Could not start the host", path, .Danger) }
+            refresh_host(mut s)
+        }
+        .None => {
+            let base = frame_blood.library.base_name(path)
+            if frame_blood.library.classify_file(base) is .Some(.Image) {
+                if frame_blood.win.apply_static(path) { notice(mut s, "Wallpaper applied", path, .Success) }
+                else { notice(mut s, "Could not set the wallpaper", path, .Danger) }
+            } else if frame_blood.library.classify_file(base) is .Some(.Video) {
+                if spawn_engine(["video", path.clone(), "--volume", "${s.settings.volume}"]) { notice(mut s, "Video wallpaper started", path, .Success) }
+                else { notice(mut s, "Could not start the host", path, .Danger) }
+                refresh_host(mut s)
+            } else {
+                notice(mut s, "Unsupported path", "Use an image, video or folder containing scene.json.", .Warning)
+            }
+        }
+    }
+}
+
+/// Opens the frame-blood control panel window and runs it until closed.
+pub fn open() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, frame_blood.win.User32, frame_blood.win.Desktop, ui.WindowHost } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let model = create_model()
+    // initial tick
+    // schedule via a direct send? We'll trigger refresh on first draw by handling .Tick? Instead call refresh_host now.
+    refresh_host(mut model)
+    // initial host preview upload flag
+    if model.host_fresh && model.host is .Some(_) {
+        model.home_need_upload = true
+    }
+    // rescan not needed; compute filtered already.
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        r.sh.window(ui.app.MAIN, "frame-blood", 1100.0, 760.0)
+        r.sh.every("tick", std.time.millis(1000), .Tick)
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) { clean = true; return 2 }
+            opened = true
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() { clean = true; return 0 }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) { pump = move qp; continue }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        do_uploads(mut model, mut lw.sh)
+                        draw_view(model, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    handle(mut model, move msg, mut sink)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { .. } => { pump = .Done }
+            }
+        }
+        clean = true
+    }
+    0
+}
