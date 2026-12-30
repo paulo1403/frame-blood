@@ -9,10 +9,12 @@ pub struct Settings {
     volume: u64 = 0
     every_secs: u64 = 30
     shuffle: bool = false
+    monitor: u64 = 0
+    last_image_path: str = ""
 }
 
 pub fn default_settings() -> Settings {
-    Settings { dark: true, disabled_sources: [], custom_folders: [], volume: 0, every_secs: 30, shuffle: false }
+    Settings { dark: true, disabled_sources: [], custom_folders: [], volume: 0, every_secs: 30, shuffle: false, monitor: 0, last_image_path: "" }
 }
 
 pub fn path() -> str needs { std.sys.Env } {
@@ -47,7 +49,7 @@ pub fn save(s: Settings) -> bool needs { std.sys.Fs, std.sys.Env } {
 }
 
 test "settings round-trip" {
-    let s = Settings { dark: false, disabled_sources: ["pictures"], custom_folders: ["C:\\x"], volume: 40, every_secs: 15, shuffle: true }
+    let s = Settings { dark: false, disabled_sources: ["pictures"], custom_folders: ["C:\\x"], volume: 40, every_secs: 15, shuffle: true, monitor: 2, last_image_path: "C:\\img.png" }
     let text = std.json.encode(s)
     let back = std.json.decode<Settings>(text) ?? default_settings()
     assert !back.dark
@@ -56,6 +58,8 @@ test "settings round-trip" {
     assert back.volume == 40
     assert back.every_secs == 15
     assert back.shuffle
+    assert back.monitor == 2
+    assert back.last_image_path == "C:\\img.png"
 }
 
 test "settings decode accepts missing fields" {
@@ -64,6 +68,8 @@ test "settings decode accepts missing fields" {
     assert old.volume == 0
     assert old.every_secs == 30
     assert old.disabled_sources.len() == 0
+    assert old.monitor == 0
+    assert old.last_image_path == ""
 }
 
 test "settings decode rejects invalid json to defaults" {

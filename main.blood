@@ -84,24 +84,33 @@ fn apply_wallpaper(raw_path: str) -> u8 needs { std.sys.Fs, std.sys.Process, std
     }
 }
 
-fn live_host_windows(root_path: str, paths: Vec<str>, every_secs: u64, shuffle: bool, volume: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, frame_blood.win.Desktop } {
+fn live_host_windows(root_path: str, paths: Vec<str>, every_secs: u64, shuffle: bool, volume: u64, monitor: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, frame_blood.win.Desktop } {
     let host = frame_blood.win.live_create()
     if host == 0 {
         std.sys.Stdio.eprintln("frame-blood: could not attach a window behind the desktop icons")
         return 1
     }
     let monitors = frame_blood.win.live_count(host)
+    if monitor != 0 && monitor > monitors {
+        std.sys.Stdio.eprintln("frame-blood: monitor ${monitor} out of range (host has ${monitors})")
+        frame_blood.win.live_destroy(host)
+        return 1
+    }
     let volume = volume
     let idx: u64 = 0
     let paused = false
     let last_write: u64 = 0
     let state_ready = false
-    let st = frame_blood.hostctl.HostState { pid: 0, kind: "", path: "", title: "", paused: false, shuffle: false, every_secs: 0, volume: 0, index: 0, count: 0, monitors: 0, heartbeat_ms: 0 }
+    let st = frame_blood.hostctl.HostState { pid: 0, kind: "", path: "", title: "", paused: false, shuffle: false, every_secs: 0, volume: 0, index: 0, count: 0, monitors: 0, monitor: 0, heartbeat_ms: 0 }
     let running = true
     while running {
         let any_video = false
         let m: u64 = 0
         while m < monitors {
+            if monitor != 0 && m + 1 != monitor {
+                m += 1
+                continue
+            }
             let pi = frame_blood.playlist.monitor_index(idx, m, paths.len())
             let video = frame_blood.playlist.is_video_name(paths[pi])
             if video { any_video = true }
@@ -120,7 +129,7 @@ fn live_host_windows(root_path: str, paths: Vec<str>, every_secs: u64, shuffle: 
         }
         if !state_ready {
             let title = frame_blood.library.stem_of(root_path)
-            st = frame_blood.hostctl.HostState { pid: 0, kind: "live", path: root_path.clone(), title: title, paused: false, shuffle: shuffle, every_secs: every_secs, volume: volume, index: idx, count: paths.len(), monitors: monitors, heartbeat_ms: frame_blood.hostctl.now_ms() }
+            st = frame_blood.hostctl.HostState { pid: 0, kind: "live", path: root_path.clone(), title: title, paused: false, shuffle: shuffle, every_secs: every_secs, volume: volume, index: idx, count: paths.len(), monitors: monitors, monitor: monitor, heartbeat_ms: frame_blood.hostctl.now_ms() }
             state_ready = true
             last_write = frame_blood.hostctl.now_ms()
             try { frame_blood.hostctl.write_state(st)? } catch { std.sys.IoError { .. } => {} }
@@ -278,18 +287,27 @@ fn live_host_windows(root_path: str, paths: Vec<str>, every_secs: u64, shuffle: 
     0
 }
 
-fn live_host_linux(paths: Vec<str>, every_secs: u64) -> u8 needs { std.sys.Stdio, frame_blood.linux_host.Desktop } {
+fn live_host_linux(paths: Vec<str>, every_secs: u64, monitor: u64) -> u8 needs { std.sys.Stdio, frame_blood.linux_host.Desktop } {
     let host = frame_blood.linux_host.live_create()
     if host == 0 {
         std.sys.Stdio.eprintln("frame-blood: could not open an X11 desktop window (X11 session required; Wayland is not supported yet)")
         return 1
     }
     let monitors = frame_blood.linux_host.live_count(host)
+    if monitor != 0 && monitor > monitors {
+        std.sys.Stdio.eprintln("frame-blood: monitor ${monitor} out of range (host has ${monitors})")
+        frame_blood.linux_host.live_destroy(host)
+        return 1
+    }
     let idx: u64 = 0
     let running = true
     while running {
         let m: u64 = 0
         while m < monitors {
+            if monitor != 0 && m + 1 != monitor {
+                m += 1
+                continue
+            }
             let pi = frame_blood.playlist.monitor_index(idx, m, paths.len())
             let rc = frame_blood.linux_host.live_present(host, m.to_u32(), paths[pi])
             if rc != 0 {
@@ -321,7 +339,7 @@ fn live_host_linux(paths: Vec<str>, every_secs: u64) -> u8 needs { std.sys.Stdio
     0
 }
 
-fn run_live(raw_path: str, every_secs: u64, shuffle: bool, volume: u64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, frame_blood.win.Desktop, frame_blood.linux_host.Desktop } {
+fn run_live(raw_path: str, every_secs: u64, shuffle: bool, volume: u64, monitor: u64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, frame_blood.win.Desktop, frame_blood.linux_host.Desktop } {
     let exists = std.sys.Fs.exists(raw_path) ?? false
     if !exists {
         std.sys.Stdio.eprintln("frame-blood: path not found: $raw_path")
@@ -343,8 +361,8 @@ fn run_live(raw_path: str, every_secs: u64, shuffle: bool, volume: u64) -> u8 ne
     let paths = if is_dir {
         let project = frame_blood.we.load_project(path)
         if project is .Some(p) {
-            if p.kind is .Scene { return run_scene(path) }
-            return run_video(path, volume)
+            if p.kind is .Scene { return run_scene(path, monitor) }
+            return run_video(path, volume, monitor)
         }
         if every_secs == 0 {
             std.sys.Stdio.eprintln("frame-blood: '$path' is a directory; pass --every SECONDS to rotate images")
@@ -374,9 +392,9 @@ fn run_live(raw_path: str, every_secs: u64, shuffle: bool, volume: u64) -> u8 ne
     }
 
     if std.os.target() is .Windows {
-        live_host_windows(path, paths, every_secs, shuffle, volume)
+        live_host_windows(path, paths, every_secs, shuffle, volume, monitor)
     } else if std.os.target() is .Linux {
-        live_host_linux(paths, every_secs)
+        live_host_linux(paths, every_secs, monitor)
     } else {
         std.sys.Stdio.eprintln("frame-blood: live mode supports Windows and Linux only")
         1
@@ -385,7 +403,7 @@ fn run_live(raw_path: str, every_secs: u64, shuffle: bool, volume: u64) -> u8 ne
 
 fn run_resume() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, frame_blood.win.Desktop, frame_blood.linux_host.Desktop } {
     match frame_blood.config.load() {
-        .Some(cfg) => run_live(cfg.path, cfg.every_secs, cfg.shuffle, cfg.volume),
+        .Some(cfg) => run_live(cfg.path, cfg.every_secs, cfg.shuffle, cfg.volume, 0),
         .None => {
             std.sys.Stdio.eprintln("frame-blood: no saved playlist; run 'frame-blood live <folder> --every N' first")
             1
@@ -393,7 +411,7 @@ fn run_resume() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, frame_bloo
     }
 }
 
-fn run_video(raw_path: str, volume: u64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, frame_blood.win.Desktop } {
+fn run_video(raw_path: str, volume: u64, monitor: u64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, frame_blood.win.Desktop } {
     if std.os.target() is .Windows {
         let exists = std.sys.Fs.exists(raw_path) ?? false
         if !exists {
@@ -444,8 +462,17 @@ fn run_video(raw_path: str, volume: u64) -> u8 needs { std.sys.Fs, std.sys.Env, 
             return 1
         }
         let monitors = frame_blood.win.live_count(host)
+        if monitor != 0 && monitor > monitors {
+            std.sys.Stdio.eprintln("frame-blood: monitor ${monitor} out of range (host has ${monitors})")
+            frame_blood.win.live_destroy(host)
+            return 1
+        }
         let m: u64 = 0
         while m < monitors {
+            if monitor != 0 && m + 1 != monitor {
+                m += 1
+                continue
+            }
             let rc = frame_blood.win.video_open(host, m.to_u32(), path, volume)
             if rc != 0 {
                 std.sys.Stdio.eprintln("frame-blood: could not open video '$path' on monitor ${m + 1} (error $rc)")
@@ -459,7 +486,7 @@ fn run_video(raw_path: str, volume: u64) -> u8 needs { std.sys.Fs, std.sys.Env, 
         let title = frame_blood.library.stem_of(path)
         let paused = false
         let last_write: u64 = 0
-        let st = frame_blood.hostctl.HostState { pid: 0, kind: "video", path: path.clone(), title: title, paused: false, shuffle: false, every_secs: 0, volume: volume, index: 0, count: 1, monitors: monitors, heartbeat_ms: frame_blood.hostctl.now_ms() }
+        let st = frame_blood.hostctl.HostState { pid: 0, kind: "video", path: path.clone(), title: title, paused: false, shuffle: false, every_secs: 0, volume: volume, index: 0, count: 1, monitors: monitors, monitor: monitor, heartbeat_ms: frame_blood.hostctl.now_ms() }
         last_write = frame_blood.hostctl.now_ms()
         try { frame_blood.hostctl.write_state(st)? } catch { std.sys.IoError { .. } => {} }
         let running = true
@@ -525,7 +552,7 @@ fn run_video(raw_path: str, volume: u64) -> u8 needs { std.sys.Fs, std.sys.Env, 
 
 fn run_video_resume() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, frame_blood.win.Desktop } {
     match frame_blood.config.load_video() {
-        .Some(cfg) => run_video(cfg.path, cfg.volume),
+        .Some(cfg) => run_video(cfg.path, cfg.volume, 0),
         .None => {
             std.sys.Stdio.eprintln("frame-blood: no saved video; run 'frame-blood video <file>' first")
             1
@@ -533,7 +560,7 @@ fn run_video_resume() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, fram
     }
 }
 
-fn run_scene(raw_path: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, frame_blood.win.Desktop } {
+fn run_scene(raw_path: str, monitor: u64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, frame_blood.win.Desktop } {
     if std.os.target() is .Windows {
         let exists = std.sys.Fs.exists(raw_path) ?? false
         if !exists {
@@ -575,8 +602,17 @@ fn run_scene(raw_path: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
             return 1
         }
         let monitors = frame_blood.win.live_count(host)
+        if monitor != 0 && monitor > monitors {
+            std.sys.Stdio.eprintln("frame-blood: monitor ${monitor} out of range (host has ${monitors})")
+            frame_blood.win.live_destroy(host)
+            return 1
+        }
         let m: u64 = 0
         while m < monitors {
+            if monitor != 0 && m + 1 != monitor {
+                m += 1
+                continue
+            }
             let rc = frame_blood.win.scene_show(host, m.to_u32(), resolved)
             if rc != 0 {
                 std.sys.Stdio.eprintln("frame-blood: could not show scene '$resolved' on monitor ${m + 1} (error $rc)")
@@ -589,7 +625,7 @@ fn run_scene(raw_path: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
         let title = frame_blood.library.stem_of(resolved)
         let paused = false
         let last_write: u64 = 0
-        let st = frame_blood.hostctl.HostState { pid: 0, kind: "scene", path: resolved.clone(), title: title, paused: false, shuffle: false, every_secs: 0, volume: 0, index: 0, count: 1, monitors: monitors, heartbeat_ms: frame_blood.hostctl.now_ms() }
+        let st = frame_blood.hostctl.HostState { pid: 0, kind: "scene", path: resolved.clone(), title: title, paused: false, shuffle: false, every_secs: 0, volume: 0, index: 0, count: 1, monitors: monitors, monitor: monitor, heartbeat_ms: frame_blood.hostctl.now_ms() }
         last_write = frame_blood.hostctl.now_ms()
         try { frame_blood.hostctl.write_state(st)? } catch { std.sys.IoError { .. } => {} }
         while frame_blood.win.tick(host, 33) != 0 {
@@ -646,7 +682,7 @@ fn run_scene(raw_path: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
 
 fn run_scene_resume() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, frame_blood.win.Desktop } {
     match frame_blood.config.load_scene() {
-        .Some(cfg) => run_scene(cfg.path),
+        .Some(cfg) => run_scene(cfg.path, 0),
         .None => {
             std.sys.Stdio.eprintln("frame-blood: no saved scene; run 'frame-blood scene <project-dir>' first")
             1
@@ -803,11 +839,11 @@ fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs
         .Ui => run_panel()
         .Doctor => doctor()
         .Apply { path } => apply_wallpaper(path)
-        .Live { path, every_secs, shuffle, volume } => run_live(path, every_secs, shuffle, volume)
+        .Live { path, every_secs, shuffle, volume, monitor } => run_live(path, every_secs, shuffle, volume, monitor)
         .Resume => run_resume()
-        .Video { path, volume } => run_video(path, volume)
+        .Video { path, volume, monitor } => run_video(path, volume, monitor)
         .ResumeVideo => run_video_resume()
-        .Scene { path } => run_scene(path)
+        .Scene { path, monitor } => run_scene(path, monitor)
         .Preview { path, out, width, height, time_sec } => run_preview(path, out, width, height, time_sec)
         .Status => run_status()
         .Stop => run_stop()

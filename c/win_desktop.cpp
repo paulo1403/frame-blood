@@ -547,7 +547,8 @@ static FbMonitor *fb_create_monitor(FbDesktop *d, const RECT *mr) {
         SetWindowLongPtrW(hwnd, GWL_STYLE, style);
         SetParent(hwnd, d->parent);
         m->hwnd = hwnd;
-        SetWindowPos(hwnd, d->insert_after, pt.x, pt.y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        /* Windows stay hidden until a present/show call so un-targeted monitors keep the desktop. */
+        SetWindowPos(hwnd, d->insert_after, pt.x, pt.y, w, h, SWP_NOACTIVATE | SWP_HIDEWINDOW);
         m->dcomp = fb_dcomp_init(hwnd, w, h);
         if (!m->dcomp) {
             DestroyWindow(hwnd);
@@ -556,7 +557,7 @@ static FbMonitor *fb_create_monitor(FbDesktop *d, const RECT *mr) {
         }
     } else {
         hwnd = CreateWindowExW(0, FB_CLASS, L"frame-blood",
-                               WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+                               WS_CHILD | WS_CLIPSIBLINGS,
                                pt.x, pt.y, w, h, d->parent, NULL,
                                GetModuleHandleW(NULL), m);
         if (!hwnd) {
@@ -564,8 +565,7 @@ static FbMonitor *fb_create_monitor(FbDesktop *d, const RECT *mr) {
             return NULL;
         }
         m->hwnd = hwnd;
-        ShowWindow(hwnd, SW_SHOW);
-        UpdateWindow(hwnd);
+        ShowWindow(hwnd, SW_HIDE);
     }
     return m;
 }
@@ -788,6 +788,14 @@ extern "C" int32_t fb_win_desktop_count(uint64_t handle) {
     return d ? d->count : 0;
 }
 
+extern "C" uint64_t fb_win_monitor_count(void) {
+    FbMonList ml;
+    ZeroMemory(&ml, sizeof(ml));
+    EnumDisplayMonitors(NULL, NULL, fb_enum_monitors, (LPARAM)&ml);
+    if (ml.count <= 0) return 1;
+    return (uint64_t)ml.count;
+}
+
 /* Returns 0 on success, negative on failure. `path` is UTF-8 bytes (not NUL-terminated). */
 extern "C" int32_t fb_win_desktop_present(uint64_t handle, uint32_t monitor_index,
                                           const uint8_t *path, size_t path_len) {
@@ -833,6 +841,7 @@ extern "C" int32_t fb_win_desktop_present(uint64_t handle, uint32_t monitor_inde
     h->img_w = w;
     h->img_h = hgt;
     h->has_image = 1;
+    if (h->hwnd) ShowWindow(h->hwnd, SW_SHOW);
     if (h->dcomp) {
         return fb_dcomp_present(h);
     }
@@ -889,6 +898,7 @@ extern "C" int32_t fb_win_desktop_scene_show(uint64_t handle, uint32_t monitor_i
             if (diag[0] != '\0') fprintf(stderr, "frame-blood: scene: %s\n", diag);
             m->scene = scene;
             m->scene_gpu = 1;
+            if (m->hwnd) ShowWindow(m->hwnd, SW_SHOW);
             fb_win_scene_audio_start(scene);
             int32_t grc = fb_gpu_present_scene(m, 0.0, 0.0);
             if (grc == 0) return 0;
@@ -923,6 +933,7 @@ extern "C" int32_t fb_win_desktop_scene_show(uint64_t handle, uint32_t monitor_i
     m->img_w = w;
     m->img_h = hgt;
     m->has_image = 1;
+    if (m->hwnd) ShowWindow(m->hwnd, SW_SHOW);
     if (m->dcomp) {
         return fb_dcomp_present(m);
     }
@@ -1024,6 +1035,7 @@ extern "C" int32_t fb_win_desktop_video_open(uint64_t handle, uint32_t monitor_i
     m->eof_pending = 0;
     m->was_paused = 0;
     m->paused_at_ms = 0;
+    if (m->hwnd) ShowWindow(m->hwnd, SW_SHOW);
     return 0;
 }
 

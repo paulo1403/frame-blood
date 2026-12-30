@@ -148,25 +148,32 @@ fn scan_root(spec: SourceSpec, mut out: Vec<Entry>) needs { std.sys.Fs } {
         if de.hidden || de.name.starts_with(".") { continue }
         let full = std.path.join(spec.root, de.name)
         if de.kind is .Dir {
-            let scene_json = std.path.join(full, "scene.json")
-            if (std.sys.Fs.exists(scene_json) ?? false) {
-                out.push(Entry { path: full, label: de.name.clone(), kind: .Scene, source: spec.label.clone(), detail: "Wallpaper Engine scene" })
-                continue
-            }
             let proj_json = std.path.join(full, "project.json")
-            if (std.sys.Fs.exists(proj_json) ?? false) {
+            let scene_json = std.path.join(full, "scene.json")
+            let has_proj = std.sys.Fs.exists(proj_json) ?? false
+            let has_scene = std.sys.Fs.exists(scene_json) ?? false
+            if has_proj {
                 match frame_blood.we.load_project(full) {
                     .Some(p) => {
-                        // Use the project.json title when present (Workshop folders are numeric ids).
-                        let label = if p.title.trim().is_empty() { de.name.clone() } else { p.title.trim().clone() }
-                        if p.kind is .Scene {
-                            out.push(Entry { path: full, label: label.clone(), kind: .Scene, source: spec.label.clone(), detail: "Wallpaper Engine scene project" })
-                        } else if p.kind is .Video {
-                            out.push(Entry { path: full, label: label.clone(), kind: .Video, source: spec.label.clone(), detail: "Wallpaper Engine video project" })
+                        // A real project (Scene or Video) wins even if a loose scene.json exists.
+                        if p.kind is .Scene || p.kind is .Video {
+                            let label = if p.title.trim().is_empty() { de.name.clone() } else { p.title.trim().clone() }
+                            if p.kind is .Scene {
+                                out.push(Entry { path: full, label: label.clone(), kind: .Scene, source: spec.label.clone(), detail: "Wallpaper Engine scene project" })
+                            } else if p.kind is .Video {
+                                out.push(Entry { path: full, label: label.clone(), kind: .Video, source: spec.label.clone(), detail: "Wallpaper Engine video project" })
+                            }
                         }
                     }
-                    .None => ()
+                    .None => {
+                        // Preset/no-type project.json: fall back to loose scene.json if present.
+                        if has_scene {
+                            out.push(Entry { path: full, label: de.name.clone(), kind: .Scene, source: spec.label.clone(), detail: "Wallpaper Engine scene" })
+                        }
+                    }
                 }
+            } else if has_scene {
+                out.push(Entry { path: full, label: de.name.clone(), kind: .Scene, source: spec.label.clone(), detail: "Wallpaper Engine scene" })
             }
         } else if de.kind is .File {
             match frame_blood.library.classify_file(de.name) {

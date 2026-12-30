@@ -18,6 +18,8 @@ pub extern service Desktop {
     @target(os: "windows")
     fn fb_win_desktop_count(handle: u64) -> i32 = "fb_win_desktop_count";
     @target(os: "windows")
+    fn fb_win_monitor_count() -> u64 = "fb_win_monitor_count";
+    @target(os: "windows")
     fn fb_win_desktop_present(handle: u64, monitor: u32, path: [u8]) -> i32 = "fb_win_desktop_present";
     @target(os: "windows")
     fn fb_win_desktop_pump(handle: u64, timeout_ms: u32) -> i32 = "fb_win_desktop_pump";
@@ -72,6 +74,11 @@ pub fn live_count(handle: u64) -> u64 needs { frame_blood.win.Desktop } {
     } else {
         1
     }
+}
+
+/// Number of displays reported by the OS (for the display selector). Falls back to 1.
+pub fn monitor_count() -> u64 needs { frame_blood.win.Desktop } {
+    if std.os.target() is .Windows { Desktop.fb_win_monitor_count() } else { 1 }
 }
 
 /// Decodes and paints `path` on `monitor` (0-based). Returns 0 on success.

@@ -1,8 +1,8 @@
 /// Preview cache helpers for the frame-blood control panel (pure key + cached engine preview).
 namespace frame_blood_ui.preview
 
-pub const PREVIEW_W: u64 = 320
-pub const PREVIEW_H: u64 = 180
+pub const PREVIEW_W: u64 = 512
+pub const PREVIEW_H: u64 = 288
 
 pub fn cache_dir() -> str needs { std.sys.Env } {
     let local = std.sys.Env.var("LOCALAPPDATA") ?? ""

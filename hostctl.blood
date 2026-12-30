@@ -14,6 +14,7 @@ pub struct HostState {
     index: u64 = 0
     count: u64 = 0
     monitors: u64 = 0
+    monitor: u64 = 0
     heartbeat_ms: u64 = 0
 }
 
@@ -117,13 +118,14 @@ pub fn now_ms() -> u64 {
 }
 
 test "host state json round-trip" {
-    let s = HostState { pid: 42, kind: "scene", path: "C:/x", title: "t", paused: true, shuffle: false, every_secs: 5, volume: 30, index: 2, count: 4, monitors: 2, heartbeat_ms: 1000 }
+    let s = HostState { pid: 42, kind: "scene", path: "C:/x", title: "t", paused: true, shuffle: false, every_secs: 5, volume: 30, index: 2, count: 4, monitors: 2, monitor: 2, heartbeat_ms: 1000 }
     let text = encode(s)
     let back = decode(text) ?? HostState { kind: "", path: "", title: "" }
     assert back.pid == 42
     assert back.kind == "scene"
     assert back.paused
     assert back.volume == 30
+    assert back.monitor == 2
     assert back.heartbeat_ms == 1000
 }
 
