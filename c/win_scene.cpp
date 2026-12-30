@@ -19049,7 +19049,12 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                         diag.add("%s: render-target texture '%s' is unsupported; layer skipped", label.c_str(), tex_raw.c_str());
                         continue;
                     }
-                    if (!shader.empty() && shader.rfind("genericimage", 0) != 0)
+                    /* M3.65: stock 'composelayer' (snapshot redraw, M3.8) and 'passthrough'
+                     * (identity texture sample) are exact matches for the plain-image path, so
+                     * they are recognised silently; only genuinely differing shaders (workshop
+                     * tint/custom_tint, ...) keep the diagnostic. */
+                    if (!shader.empty() && shader.rfind("genericimage", 0) != 0 &&
+                        shader != "composelayer" && shader != "passthrough")
                         diag.add("%s: shader '%s' close_toimated as a plain image", label.c_str(), shader.c_str());
                     std::string blending;
                     if (pass0.get("blending")) fb_json_str(pass0.get("blending"), blending);
@@ -31825,6 +31830,42 @@ extern "C" int32_t fb_win_scene_selftest(void) {
             fb_win_scene_close(fx);
         }
 
+/* M3.65 material shaders (passthrough/composelayer recognised as plain image). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-matshader";
+            char diag[4096];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) != 0 || !fx) {
+                return -549;
+            }
+            if (strstr(diag, "close_toimated as a plain image") != nullptr) {
+                fb_win_scene_close(fx);
+                return -550;
+            }
+            const int W = 64, H = 36;
+            std::vector<uint8_t> img((size_t)W * H * 4);
+            auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+            auto inr = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+            fb_win_scene_set_time(fx, 0.0);
+            if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                fb_win_scene_close(fx);
+                return -551;
+            }
+            /* background clear */
+            if (!inr(at(2, 2, 2), 26, 4) || !inr(at(2, 2, 1), 51, 4) || !inr(at(2, 2, 0), 77, 4)) {
+                fb_win_scene_close(fx);
+                return -552;
+            }
+
+            /* texture pixel (passthrough identity) */
+            if (!inr(at(24, 18, 2), 200, 10) || !inr(at(24, 18, 1), 80, 10) || !inr(at(24, 18, 0), 40, 10)) {
+                fb_win_scene_close(fx);
+                return -552;
+            }
+            fb_win_scene_close(fx);
+        }
+
 /* M3.58: Workshop-style custom shader fixture. */
         {
             FbScene *fx = nullptr;
@@ -36925,6 +36966,52 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                                     if (std::abs((int)gr[0] - 26) > 4 || std::abs((int)gr[1] - 51) > 4 ||
                                         std::abs((int)gr[2] - 77) > 4) {
                                         result = -372;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                    fb_win_scene_gpu_release(ms);
+                }
+                fb_win_scene_close(ms);
+            }
+        }
+
+/* M3.65 material shaders GPU (passthrough recognised as plain image). */
+        if (result == 0) {
+            const char *mdir = "tests/fixtures/we-matshader";
+            FbScene *ms = nullptr;
+            if (fb_win_scene_open((const uint8_t *)mdir, strlen(mdir), &ms, nullptr, 0) != 0 || !ms) {
+                result = -373;
+            } else {
+                if (fb_win_scene_gpu_prepare(ms, dev, ctx, nullptr, 0) != 0) {
+                    fb_win_scene_close(ms);
+                    result = -373;
+                } else {
+                    fb_win_scene_set_time(ms, 0.0);
+                    if (fb_win_scene_gpu_draw(ms, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -374;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mm = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mm);
+                        if (FAILED(hr) || !mm.pData) {
+                            result = -374;
+                        } else {
+                            if (fb_win_scene_compose(ms, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -375;
+                            } else {
+                                size_t badm = 0; int mdm = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mm.pData), mm.RowPitch, cpu.data(), W, H, &badm, &mdm)) {
+                                    fprintf(stderr, "fb_win_scene_gpu_selftest: we-matshader: %zu/%d pixels exceed tolerance (max diff %d)\n", badm, W * H, mdm);
+                                    result = -375;
+                                } else {
+                                    const uint8_t *gr = reinterpret_cast<const uint8_t *>(mm.pData);
+
+                                    if (std::abs((int)gr[0] - 26) > 4 || std::abs((int)gr[1] - 51) > 4 ||
+                                        std::abs((int)gr[2] - 77) > 4) {
+                                        result = -376;
                                     }
                                 }
                             }

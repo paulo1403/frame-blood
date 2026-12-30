@@ -1,0 +1,1 @@
+{ "passes": [ { "shader": "passthrough", "blending": "normal", "textures": ["materials/red.tex"] } ] }

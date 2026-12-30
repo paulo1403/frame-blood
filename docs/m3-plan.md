@@ -730,6 +730,7 @@ deferred (`docs/linux-status.md`).
 - **M3.62 non-spatial effects on puppet layers (0.124.0)**: blur (incl. bokeh/motionblur), shine, godrays, reflection, edgedetection, vhs colour pass and custom shaders now apply to puppet layers on CPU and GPU; puppet-effect diagnostic 8 -> 0. Fixture `tests/fixtures/we-puppetfx2`, CPU selftest -537..-540, GPU -361..-364.
 - **M3.63 embedded MP4 video textures (0.125.0)**: TEX-wrapped MP4 textures decode via Media Foundation and render as animated textures looping by scene time; corpus 309/309, 0 fail; `embedded MP4 texture is unsupported` 17 -> 0. Fixture `tests/fixtures/we-mp4tex`, CPU -541..-544, GPU -365..-368.
 - **M3.64 remaining small diagnostics cleanup (0.126.0)**: unsupported-object x8, multi-renderer particle x2, missing-clip x4, invalid ortho x1, additive blending handled; colorBlendMode 26 deferred. Fixture `we-misc64`, CPU -545..-548, GPU -369..-372. Corpus 309/309, 0 fail.
+- **M3.65 material shaders (0.127.0)**: composelayer (177) + passthrough (94) silenced (identity); workshop tint/custom_tint (10) kept. Fixture we-matshader, CPU -549..-552, GPU -373..-376. Corpus 309/309, close_toimated 281 -> 10.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);
