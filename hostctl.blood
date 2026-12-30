@@ -29,8 +29,8 @@ pub fn decode(text: str) -> Option<HostState> {
 }
 
 pub fn is_fresh(s: HostState, now_ms: u64) -> bool {
-    /* heartbeat_ms is system-wide monotonic (perf.now_ns/1e6): a larger heartbeat than now_ms
-     * belongs to a previous boot and must be treated as stale, not future-fresh. */
+    // heartbeat_ms is system-wide monotonic (perf.now_ns/1e6): a larger heartbeat than now_ms
+    // belongs to a previous boot and must be treated as stale, not future-fresh.
     now_ms >= s.heartbeat_ms && now_ms - s.heartbeat_ms <= 3000
 }
 
