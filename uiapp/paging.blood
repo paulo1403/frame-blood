@@ -1,0 +1,54 @@
+/// Pure paging + label helpers for the Mission Control gallery (VM-testable).
+namespace frame_blood_ui.paging
+
+pub fn page_count(total: u64, page_size: u64) -> u64 {
+    let ps = if page_size == 0 { 1u64 } else { page_size }
+    if total == 0 { return 1u64 }
+    let pages = total / ps
+    let rem = total % ps
+    if rem == 0 { pages } else { pages + 1 }
+}
+
+pub fn page_start(page: u64, page_size: u64) -> u64 {
+    let ps = if page_size == 0 { 1u64 } else { page_size }
+    page * ps
+}
+
+pub fn clamp_page(page: u64, total: u64, page_size: u64) -> u64 {
+    let pc = page_count(total, page_size)
+    if pc == 0 { return 0 }
+    if page >= pc { return pc - 1 }
+    page
+}
+
+pub fn truncate_label(s: str, max: u64) -> str {
+    if max == 0 { return "" }
+    if s.len() <= max { return s.clone() }
+    if max <= 1 { return "…" }
+    let cut = max - 1
+    let out = s[0..cut].clone()
+    out.push("…")
+    out
+}
+
+test "page_count basics" {
+    assert page_count(0, 10) == 1
+    assert page_count(10, 10) == 1
+    assert page_count(11, 10) == 2
+    assert page_count(309, 10) == 31
+}
+
+test "clamp_page clamps" {
+    assert clamp_page(0, 309, 10) == 0
+    assert clamp_page(5, 309, 10) == 5
+    assert clamp_page(999, 309, 10) == 30
+    assert clamp_page(0, 0, 10) == 0
+}
+
+test "truncate_label works" {
+    assert truncate_label("short", 36) == "short"
+    let long = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEF"
+    let t = truncate_label(long, 10)
+    assert t.len() == 12
+    assert t.ends_with("…")
+}

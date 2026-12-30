@@ -1,0 +1,217 @@
+{
+  "title": "Elige el mundo visual del panel",
+  "question": "El sorteo asignó «Mission Control» (rejilla de miniaturas vivas tipo Launchpad/Exposé). Puedes quedártelo, elegir otro o volver a sortear.",
+  "options": [
+    {
+      "id": "assigned",
+      "label": "Mission Control",
+      "kicker": "THE ROLL",
+      "lineage": "Launchpad / Exposé / Alt-Tab live window switchers",
+      "thesis": "The library is the whole screen: live rendered tiles in a calm grid, a slim dock that always says what is on the desktop, and one accent colour that only ever means 'press me'.",
+      "palette": [
+        "#121316",
+        "#1C1E23",
+        "#F4F5F7",
+        "#A4A8B2",
+        "#FF4B4B"
+      ],
+      "materials": [
+        "frosted graphite tiles",
+        "crisp 16:9 live plates",
+        "1px hairline captions",
+        "capsule chips"
+      ],
+      "viewport": "Full-bleed grid of 8–10 rendered wallpaper tiles (4×2 / 5×2) on graphite; a thin Now Playing dock pinned on top with thumbnail, title, Playing/Paused and Pause·Next·Stop; capsule filters (All / Scenes / Videos / Images + sources) and search above the grid; page dots below; a selected tile wears an accent ring and reveals Play (accent) + Apply.",
+      "risk": "Without a strong selected-tile detail and caption rhythm it can read like a plain file grid.",
+      "raised": [
+        {
+          "from": "digital-design-canon-warm-consumer-app-surface",
+          "raise": "The single saturated accent (#FF4B4B) is reserved strictly for actionable things — Play, active filter, selection ring — and labels say plainly what they do."
+        },
+        {
+          "from": "pop-culture-shelf-character-goods-catalog",
+          "raise": "Every tile carries a ruled caption strip beneath the plate (name + tiny KIND · source line) and the roster is finite: pages of whole tiles, page dots."
+        },
+        {
+          "from": "aww2-zoo-gardens-guide-map",
+          "raise": "Filters and status read as flat capsule chips pinned to the grid edge; the grid owns the whole canvas like a coastline and chrome is only a thin boundary."
+        }
+      ],
+      "comp": ".impeccable/mocks/decision/assigned.webp"
+    },
+    {
+      "id": "model-pick",
+      "label": "Contact Sheet Lightbox",
+      "kicker": "IMPECCABLE’S PICK",
+      "lineage": "analog film contact sheets and darkroom photo-culling tools",
+      "thesis": "A photographer's contact sheet: frame-numbered 16:9 miniatures on a dark sheet, the chosen frame enlarged in one large lightbox plate beside them, a red grease-pencil mark only on the current pick.",
+      "palette": [
+        "#0D0E10",
+        "#17181B",
+        "#E9E7E1",
+        "#8B8F96",
+        "#E5484D"
+      ],
+      "materials": [
+        "matte darkroom paper",
+        "frame-number gutters",
+        "hairline rules",
+        "mono frame counters"
+      ],
+      "viewport": "Left two-thirds: dense grid of 12 miniatures with frame numbers and names. Right third: large lightbox plate of the selected frame with title, kind, source and a single accent Play button; the Now Playing strip runs as a sheet header with transport controls.",
+      "risk": "Familiar to photo/asset managers; the split preview means fewer thumbnails visible at once.",
+      "comp": ".impeccable/mocks/decision/pick.webp"
+    },
+    {
+      "id": "challenger-warm",
+      "label": "Warm Consumer Cards",
+      "verdict": "competitive",
+      "lineage": "soft-cornered consumer application cards on a warm ground",
+      "palette": [
+        "#F6F1E7",
+        "#FFFFFF",
+        "#1F2430",
+        "#FF6B4A"
+      ],
+      "materials": [
+        "white round cards",
+        "soft shadows",
+        "humanist sans"
+      ],
+      "thesis": "Every wallpaper is a friendly white card on a warm ground; the one saturated colour is always something you can press.",
+      "viewport": "Scrolling grid of big white cards, each with a plain-language title and one accent Play chip; a persistent bottom bar holds Now Playing and navigation.",
+      "case": "Holds product clarity: plain labels and action-only accent. Loses on audience: power users with hundreds of scenes want more density than a single scrolling column.",
+      "kept": "Action-only accent colour and plain-language labels carried into the build.",
+      "comp": ".impeccable/mocks/decision/challenger-warm.webp"
+    },
+    {
+      "id": "challenger-catalog",
+      "label": "Character Goods Catalog",
+      "verdict": "competitive",
+      "lineage": "printed character goods catalogs, ranked finite grid with captions",
+      "palette": [
+        "#FFF7EE",
+        "#FFFFFF",
+        "#2B2B2B",
+        "#FFB3C7",
+        "#7CC4FF"
+      ],
+      "materials": [
+        "flat pastel cells",
+        "ribbon colour per cell",
+        "ruled caption note"
+      ],
+      "thesis": "A finite, ranked roster of cells; each cell has a caption ruled beneath it and the active cell takes its own ribbon colour.",
+      "viewport": "Whole-cell grid of preview cells, each with name plate and one-line caption underneath, active cell outlined in its ribbon colour, pager below.",
+      "case": "Holds audience energy for a browse-first library and proves captioned finite paging. Loses on clarity: mascot pastel palette fights real wallpaper art.",
+      "kept": "Ruled caption strip under every tile and finite paginated whole-cell roster carried into the build.",
+      "comp": ".impeccable/mocks/decision/challenger-catalog.webp"
+    },
+    {
+      "id": "challenger-datamatics",
+      "label": "Data Sublime Field",
+      "verdict": "declined",
+      "lineage": "Ikeda-style datamatics: barcode columns and sine lattices in pure black and white",
+      "palette": [
+        "#000000",
+        "#FFFFFF"
+      ],
+      "materials": [
+        "hairline bars",
+        "monospace numerics"
+      ],
+      "thesis": "Wallpapers as columns of bar-code density that snap to an inverted frame on change.",
+      "case": "Fuses poorly: the wallpapers are the content and this world erases their imagery.",
+      "kept": "Frame-indexed roster discipline (page counter and frame numbers) kept as small tabular labels."
+    },
+    {
+      "id": "challenger-atlas",
+      "label": "Star Atlas Chart",
+      "verdict": "declined",
+      "lineage": "celestial star atlases: magnitude dots, navy chart ground, red night-vision rings",
+      "palette": [
+        "#0E1B33",
+        "#E8EEF7",
+        "#FF5A4E"
+      ],
+      "materials": [
+        "star dots",
+        "constellation hairlines",
+        "serif italic labels"
+      ],
+      "thesis": "The library as a night sky where importance is dot size and the active object wears a red ring.",
+      "case": "Fuses poorly: astronomical coordinates explain nothing about wallpapers and hide the previews.",
+      "kept": "Magnitude-as-size hierarchy (active tile gets the ring emphasis) donated to the selected state."
+    },
+    {
+      "id": "challenger-zoo",
+      "label": "Zoo Gardens Guide Map",
+      "verdict": "declined",
+      "lineage": "folded mid-century zoo guide maps: swelling flat-colour lobes on cream, capsule labels",
+      "palette": [
+        "#8ED462",
+        "#F5F1E4",
+        "#F5E211",
+        "#FF705D",
+        "#2BA0FF"
+      ],
+      "materials": [
+        "flat unmodulated colour",
+        "capsule controls",
+        "grotesk at one weight"
+      ],
+      "thesis": "Every area is a swelling flat-colour lobe and controls are bright capsules riding the coast.",
+      "case": "Fuses poorly: a theme-park palette competes with real wallpaper imagery.",
+      "kept": "Capsule-shaped filter and status chips pinned to the grid edge carried into the build."
+    },
+    {
+      "id": "challenger-setting",
+      "label": "Centre-Rail Reference Setting",
+      "verdict": "declined",
+      "lineage": "letterpress reference setting with a central key rail and wide annotation margin",
+      "palette": [
+        "#EFE8D8",
+        "#191714",
+        "#C6412D"
+      ],
+      "materials": [
+        "one-pixel rules",
+        "small caps",
+        "vermilion keys"
+      ],
+      "thesis": "Two narrow text columns around a vermilion key rail; states are printed marks.",
+      "case": "Fuses poorly: meant for reading dense reference text, not scanning pictures.",
+      "kept": "Hairline caption rules and square state detents donated to the tile captions and selection ring."
+    }
+  ],
+  "reroll": {
+    "registers": [
+      "safer",
+      "bolder"
+    ]
+  },
+  "buildPath": {
+    "value": "code",
+    "toggle": true
+  },
+  "canon": true,
+  "canonCard": {
+    "label": "The category standard",
+    "thesis": "A dark media-library app: left sidebar of sources, toolbar with search and Play, main grid of thumbnails.",
+    "palette": [
+      "#141518",
+      "#1E2024",
+      "#FFFFFF",
+      "#3B82F6"
+    ],
+    "materials": [
+      "sidebar + grid layout",
+      "toolbar",
+      "standard cards"
+    ],
+    "viewport": "Sidebar with Library sources on the left, top toolbar with search and Play, grid of thumbnails filling the rest; a Now Playing strip along the bottom.",
+    "risk": "Indistinguishable from every stock media manager by design.",
+    "comp": ".impeccable/mocks/decision/canon.webp"
+  },
+  "steer": true
+}
