@@ -25679,6 +25679,210 @@ extern "C" int32_t fb_win_scene_render_bgra(const uint8_t *project_dir, size_t d
     return rc;
 }
 
+extern "C" int32_t fb_win_preview(const char *path, size_t path_len, const char *out_path, size_t out_len,
+                                 int width, int height, double time_sec) {
+    if (!path || path_len == 0 || !out_path || out_len == 0) return -1;
+    if (width < 1 || width > 2048 || height < 1 || height > 2048) return -2;
+    if (!std::isfinite(time_sec) || time_sec < 0.0) time_sec = 0.0;
+
+    std::string path_str(path, path_len);
+    std::string out_str(out_path, out_len);
+
+    std::vector<uint8_t> outbuf((size_t)width * (size_t)height * 4, 0);
+
+    auto write_out = [&](const std::vector<uint8_t> &buf) -> int {
+        std::string tmp = out_str + ".tmp";
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) return -20;
+        f.write(reinterpret_cast<const char *>(buf.data()), (std::streamsize)buf.size());
+        if (!f) { f.close(); std::remove(tmp.c_str()); return -21; }
+        f.close();
+        std::error_code ec;
+        std::filesystem::remove(fb_u8path(out_str), ec);
+        ec.clear();
+        std::filesystem::rename(fb_u8path(tmp), fb_u8path(out_str), ec);
+        if (ec) { std::filesystem::remove(fb_u8path(tmp), ec); return -22; }
+        return 0;
+    };
+    auto fail_cleanup = [&]() {
+        std::error_code ec;
+        std::filesystem::remove(fb_u8path(out_str + ".tmp"), ec);
+    };
+
+    int rc = -3;
+    std::error_code ec;
+    bool is_dir = std::filesystem::is_directory(fb_u8path(path_str), ec) && !ec;
+
+    if (is_dir) {
+        std::string dir = path_str;
+        FbScene *scene = nullptr;
+        Diag d;
+        int32_t orc = fb_win_scene_open((const uint8_t *)dir.c_str(), dir.size(), &scene, nullptr, 0);
+        if (orc != 0 || !scene) {
+            fail_cleanup();
+            return (orc != 0) ? orc : -4;
+        }
+        fb_win_scene_set_time(scene, time_sec);
+        rc = fb_win_scene_compose(scene, 0.0, 0.0, outbuf.data(), width, height);
+        fb_win_scene_close(scene);
+        if (rc != 0) {
+            fail_cleanup();
+            return rc;
+        }
+        rc = write_out(outbuf);
+        if (rc != 0) { fail_cleanup(); return rc; }
+        return 0;
+    }
+
+    std::string spath = path_str;
+    std::string ext;
+    size_t dot = spath.find_last_of('.');
+    if (dot != std::string::npos) {
+        ext = spath.substr(dot);
+        for (char &c : ext) c = (char)std::tolower((unsigned char)c);
+    }
+
+    static const char *img_exts[] = { ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp" };
+    static const char *vid_exts[] = { ".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi" };
+    bool is_img = false, is_vid = false;
+    for (const char *e : img_exts) if (ext == e) { is_img = true; break; }
+    for (const char *e : vid_exts) if (ext == e) { is_vid = true; break; }
+
+    if (is_img) {
+        const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const bool own_co = SUCCEEDED(co);
+        IWICImagingFactory *fac = nullptr;
+        HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac));
+        if (FAILED(hr) || !fac) {
+            if (own_co) CoUninitialize();
+            fail_cleanup();
+            return -5;
+        }
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, path_str.c_str(), -1, nullptr, 0);
+        wchar_t *wpath = nullptr;
+        if (wlen > 0) {
+            wpath = (wchar_t *)malloc(sizeof(wchar_t) * (size_t)wlen);
+            if (wpath) MultiByteToWideChar(CP_UTF8, 0, path_str.c_str(), -1, wpath, wlen);
+        }
+        IWICBitmapDecoder *dec = nullptr;
+        IWICBitmapFrameDecode *frame = nullptr;
+        IWICFormatConverter *conv = nullptr;
+        UINT iw = 0, ih = 0;
+        int img_rc = -6;
+        if (wpath) {
+            hr = fac->CreateDecoderFromFilename(wpath, nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec);
+            if (SUCCEEDED(hr) && dec) hr = dec->GetFrame(0, &frame);
+            if (SUCCEEDED(hr) && frame) hr = frame->GetSize(&iw, &ih);
+            if (SUCCEEDED(hr) && iw > 0 && ih > 0) {
+                hr = fac->CreateFormatConverter(&conv);
+                if (SUCCEEDED(hr) && conv) {
+                    hr = conv->Initialize(frame, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0,
+                                          WICBitmapPaletteTypeCustom);
+                    if (SUCCEEDED(hr)) {
+                        std::vector<uint8_t> src((size_t)iw * (size_t)ih * 4, 0);
+                        hr = conv->CopyPixels(nullptr, iw * 4, (UINT)src.size(), src.data());
+                        if (SUCCEEDED(hr)) {
+                            // cover scale (bilinear)
+                            double scale = std::max((double)width / (double)iw, (double)height / (double)ih);
+                            double offX = ((double)width - (double)iw * scale) * 0.5;
+                            double offY = ((double)height - (double)ih * scale) * 0.5;
+                            for (int y = 0; y < height; y++) {
+                                for (int x = 0; x < width; x++) {
+                                    double sx = ((double)x - offX) / scale;
+                                    double sy = ((double)y - offY) / scale;
+                                    if (sx < 0) sx = 0; if (sy < 0) sy = 0;
+                                    if (sx > (double)iw - 1) sx = (double)iw - 1;
+                                    if (sy > (double)ih - 1) sy = (double)ih - 1;
+                                    int x0 = (int)std::floor(sx), y0 = (int)std::floor(sy);
+                                    int x1 = std::min(x0 + 1, (int)iw - 1), y1 = std::min(y0 + 1, (int)ih - 1);
+                                    double fx = sx - x0, fy = sy - y0;
+                                    for (int c = 0; c < 4; c++) {
+                                        double v00 = src[((size_t)y0 * iw + x0) * 4 + c];
+                                        double v10 = src[((size_t)y0 * iw + x1) * 4 + c];
+                                        double v01 = src[((size_t)y1 * iw + x0) * 4 + c];
+                                        double v11 = src[((size_t)y1 * iw + x1) * 4 + c];
+                                        double v = v00 * (1 - fx) * (1 - fy) + v10 * fx * (1 - fy) +
+                                                   v01 * (1 - fx) * fy + v11 * fx * fy;
+                                        outbuf[((size_t)y * width + x) * 4 + c] = (uint8_t)std::lround(v);
+                                    }
+                                }
+                            }
+                            img_rc = 0;
+                        }
+                    }
+                }
+            }
+        }
+        if (conv) conv->Release();
+        if (frame) frame->Release();
+        if (dec) dec->Release();
+        if (wpath) free(wpath);
+        fac->Release();
+        if (own_co) CoUninitialize();
+        if (img_rc != 0) { fail_cleanup(); return img_rc; }
+        rc = write_out(outbuf);
+        if (rc != 0) { fail_cleanup(); return rc; }
+        return 0;
+    }
+
+    if (is_vid) {
+        FbVideo *v = nullptr;
+        if (fb_video_open(&v, path_str.c_str(), 0) != 0 || !v) {
+            fail_cleanup();
+            return -7;
+        }
+        if (time_sec > 0.0) fb_video_seek(v, time_sec);
+        int vw = fb_video_width(v), vh = fb_video_height(v);
+        if (vw <= 0 || vh <= 0) {
+            fb_video_close(v);
+            fail_cleanup();
+            return -8;
+        }
+        std::vector<uint8_t> native((size_t)vw * (size_t)vh * 4, 0);
+        int r = fb_video_read_frame(v, native.data());
+        if (r != 0) {
+            fb_video_restart(v);
+            r = fb_video_read_frame(v, native.data());
+        }
+        fb_video_close(v);
+        if (r != 0) {
+            fail_cleanup();
+            return -9;
+        }
+        // cover scale
+        double scale = std::max((double)width / (double)vw, (double)height / (double)vh);
+        double offX = ((double)width - (double)vw * scale) * 0.5;
+        double offY = ((double)height - (double)vh * scale) * 0.5;
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+                double sx = ((double)x - offX) / scale;
+                double sy = ((double)y - offY) / scale;
+                if (sx < 0) sx = 0; if (sy < 0) sy = 0;
+                if (sx > (double)vw - 1) sx = (double)vw - 1;
+                if (sy > (double)vh - 1) sy = (double)vh - 1;
+                int x0 = (int)std::floor(sx), y0 = (int)std::floor(sy);
+                int x1 = std::min(x0 + 1, vw - 1), y1 = std::min(y0 + 1, vh - 1);
+                double fx = sx - x0, fy = sy - y0;
+                for (int c = 0; c < 4; c++) {
+                    double v00 = native[((size_t)y0 * vw + x0) * 4 + c];
+                    double v10 = native[((size_t)y0 * vw + x1) * 4 + c];
+                    double v01 = native[((size_t)y1 * vw + x0) * 4 + c];
+                    double v11 = native[((size_t)y1 * vw + x1) * 4 + c];
+                    double v = v00 * (1 - fx) * (1 - fy) + v10 * fx * (1 - fy) +
+                               v01 * (1 - fx) * fy + v11 * fx * fy;
+                    outbuf[((size_t)y * width + x) * 4 + c] = (uint8_t)std::lround(v);
+                }
+            }
+        }
+        rc = write_out(outbuf);
+        if (rc != 0) { fail_cleanup(); return rc; }
+        return 0;
+    }
+
+    fail_cleanup();
+    return -10; // unsupported type
+}
+
 extern "C" int32_t fb_win_scene_selftest(void) {
     /* LZ4 literal-only block: "hello" */
     {
@@ -31865,6 +32069,92 @@ extern "C" int32_t fb_win_scene_selftest(void) {
             }
             fb_win_scene_close(fx);
         }
+
+/* M3.67 preview CLI selftest. */
+         {
+             const char *tmp = "C:/Users/paulo/AppData/Local/Temp/opencode/pv_selftest.rgba";
+             std::remove(tmp);
+             /* scene project dir */
+             if (fb_win_preview("tests/fixtures/we-preview", strlen("tests/fixtures/we-preview"), tmp, strlen(tmp), 16, 9, 0.0) != 0) {
+                 std::remove(tmp);
+                 return -553;
+             }
+             {
+                 std::ifstream f(tmp, std::ios::binary);
+                 if (!f) { std::remove(tmp); return -553; }
+                 std::vector<uint8_t> buf((size_t)16 * 9 * 4);
+                 f.read(reinterpret_cast<char *>(buf.data()), buf.size());
+                 if (!f || (size_t)f.gcount() != buf.size()) { std::remove(tmp); return -553; }
+                 int cx = 8, cy = 4;
+                 if (std::abs((int)buf[((size_t)cy * 16 + cx) * 4 + 0] - 77) > 6 ||
+                     std::abs((int)buf[((size_t)cy * 16 + cx) * 4 + 1] - 51) > 6 ||
+                     std::abs((int)buf[((size_t)cy * 16 + cx) * 4 + 2] - 26) > 6) {
+                     std::remove(tmp);
+                     return -553;
+                 }
+             }
+             std::remove(tmp);
+
+             /* image */
+             std::remove(tmp);
+             if (fb_win_preview("tests/fixtures/we-preview/red.png", strlen("tests/fixtures/we-preview/red.png"), tmp, strlen(tmp), 16, 9, 0.0) != 0) {
+                 std::remove(tmp);
+                 return -554;
+             }
+             {
+                 std::ifstream f(tmp, std::ios::binary);
+                 if (!f) { std::remove(tmp); return -554; }
+                 std::vector<uint8_t> buf((size_t)16 * 9 * 4);
+                 f.read(reinterpret_cast<char *>(buf.data()), buf.size());
+                 if (!f || (size_t)f.gcount() != buf.size()) { std::remove(tmp); return -554; }
+                 int cx = 8, cy = 4;
+                 if (buf[((size_t)cy * 16 + cx) * 4 + 0] != 0 ||
+                     buf[((size_t)cy * 16 + cx) * 4 + 1] != 0 ||
+                     buf[((size_t)cy * 16 + cx) * 4 + 2] != 255 ||
+                     buf[((size_t)cy * 16 + cx) * 4 + 3] != 255) {
+                     std::remove(tmp);
+                     return -554;
+                 }
+             }
+             std::remove(tmp);
+
+             /* video */
+             std::remove(tmp);
+             if (fb_win_preview("tests/fixtures/we-preview/clip.mp4", strlen("tests/fixtures/we-preview/clip.mp4"), tmp, strlen(tmp), 16, 9, 0.0) != 0) {
+                 std::remove(tmp);
+                 return -555;
+             }
+             {
+                 std::ifstream f(tmp, std::ios::binary);
+                 if (!f) { std::remove(tmp); return -555; }
+                 std::vector<uint8_t> buf((size_t)16 * 9 * 4);
+                 f.read(reinterpret_cast<char *>(buf.data()), buf.size());
+                 if (!f || (size_t)f.gcount() != buf.size()) { std::remove(tmp); return -555; }
+                 bool any = false;
+                 for (size_t i = 0; i < buf.size(); i++) if (buf[i] != 0) { any = true; break; }
+                 if (!any) { std::remove(tmp); return -555; }
+                 int cx = 8, cy = 4;
+                 if (buf[((size_t)cy * 16 + cx) * 4 + 3] != 255) { std::remove(tmp); return -555; }
+             }
+             std::remove(tmp);
+
+             /* error cases */
+             std::remove(tmp);
+             if (fb_win_preview("tests/fixtures/we-preview/nope.png", strlen("tests/fixtures/we-preview/nope.png"), tmp, strlen(tmp), 16, 9, 0.0) >= 0) {
+                 std::remove(tmp);
+                 return -556;
+             }
+             if (std::filesystem::exists(fb_u8path(tmp))) {
+                 std::remove(tmp);
+                 return -556;
+             }
+             if (fb_win_preview("tests/fixtures/we-preview/red.png", strlen("tests/fixtures/we-preview/red.png"), tmp, strlen(tmp), 0, 9, 0.0) >= 0 ||
+                 fb_win_preview("tests/fixtures/we-preview/red.png", strlen("tests/fixtures/we-preview/red.png"), tmp, strlen(tmp), 16, 0, 0.0) >= 0) {
+                 std::remove(tmp);
+                 return -556;
+             }
+             std::remove(tmp);
+         }
 
 /* M3.58: Workshop-style custom shader fixture. */
         {

@@ -41,6 +41,8 @@ pub extern service Desktop {
     fn fb_win_autostart_off() -> i32 = "fb_win_autostart_off";
     @target(os: "windows")
     fn fb_win_autostart_query(mut buf: [u8]) -> i32 = "fb_win_autostart_query";
+    @target(os: "windows")
+    fn fb_win_preview(path: [u8], out_path: [u8], width: i32, height: i32, time_sec: f64) -> i32 = "fb_win_preview";
 }
 
 /// Sets the desktop wallpaper to `path` (absolute). Returns false on failure or non-Windows.
@@ -124,6 +126,13 @@ pub fn autostart_off() -> i32 needs { frame_blood.win.Desktop } {
 }
 
 /// Run key value: `.None` on error, `.Some("")` when off, `.Some(value)` when on.
+/// Renders `path` (scene project dir, image, or video) to a raw BGRA file at `out_path`.
+/// Returns 0 on success.
+pub fn preview(path: str, out_path: str, width: u64, height: u64, time_sec: f64) -> i32 needs { frame_blood.win.Desktop } {
+    if !(std.os.target() is .Windows) { return -1 }
+    Desktop.fb_win_preview(path, out_path, width.to_i32(), height.to_i32(), time_sec)
+}
+
 pub fn autostart_status() -> Option<str> needs { frame_blood.win.Desktop } {
     if !(std.os.target() is .Windows) { return .None }
     let b: buf<u8> = std.buf.filled(4096, 0)

@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <cmath>
 
 /* WASAPI shared-mode PCM playback fed from a second Source Reader (16-bit 48k stereo). */
 struct FbAudio {
@@ -541,6 +542,28 @@ int fb_video_set_volume(FbVideo *v, int volume) {
     if (volume > 100) volume = 100;
     if (!v->audio || !v->audio->volume) return 0;
     HRESULT hr = v->audio->volume->SetMasterVolume((float)volume / 100.0f, NULL);
+    return SUCCEEDED(hr) ? 0 : -1;
+}
+
+int fb_video_seek(FbVideo *v, double seconds) {
+    if (!v || !v->reader) return -1;
+    if (v->pending_sample) {
+        v->pending_sample->Release();
+        v->pending_sample = NULL;
+    }
+    v->eof = 0;
+    v->have_epoch = 0;
+    v->epoch_100ns = 0;
+    v->last_pts_ms = 0;
+    v->have_last_pts = 0;
+    if (!std::isfinite(seconds) || seconds < 0.0) seconds = 0.0;
+    LONGLONG pos = (LONGLONG)(seconds * 10000000.0);
+    if (pos < 0) pos = 0;
+    PROPVARIANT var;
+    memset(&var, 0, sizeof(var));
+    var.vt = VT_I8;
+    var.hVal.QuadPart = pos;
+    HRESULT hr = v->reader->SetCurrentPosition(GUID_NULL, var);
     return SUCCEEDED(hr) ? 0 : -1;
 }
 

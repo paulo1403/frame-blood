@@ -693,6 +693,42 @@ fn run_stop() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     }
 }
 
+fn run_preview(raw_path: str, out_path: str, width: u64, height: u64, time_sec: f64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, frame_blood.win.Desktop } {
+    if std.os.target() is .Windows {
+        let exists = std.sys.Fs.exists(raw_path) ?? false
+        if !exists {
+            std.sys.Stdio.eprintln("frame-blood: preview failed for '$raw_path' (error -1)")
+            return 1
+        }
+        let resolved = std.path.resolve(raw_path) ?? raw_path
+        let path = match frame_blood.we.load_project(resolved) {
+            .Some(p) => {
+                if p.kind is .Video {
+                    match frame_blood.we.video_file(resolved) {
+                        .Some(vf) => vf,
+                        .None => {
+                            std.sys.Stdio.eprintln("frame-blood: preview failed for '$raw_path' (error -3)")
+                            return 1
+                        }
+                    }
+                } else {
+                    resolved
+                }
+            }
+            .None => resolved
+        }
+        let rc = frame_blood.win.preview(path, out_path, width, height, time_sec)
+        if rc != 0 {
+            std.sys.Stdio.eprintln("frame-blood: preview failed for '$raw_path' (error $rc)")
+            return 1
+        }
+        0
+    } else {
+        std.sys.Stdio.eprintln("frame-blood: preview is Windows-only for now")
+        1
+    }
+}
+
 fn autostart(action: str) -> u8 needs { std.sys.Stdio, frame_blood.win.Desktop } {
     if !(std.os.target() is .Windows) {
         std.sys.Stdio.eprintln("frame-blood: autostart is Windows-only for now")
@@ -772,6 +808,7 @@ fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs
         .Video { path, volume } => run_video(path, volume)
         .ResumeVideo => run_video_resume()
         .Scene { path } => run_scene(path)
+        .Preview { path, out, width, height, time_sec } => run_preview(path, out, width, height, time_sec)
         .Status => run_status()
         .Stop => run_stop()
         .Autostart { action } => autostart(action)

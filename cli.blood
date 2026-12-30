@@ -1,7 +1,7 @@
 /// Command-line parsing for frame-blood. Pure functions, testable in the VM.
 namespace frame_blood.cli
 
-pub const VERSION: str = "0.128.0"
+pub const VERSION: str = "0.129.0"
 
 pub enum Command {
     Help
@@ -18,6 +18,7 @@ pub enum Command {
     Autostart { action: str }
     Status
     Stop
+    Preview { path: str, out: str, width: u64, height: u64, time_sec: f64 }
     Unknown { arg: str }
 }
 
@@ -33,6 +34,47 @@ pub fn parse(args: Vec<str>) -> Command {
     if first == "doctor" { return .Doctor }
     if first == "status" { return .Status }
     if first == "stop" { return .Stop }
+    if first == "preview" {
+        if args.len() < 2 { return .Unknown { arg: "preview" } }
+        let path = args[1].clone()
+        let out: str = ""
+        let have_out = false
+        let width: u64 = 320
+        let height: u64 = 180
+        let time_sec: f64 = 0.0
+        let i: u64 = 2
+        while i < args.len() {
+            let a = args[i]
+            if a == "--out" {
+                if i + 1 >= args.len() { return .Unknown { arg: "--out" } }
+                out = args[i + 1].clone()
+                have_out = true
+                i += 2
+            } else if a == "--width" {
+                if i + 1 >= args.len() { return .Unknown { arg: "--width" } }
+                let w = std.num.parse_u64(args[i + 1]) ?? 0
+                if w == 0 || w > 2048 { return .Unknown { arg: args[i + 1].clone() } }
+                width = w
+                i += 2
+            } else if a == "--height" {
+                if i + 1 >= args.len() { return .Unknown { arg: "--height" } }
+                let h = std.num.parse_u64(args[i + 1]) ?? 0
+                if h == 0 || h > 2048 { return .Unknown { arg: args[i + 1].clone() } }
+                height = h
+                i += 2
+            } else if a == "--time" {
+                if i + 1 >= args.len() { return .Unknown { arg: "--time" } }
+                let t = std.num.parse_f64(args[i + 1]) ?? -1.0
+                if t < 0.0 { return .Unknown { arg: args[i + 1].clone() } }
+                time_sec = t
+                i += 2
+            } else {
+                return .Unknown { arg: a.clone() }
+            }
+        }
+        if !have_out { return .Unknown { arg: "--out" } }
+        return .Preview { path: path, out: out, width: width, height: height, time_sec: time_sec }
+    }
     if first == "apply" && args.len() >= 2 { return .Apply { path: args[1].clone() } }
     if first == "video" && args.len() >= 2 && args[1] == "--resume" {
         if args.len() == 2 { return .ResumeVideo }
@@ -102,11 +144,11 @@ pub fn parse(args: Vec<str>) -> Command {
 }
 
 pub fn version_text() -> str {
-    "frame-blood 0.128.0\n"
+    "frame-blood 0.129.0\n"
 }
 
 pub fn help_text() -> str {
-    "frame-blood 0.128.0 - experimental live wallpaper engine in Blood\n\nUsage:\n  frame-blood --help                    Show this help\n  frame-blood --version                 Show the version\n  frame-blood ui                        Open the BloodHeroUI control panel (library, apply/play, settings)\n  frame-blood doctor                    Show the detected platform and backend\n  frame-blood status                    Print status of the running host (or 'not running')\n  frame-blood stop                      Ask the running host to stop\n  frame-blood apply <image>             Set a static wallpaper image\n  frame-blood live <image|video|folder> [--every SECONDS] [--shuffle] [--volume 0-100]\n                                        Show behind desktop icons until Ctrl+C (Windows; Linux X11)\n  frame-blood live --resume             Resume the last saved live playlist or image/video\n  frame-blood video <file|project-dir> [--volume 0-100]\n                                        Play a looping video behind desktop icons, muted by default (Windows, M2)\n  frame-blood video --resume             Resume the last saved video with its volume\n  frame-blood scene <project-dir>       Show a static Wallpaper Engine scene behind desktop icons (Windows, M3.0)\n  frame-blood scene --resume            Resume the last saved scene with cursor parallax\n  frame-blood autostart on|off|status   Enable, disable or query launch at sign-in (Windows)\n\nWindows live/video/scene show a tray icon: left-click pauses/resumes, right-click for Pause/Next/Quit.\n\nM0: static images on Windows (SystemParametersInfoW) and Linux (GNOME, KDE, Sway, X11/feh).\nM1: live host window behind desktop icons on Windows.\nM2: mixed image+video playlists, multi-monitor, Linux X11 host, video wallpapers (Windows via Media Foundation), auto-pause (fullscreen/battery/lock), optional audio, persistent config.\nM3.0: static Wallpaper Engine scenes (PKG/TEX/LZ4/BC, CPU compositor; needs a user-provided scene, no WE shaders).\n"
+    "frame-blood 0.129.0 - experimental live wallpaper engine in Blood\n\nUsage:\n  frame-blood --help                    Show this help\n  frame-blood --version                 Show the version\n  frame-blood ui                        Open the BloodHeroUI control panel (library, apply/play, settings)\n  frame-blood doctor                    Show the detected platform and backend\n  frame-blood status                    Print status of the running host (or 'not running')\n  frame-blood stop                      Ask the running host to stop\n  frame-blood preview <path> --out <file> [--width W] [--height H] [--time T]\n                                        Render a scene/image/video frame to raw BGRA (default 320x180, t=0)\n  frame-blood apply <image>             Set a static wallpaper image\n  frame-blood live <image|video|folder> [--every SECONDS] [--shuffle] [--volume 0-100]\n                                        Show behind desktop icons until Ctrl+C (Windows; Linux X11)\n  frame-blood live --resume             Resume the last saved live playlist or image/video\n  frame-blood video <file|project-dir> [--volume 0-100]\n                                        Play a looping video behind desktop icons, muted by default (Windows, M2)\n  frame-blood video --resume             Resume the last saved video with its volume\n  frame-blood scene <project-dir>       Show a static Wallpaper Engine scene behind desktop icons (Windows, M3.0)\n  frame-blood scene --resume            Resume the last saved scene with cursor parallax\n  frame-blood autostart on|off|status   Enable, disable or query launch at sign-in (Windows)\n\nWindows live/video/scene show a tray icon: left-click pauses/resumes, right-click for Pause/Next/Quit.\n\nM0: static images on Windows (SystemParametersInfoW) and Linux (GNOME, KDE, Sway, X11/feh).\nM1: live host window behind desktop icons on Windows.\nM2: mixed image+video playlists, multi-monitor, Linux X11 host, video wallpapers (Windows via Media Foundation), auto-pause (fullscreen/battery/lock), optional audio, persistent config.\nM3.0: static Wallpaper Engine scenes (PKG/TEX/LZ4/BC, CPU compositor; needs a user-provided scene, no WE shaders).\n"
 }
 
 test "no arguments shows help" {
@@ -251,6 +293,40 @@ test "stop is stop" {
     assert parse(["stop"]) is .Stop
 }
 
+test "preview takes path and --out" {
+    assert parse(["preview", "red.png", "--out", "out.rgba"]) is .Preview { path: "red.png", out: "out.rgba", width: 320, height: 180, time_sec: _ }
+}
+
+test "preview parses optional flags" {
+    assert parse(["preview", "red.png", "--out", "out.rgba", "--width", "16", "--height", "9", "--time", "1.5"]) is .Preview { path: "red.png", out: "out.rgba", width: 16, height: 9, time_sec: _ }
+    assert parse(["preview", "red.png", "--out", "out.rgba", "--time", "0", "--width", "320", "--height", "180"]) is .Preview { path: "red.png", out: "out.rgba", width: 320, height: 180, time_sec: _ }
+}
+
+test "preview time value" {
+    let c1 = parse(["preview", "red.png", "--out", "o.rgba", "--time", "1.5"])
+    let t1 = match c1 { .Preview { time_sec: t } => t, _ => -1.0 }
+    assert t1 == 1.5
+    let c2 = parse(["preview", "red.png", "--out", "o.rgba"])
+    let t2 = match c2 { .Preview { time_sec: t } => t, _ => -1.0 }
+    assert t2 == 0.0
+}
+
+test "preview rejects bad or missing args" {
+    assert parse(["preview"]) is .Unknown { arg: "preview" }
+    assert parse(["preview", "red.png"]) is .Unknown { arg: "--out" }
+    assert parse(["preview", "red.png", "--out"]) is .Unknown { arg: "--out" }
+    assert parse(["preview", "red.png", "--out", "o.rgba", "--width"]) is .Unknown { arg: "--width" }
+    assert parse(["preview", "red.png", "--out", "o.rgba", "--width", "0"]) is .Unknown { arg: "0" }
+    assert parse(["preview", "red.png", "--out", "o.rgba", "--width", "2049"]) is .Unknown { arg: "2049" }
+    assert parse(["preview", "red.png", "--out", "o.rgba", "--time", "abc"]) is .Unknown { arg: "abc" }
+    assert parse(["preview", "red.png", "--out", "o.rgba", "--time", "-1"]) is .Unknown { arg: "-1" }
+    assert parse(["preview", "red.png", "--out", "o.rgba", "--nope"]) is .Unknown { arg: "--nope" }
+}
+
+test "help mentions preview" {
+    assert help_text().contains("preview <path> --out <file>")
+}
+
 test "help mentions apply, live, video and options" {
     assert help_text().contains("apply <image>")
     assert help_text().contains("live <image|video|folder>")
@@ -260,7 +336,7 @@ test "help mentions apply, live, video and options" {
     assert help_text().contains("video --resume")
     assert help_text().contains("--every")
     assert help_text().contains("--shuffle")
-    assert help_text().contains("0.128.0")
+    assert help_text().contains("0.129.0")
 }
 
 

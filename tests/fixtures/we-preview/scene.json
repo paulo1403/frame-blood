@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "objects": [],
+  "general": {
+    "orthogonalprojection": {
+      "height": 36,
+      "width": 64
+    },
+    "clearcolor": "0.1 0.2 0.3",
+    "clearenabled": true
+  }
+}

@@ -732,6 +732,7 @@ deferred (`docs/linux-status.md`).
 - **M3.64 remaining small diagnostics cleanup (0.126.0)**: unsupported-object x8, multi-renderer particle x2, missing-clip x4, invalid ortho x1, additive blending handled; colorBlendMode 26 deferred. Fixture `we-misc64`, CPU -545..-548, GPU -369..-372. Corpus 309/309, 0 fail.
 - **M3.65 material shaders (0.127.0)**: composelayer (177) + passthrough (94) silenced (identity); workshop tint/custom_tint (10) kept. Fixture we-matshader, CPU -549..-552, GPU -373..-376. Corpus 309/309, close_toimated 281 -> 10.
 - **M3.66 host state/control (0.128.0)**: hostctl.blood module (HostState JSON, freshness, state/cmd paths, write/clear/read, send/take_commands/split_commands, now_ms); live/video/scene hosts write host.json, refresh heartbeat ~250ms, poll host.cmd (toggle_pause/next/stop/volume N); fb_win_set_volume C++ sets MF audio volume; CLI status/stop; blood test 69/69; probe rc=0; corpus 309/309. Live smoke skipped.
+- **M3.67 preview CLI (0.129.0)**: `frame-blood preview` renders scene/image/video to raw BGRA via fb_win_preview (CPU scene compose at time T, WIC image decode, MF video frame) with center-crop cover scaling; CLI parse + VM tests; fixture we-preview; selftests -553..-556; probe rc=0; corpus 309/309. Live smoke skipped.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

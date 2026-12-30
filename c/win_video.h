@@ -32,6 +32,8 @@ int fb_video_next_pts_ms(FbVideo *v, double *pts_ms);
 int fb_video_read_frame(FbVideo *v, unsigned char *dst_bgra);
 /* Seeks video and audio back to 0 together and resets the loop epoch for looping. */
 void fb_video_restart(FbVideo *v);
+/* Seeks the reader to `seconds` (clamped to >= 0) and resets loop/epoch state. */
+int fb_video_seek(FbVideo *v, double seconds);
 /* Non-blocking WASAPI feed step. Stops feeding when audio hits EOF until the next restart. */
 void fb_video_audio_feed(FbVideo *v);
 /* Pauses/stops or resumes the audio client with the video pause policy. */
