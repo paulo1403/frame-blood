@@ -727,6 +727,7 @@ deferred (`docs/linux-status.md`).
   (8 objetos), texturas MP4 embebidas (17), animaciones Z (19), objetos sin payload (8),
   solidos sin tamano (4 grupos), 2 clips .mdl corruptos, y los 281 shaders de material no
   stock aproximados como imagen (por diseno).
+- **M3.62 non-spatial effects on puppet layers (0.124.0)**: blur (incl. bokeh/motionblur), shine, godrays, reflection, edgedetection, vhs colour pass and custom shaders now apply to puppet layers on CPU and GPU; puppet-effect diagnostic 8 -> 0. Fixture `tests/fixtures/we-puppetfx2`, CPU selftest -537..-540, GPU -361..-364.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

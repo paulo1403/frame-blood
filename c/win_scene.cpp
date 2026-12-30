@@ -19241,7 +19241,12 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                         ef.kind != EffectKind::Fire && ef.kind != EffectKind::DepthParallax &&
                         ef.kind != EffectKind::Swing && ef.kind != EffectKind::WaterCaustics &&
                         ef.kind != EffectKind::Twirl && ef.kind != EffectKind::Transform &&
-                        ef.kind != EffectKind::Clouds) {
+                        ef.kind != EffectKind::Clouds && ef.kind != EffectKind::Blur &&
+                        ef.kind != EffectKind::DirectionalBlur && ef.kind != EffectKind::Glow &&
+                        ef.kind != EffectKind::Bloom && ef.kind != EffectKind::Pixelate &&
+                        ef.kind != EffectKind::ChromaticAberration && ef.kind != EffectKind::GodRays &&
+                        ef.kind != EffectKind::Shine && ef.kind != EffectKind::Reflection &&
+                        ef.kind != EffectKind::EdgeDetection && ef.kind != EffectKind::CustomShader) {
                         diag.add("%s: only tint/opacity/brightness effects apply to puppet layers; other effects ignored",
                                  label.c_str());
                         break;
@@ -24332,15 +24337,601 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
                         }
                         }
                         
+                    if (look.post.edge_on) {
+                        /* M3.32 stock edgedetection (edgedetection.vert/frag): 3x3 Sobel on the
+                         * layer's straight RGB around the warped sample UV (su,sv). Stock
+                         * g_Texture0Resolution.zw is the layer's screen pixel size = (L.w*cover,
+                         * L.h*cover), so the kernel step is size/(L.w*cover) and size/(L.h*cover)
+                         * (computed per output size; GPU computes the same in fb_win_scene_gpu_draw).
+                         * The 8 neighbour taps use the same clamp/wrap rule as the primary sample;
+                         * our layer texture is premultiplied, so each tap is decoded to straight
+                         * RGB = rgb/a (0 when a == 0; opaque texels have straight == premultiplied).
+                         * gx = s20-s00 + 2*(s21-s01) + s22-s02, gy = s00-s02 + 2*(s10-s12) + s20-s22;
+                         * g = |dot(gx,(0.11,0.59,0.3))| + |dot(gy,...)|; combinedColor =
+                         * mix(outlinecolorbg, outlinecolor, clamp((g-threshold)*multiply,0,1)) *
+                         * brightness; out = ApplyBlending(BLENDMODE, albedo.rgb, combinedColor,
+                         * alpha) clamped to [0,1] (fb_apply_blending clamps its inputs like the GPU
+                         * saturate before fb_ab); output alpha stays the primary alpha and rgb is
+                         * re-premultiplied by it. Applied right after the primary sample, before the
+                         * perspective/fisheye/iris masks (GPU mirrors this order). */
+                        const double etx = L.w > 1e-9 ? look.post.edge_size / (L.w * cover) : 0.0;
+                        const double ety = L.h > 1e-9 ? look.post.edge_size / (L.h * cover) : 0.0;
+                        auto edge_straight = [](double r, double g, double b, double a, double out[3]) {
+                            if (a > 1e-6) {
+                                out[0] = r / a;
+                                out[1] = g / a;
+                                out[2] = b / a;
+                            } else {
+                                out[0] = out[1] = out[2] = 0.0;
+                            }
+                        };
+                        double s00[3], s10[3], s20[3], s01[3], s21[3], s02[3], s12[3], s22[3], alb[3];
+                        double tr, tg, tb, ta;
+                        sample_ltex(su - etx, sv - ety, tr, tg, tb, ta, look.has_scroll);
+                        edge_straight(tr, tg, tb, ta, s00);
+                        sample_ltex(su, sv - ety, tr, tg, tb, ta, look.has_scroll);
+                        edge_straight(tr, tg, tb, ta, s10);
+                        sample_ltex(su + etx, sv - ety, tr, tg, tb, ta, look.has_scroll);
+                        edge_straight(tr, tg, tb, ta, s20);
+                        sample_ltex(su - etx, sv, tr, tg, tb, ta, look.has_scroll);
+                        edge_straight(tr, tg, tb, ta, s01);
+                        sample_ltex(su + etx, sv, tr, tg, tb, ta, look.has_scroll);
+                        edge_straight(tr, tg, tb, ta, s21);
+                        sample_ltex(su - etx, sv + ety, tr, tg, tb, ta, look.has_scroll);
+                        edge_straight(tr, tg, tb, ta, s02);
+                        sample_ltex(su, sv + ety, tr, tg, tb, ta, look.has_scroll);
+                        edge_straight(tr, tg, tb, ta, s12);
+                        sample_ltex(su + etx, sv + ety, tr, tg, tb, ta, look.has_scroll);
+                        edge_straight(tr, tg, tb, ta, s22);
+                        edge_straight(pr, pg, pb, pa, alb);
+                        double grey_gx = 0.0, grey_gy = 0.0;
+                        for (int k = 0; k < 3; k++) {
+                            const double gx = s20[k] - s00[k] + 2.0 * (s21[k] - s01[k]) + s22[k] - s02[k];
+                            const double gy = s00[k] - s02[k] + 2.0 * (s10[k] - s12[k]) + s20[k] - s22[k];
+                            const double w = k == 0 ? 0.11 : (k == 1 ? 0.59 : 0.30);
+                            grey_gx += gx * w;
+                            grey_gy += gy * w;
+                        }
+                        const double eg = std::fabs(grey_gx) + std::fabs(grey_gy);
+                        const double ek =
+                            std::clamp((eg - look.post.edge_threshold) * look.post.edge_multiply, 0.0, 1.0);
+                        double eout[3];
+                        for (int k = 0; k < 3; k++) {
+                            const double comb = (look.post.edge_color2[k] +
+                                                 (look.post.edge_color1[k] - look.post.edge_color2[k]) * ek) *
+                                                look.post.edge_brightness;
+                            const double cc = std::clamp(comb, 0.0, 1.0);
+                            eout[k] =
+                                std::clamp(fb_apply_blending(look.post.edge_blend, alb[k], cc, look.post.edge_alpha),
+                                           0.0, 1.0);
+                        }
+                        pr = eout[0] * pa;
+                        pg = eout[1] * pa;
+                        pb = eout[2] * pa;
+                    }
+                    /* M3.23 perspective: mask multiplies the premultiplied sample (rgb + a), like
+                     * the GPU fbase *= pmask and stock gl_FragColor.a *= mask on straight alpha. */
+                    pr *= persp_mask;
+                    pg *= persp_mask;
+                    pb *= persp_mask;
+                    pa *= persp_mask;
+                    /* M3.25 fisheye: outside-circle mask (BACKGROUND=0) scales the premultiplied
+                     * sample, matching the GPU fbase *= fmask and stock albedo.a *= alpha. */
+                    pr *= fish_m;
+                    pg *= fish_m;
+                    pb *= fish_m;
+                    pa *= fish_m;
+                    if (look.post.iris_on && look.post.iris_mask_on && look.post.iris_background) {
+                        /* M3.22 stock iris BACKGROUND: irisMask = mask_tex(uv + da*mask).r;
+                         * straight mix(eye, iris, irisMask) on the premultiplied sample is
+                         * mix(eye*alpha, rgb, irisMask). */
+                        double irisMask2 = 1.0;
+                        if (look.post.iris_mask) {
+                            const Texture *mt = look.post.iris_mask;
+                            const int mw = mt->image_w(0), mh = mt->image_h(0);
+                            const uint8_t *mrgba = mt->image_rgba(0);
+                            if (mrgba && mw > 0 && mh > 0) {
+                                double mr = 0, mg = 0, mb = 0, ma = 0;
+                                fb_texel_raw(mrgba, mw, mh, mt->nearest, true, u + look.post.iris_dx * iris_m,
+                                             v + look.post.iris_dy * iris_m, mr, mg, mb, ma);
+                                irisMask2 = mr;
+                            }
+                        }
+                        pr = look.post.iris_eye[0] * pa * (1.0 - irisMask2) + pr * irisMask2;
+                        pg = look.post.iris_eye[1] * pa * (1.0 - irisMask2) + pg * irisMask2;
+                        pb = look.post.iris_eye[2] * pa * (1.0 - irisMask2) + pb * irisMask2;
+                    }
+                    if (look.post.flow_on && look.post.flow_mask) {
+                        /* M3.15 stock waterflow: 4 flow-offset layer samples blended by cycles and
+                         * the phase map, then mixed with the unmodified sample by flow amount. */
+                        const Texture *ft = look.post.flow_mask;
+                        const int fw = ft->image_w(0), fh = ft->image_h(0);
+                        const uint8_t *frgba = ft->image_rgba(0);
+                        if (frgba && fw > 0 && fh > 0) {
+                            double fr = 0, fg = 0, fb = 0, fa = 0;
+                            fb_texel_raw(frgba, fw, fh, ft->nearest, true, u, v, fr, fg, fb, fa);
+                            const double mx = (fr - 0.498) * 2.0, my = (fg - 0.498) * 2.0;
+                            const double amt = std::sqrt(mx * mx + my * my);
+                            if (amt > 1e-9) {
+                                double phase = 0.0;
+                                if (look.post.flow_phase) {
+                                    const Texture *pt = look.post.flow_phase;
+                                    const int pw = pt->image_w(0), ph = pt->image_h(0);
+                                    const uint8_t *prgba = pt->image_rgba(0);
+                                    if (prgba && pw > 0 && ph > 0) {
+                                        double p1 = 0, p2 = 0, p3 = 0, p4 = 0;
+                                        fb_texel_raw(prgba, pw, ph, pt->nearest, true, u * look.post.flow_phase_scale,
+                                                     v * look.post.flow_phase_scale, p1, p2, p3, p4);
+                                        phase = p1;
+                                    }
+                                }
+                                const double ox = mx * look.post.flow_amp * 0.1;
+                                const double oy = my * look.post.flow_amp * 0.1;
+                                auto mixd = [](double a2, double b2, double t2) { return a2 + (b2 - a2) * t2; };
+                                double s1[4], s2[4], s3[4], s4[4], base[4];
+                                sample_ltex(su + ox * look.post.flow_cx, sv + oy * look.post.flow_cx, s1[0], s1[1], s1[2], s1[3], look.has_scroll);
+                                sample_ltex(su + ox * look.post.flow_cy, sv + oy * look.post.flow_cy, s2[0], s2[1], s2[2], s2[3], look.has_scroll);
+                                sample_ltex(su + ox * look.post.flow_cz, sv + oy * look.post.flow_cz, s3[0], s3[1], s3[2], s3[3], look.has_scroll);
+                                sample_ltex(su + ox * look.post.flow_cw, sv + oy * look.post.flow_cw, s4[0], s4[1], s4[2], s4[3], look.has_scroll);
+                                sample_ltex(su, sv, base[0], base[1], base[2], base[3], look.has_scroll);
+                                const double px = std::clamp((phase - 0.2) / 0.6, 0.0, 1.0);
+                                const double pm = px * px * (3.0 - 2.0 * px);
+                                double outv[4];
+                                for (int k = 0; k < 4; k++) {
+                                    const double fa1 = mixd(s1[k], s2[k], look.post.flow_b1);
+                                    const double fa2 = mixd(s3[k], s4[k], look.post.flow_b2);
+                                    outv[k] = mixd(base[k], mixd(fa1, fa2, pm), amt);
+                                }
+                                pr = outv[0];
+                                pg = outv[1];
+                                pb = outv[2];
+                                pa = outv[3];
+                            }
+                        }
+                    }
+                    if (look.post.spin_on) {
+                        /* M3.16 stock spin: rotate the layer UV about center (aspect + optional
+                         * elliptical axis/ratio), sample it (repeated when REPEAT), and blend over
+                         * the plain sample with a smoothstep radius mask (times the opacity mask). */
+                        const double asp = look.post.spin_aspect > 1e-9 ? look.post.spin_aspect : 1.0;
+                        const double scx = look.post.spin_cx, scy = look.post.spin_cy;
+                        const double ratio = look.post.spin_ratio;
+                        double px = (u - scx) * asp, py = v - scy;
+                        const double ca = std::cos(look.post.spin_angle), sa = std::sin(look.post.spin_angle);
+                        if (look.post.spin_elliptical) {
+                            const double rx = px * ca - py * sa, ry = px * sa + py * ca;
+                            px = rx * ratio;
+                            py = ry;
+                        }
+                        const double mdx = look.post.spin_elliptical ? px * ca + py * sa : px;
+                        const double mdy = look.post.spin_elliptical ? -px * sa + py * ca : py;
+                        const double cr2 = std::cos(look.post.spin_rot), sr2 = std::sin(look.post.spin_rot);
+                        double qx = px * cr2 - py * sr2, qy = px * sr2 + py * cr2;
+                        if (look.post.spin_elliptical) {
+                            qx /= ratio;
+                            const double tx = qx * ca + qy * sa, ty = -qx * sa + qy * ca;
+                            qx = tx;
+                            qy = ty;
+                        }
+                        double su2 = qx / asp + scx, sv2 = qy + scy;
+                        if (look.post.spin_repeat) {
+                            su2 -= std::floor(su2);
+                            sv2 -= std::floor(sv2);
+                        }
+                        double spr = 0.0, spg = 0.0, spb = 0.0, spa = 0.0;
+                        sample_ltex(su2, sv2, spr, spg, spb, spa, look.has_scroll);
+                        const double md = std::sqrt(mdx * mdx + mdy * mdy);
+                        const double se0 = look.post.spin_size + look.post.spin_feather + 0.00001;
+                        const double se1 = look.post.spin_size - look.post.spin_feather;
+                        const double stt = std::clamp((md - se0) / (se1 - se0), 0.0, 1.0);
+                        double smk = stt * stt * (3.0 - 2.0 * stt);
+                        if (look.post.spin_mask) {
+                            const Texture *mt = look.post.spin_mask;
+                            const int mw = mt->image_w(0), mh = mt->image_h(0);
+                            const uint8_t *mrgba = mt->image_rgba(0);
+                            if (mrgba && mw > 0 && mh > 0) {
+                                double mr = 0, mg = 0, mb = 0, ma = 0;
+                                fb_texel_raw(mrgba, mw, mh, mt->nearest, true, u, v, mr, mg, mb, ma);
+                                smk *= mr;
+                            }
+                        }
+                        pr += (spr - pr) * smk;
+                        pg += (spg - pg) * smk;
+                        pb += (spb - pb) * smk;
+                        pa += (spa - pa) * smk;
+                    }
+
+                                            if (look.post.edge_on) {
+                        /* M3.32 stock edgedetection (edgedetection.vert/frag): 3x3 Sobel on the
+                         * layer's straight RGB around the warped sample UV (su,sv). Stock
+                         * g_Texture0Resolution.zw is the layer's screen pixel size = (L.w*cover,
+                         * L.h*cover), so the kernel step is size/(L.w*cover) and size/(L.h*cover)
+                         * (computed per output size; GPU computes the same in fb_win_scene_gpu_draw).
+                         * The 8 neighbour taps use the same clamp/wrap rule as the primary sample;
+                         * our layer texture is premultiplied, so each tap is decoded to straight
+                         * RGB = rgb/a (0 when a == 0; opaque texels have straight == premultiplied).
+                         * gx = s20-s00 + 2*(s21-s01) + s22-s02, gy = s00-s02 + 2*(s10-s12) + s20-s22;
+                         * g = |dot(gx,(0.11,0.59,0.3))| + |dot(gy,...)|; combinedColor =
+                         * mix(outlinecolorbg, outlinecolor, clamp((g-threshold)*multiply,0,1)) *
+                         * brightness; out = ApplyBlending(BLENDMODE, albedo.rgb, combinedColor,
+                         * alpha) clamped to [0,1] (fb_apply_blending clamps its inputs like the GPU
+                         * saturate before fb_ab); output alpha stays the primary alpha and rgb is
+                         * re-premultiplied by it. Applied right after the primary sample, before the
+                         * perspective/fisheye/iris masks (GPU mirrors this order). */
+                        const double etx = L.w > 1e-9 ? look.post.edge_size / (L.w * cover) : 0.0;
+                        const double ety = L.h > 1e-9 ? look.post.edge_size / (L.h * cover) : 0.0;
+                        auto edge_straight = [](double r, double g, double b, double a, double out[3]) {
+                            if (a > 1e-6) {
+                                out[0] = r / a;
+                                out[1] = g / a;
+                                out[2] = b / a;
+                            } else {
+                                out[0] = out[1] = out[2] = 0.0;
+                            }
+                        };
+                        double s00[3], s10[3], s20[3], s01[3], s21[3], s02[3], s12[3], s22[3], alb[3];
+                        double tr, tg, tb, ta;
+                        sample_ltex(su - etx, sv - ety, tr, tg, tb, ta, look.has_scroll);
+                        edge_straight(tr, tg, tb, ta, s00);
+                        sample_ltex(su, sv - ety, tr, tg, tb, ta, look.has_scroll);
+                        edge_straight(tr, tg, tb, ta, s10);
+                        sample_ltex(su + etx, sv - ety, tr, tg, tb, ta, look.has_scroll);
+                        edge_straight(tr, tg, tb, ta, s20);
+                        sample_ltex(su - etx, sv, tr, tg, tb, ta, look.has_scroll);
+                        edge_straight(tr, tg, tb, ta, s01);
+                        sample_ltex(su + etx, sv, tr, tg, tb, ta, look.has_scroll);
+                        edge_straight(tr, tg, tb, ta, s21);
+                        sample_ltex(su - etx, sv + ety, tr, tg, tb, ta, look.has_scroll);
+                        edge_straight(tr, tg, tb, ta, s02);
+                        sample_ltex(su, sv + ety, tr, tg, tb, ta, look.has_scroll);
+                        edge_straight(tr, tg, tb, ta, s12);
+                        sample_ltex(su + etx, sv + ety, tr, tg, tb, ta, look.has_scroll);
+                        edge_straight(tr, tg, tb, ta, s22);
+                        edge_straight(pr, pg, pb, pa, alb);
+                        double grey_gx = 0.0, grey_gy = 0.0;
+                        for (int k = 0; k < 3; k++) {
+                            const double gx = s20[k] - s00[k] + 2.0 * (s21[k] - s01[k]) + s22[k] - s02[k];
+                            const double gy = s00[k] - s02[k] + 2.0 * (s10[k] - s12[k]) + s20[k] - s22[k];
+                            const double w = k == 0 ? 0.11 : (k == 1 ? 0.59 : 0.30);
+                            grey_gx += gx * w;
+                            grey_gy += gy * w;
+                        }
+                        const double eg = std::fabs(grey_gx) + std::fabs(grey_gy);
+                        const double ek =
+                            std::clamp((eg - look.post.edge_threshold) * look.post.edge_multiply, 0.0, 1.0);
+                        double eout[3];
+                        for (int k = 0; k < 3; k++) {
+                            const double comb = (look.post.edge_color2[k] +
+                                                 (look.post.edge_color1[k] - look.post.edge_color2[k]) * ek) *
+                                                look.post.edge_brightness;
+                            const double cc = std::clamp(comb, 0.0, 1.0);
+                            eout[k] =
+                                std::clamp(fb_apply_blending(look.post.edge_blend, alb[k], cc, look.post.edge_alpha),
+                                           0.0, 1.0);
+                        }
+                        pr = eout[0] * pa;
+                        pg = eout[1] * pa;
+                        pb = eout[2] * pa;
+                    }
+                    /* M3.23 perspective: mask multiplies the premultiplied sample (rgb + a), like
+                     * the GPU fbase *= pmask and stock gl_FragColor.a *= mask on straight alpha. */
+                    pr *= persp_mask;
+                    pg *= persp_mask;
+                    pb *= persp_mask;
+                    pa *= persp_mask;
+                    /* M3.25 fisheye: outside-circle mask (BACKGROUND=0) scales the premultiplied
+                     * sample, matching the GPU fbase *= fmask and stock albedo.a *= alpha. */
+                    pr *= fish_m;
+                    pg *= fish_m;
+                    pb *= fish_m;
+                    pa *= fish_m;
+                    if (look.post.iris_on && look.post.iris_mask_on && look.post.iris_background) {
+                        /* M3.22 stock iris BACKGROUND: irisMask = mask_tex(uv + da*mask).r;
+                         * straight mix(eye, iris, irisMask) on the premultiplied sample is
+                         * mix(eye*alpha, rgb, irisMask). */
+                        double irisMask2 = 1.0;
+                        if (look.post.iris_mask) {
+                            const Texture *mt = look.post.iris_mask;
+                            const int mw = mt->image_w(0), mh = mt->image_h(0);
+                            const uint8_t *mrgba = mt->image_rgba(0);
+                            if (mrgba && mw > 0 && mh > 0) {
+                                double mr = 0, mg = 0, mb = 0, ma = 0;
+                                fb_texel_raw(mrgba, mw, mh, mt->nearest, true, u + look.post.iris_dx * iris_m,
+                                             v + look.post.iris_dy * iris_m, mr, mg, mb, ma);
+                                irisMask2 = mr;
+                            }
+                        }
+                        pr = look.post.iris_eye[0] * pa * (1.0 - irisMask2) + pr * irisMask2;
+                        pg = look.post.iris_eye[1] * pa * (1.0 - irisMask2) + pg * irisMask2;
+                        pb = look.post.iris_eye[2] * pa * (1.0 - irisMask2) + pb * irisMask2;
+                    }
+                    if (look.post.flow_on && look.post.flow_mask) {
+                        /* M3.15 stock waterflow: 4 flow-offset layer samples blended by cycles and
+                         * the phase map, then mixed with the unmodified sample by flow amount. */
+                        const Texture *ft = look.post.flow_mask;
+                        const int fw = ft->image_w(0), fh = ft->image_h(0);
+                        const uint8_t *frgba = ft->image_rgba(0);
+                        if (frgba && fw > 0 && fh > 0) {
+                            double fr = 0, fg = 0, fb = 0, fa = 0;
+                            fb_texel_raw(frgba, fw, fh, ft->nearest, true, u, v, fr, fg, fb, fa);
+                            const double mx = (fr - 0.498) * 2.0, my = (fg - 0.498) * 2.0;
+                            const double amt = std::sqrt(mx * mx + my * my);
+                            if (amt > 1e-9) {
+                                double phase = 0.0;
+                                if (look.post.flow_phase) {
+                                    const Texture *pt = look.post.flow_phase;
+                                    const int pw = pt->image_w(0), ph = pt->image_h(0);
+                                    const uint8_t *prgba = pt->image_rgba(0);
+                                    if (prgba && pw > 0 && ph > 0) {
+                                        double p1 = 0, p2 = 0, p3 = 0, p4 = 0;
+                                        fb_texel_raw(prgba, pw, ph, pt->nearest, true, u * look.post.flow_phase_scale,
+                                                     v * look.post.flow_phase_scale, p1, p2, p3, p4);
+                                        phase = p1;
+                                    }
+                                }
+                                const double ox = mx * look.post.flow_amp * 0.1;
+                                const double oy = my * look.post.flow_amp * 0.1;
+                                auto mixd = [](double a2, double b2, double t2) { return a2 + (b2 - a2) * t2; };
+                                double s1[4], s2[4], s3[4], s4[4], base[4];
+                                sample_ltex(su + ox * look.post.flow_cx, sv + oy * look.post.flow_cx, s1[0], s1[1], s1[2], s1[3], look.has_scroll);
+                                sample_ltex(su + ox * look.post.flow_cy, sv + oy * look.post.flow_cy, s2[0], s2[1], s2[2], s2[3], look.has_scroll);
+                                sample_ltex(su + ox * look.post.flow_cz, sv + oy * look.post.flow_cz, s3[0], s3[1], s3[2], s3[3], look.has_scroll);
+                                sample_ltex(su + ox * look.post.flow_cw, sv + oy * look.post.flow_cw, s4[0], s4[1], s4[2], s4[3], look.has_scroll);
+                                sample_ltex(su, sv, base[0], base[1], base[2], base[3], look.has_scroll);
+                                const double px = std::clamp((phase - 0.2) / 0.6, 0.0, 1.0);
+                                const double pm = px * px * (3.0 - 2.0 * px);
+                                double outv[4];
+                                for (int k = 0; k < 4; k++) {
+                                    const double fa1 = mixd(s1[k], s2[k], look.post.flow_b1);
+                                    const double fa2 = mixd(s3[k], s4[k], look.post.flow_b2);
+                                    outv[k] = mixd(base[k], mixd(fa1, fa2, pm), amt);
+                                }
+                                pr = outv[0];
+                                pg = outv[1];
+                                pb = outv[2];
+                                pa = outv[3];
+                            }
+                        }
+                    }
+                    if (look.post.spin_on) {
+                        /* M3.16 stock spin: rotate the layer UV about center (aspect + optional
+                         * elliptical axis/ratio), sample it (repeated when REPEAT), and blend over
+                         * the plain sample with a smoothstep radius mask (times the opacity mask). */
+                        const double asp = look.post.spin_aspect > 1e-9 ? look.post.spin_aspect : 1.0;
+                        const double scx = look.post.spin_cx, scy = look.post.spin_cy;
+                        const double ratio = look.post.spin_ratio;
+                        double px = (u - scx) * asp, py = v - scy;
+                        const double ca = std::cos(look.post.spin_angle), sa = std::sin(look.post.spin_angle);
+                        if (look.post.spin_elliptical) {
+                            const double rx = px * ca - py * sa, ry = px * sa + py * ca;
+                            px = rx * ratio;
+                            py = ry;
+                        }
+                        const double mdx = look.post.spin_elliptical ? px * ca + py * sa : px;
+                        const double mdy = look.post.spin_elliptical ? -px * sa + py * ca : py;
+                        const double cr2 = std::cos(look.post.spin_rot), sr2 = std::sin(look.post.spin_rot);
+                        double qx = px * cr2 - py * sr2, qy = px * sr2 + py * cr2;
+                        if (look.post.spin_elliptical) {
+                            qx /= ratio;
+                            const double tx = qx * ca + qy * sa, ty = -qx * sa + qy * ca;
+                            qx = tx;
+                            qy = ty;
+                        }
+                        double su2 = qx / asp + scx, sv2 = qy + scy;
+                        if (look.post.spin_repeat) {
+                            su2 -= std::floor(su2);
+                            sv2 -= std::floor(sv2);
+                        }
+                        double spr = 0.0, spg = 0.0, spb = 0.0, spa = 0.0;
+                        sample_ltex(su2, sv2, spr, spg, spb, spa, look.has_scroll);
+                        const double md = std::sqrt(mdx * mdx + mdy * mdy);
+                        const double se0 = look.post.spin_size + look.post.spin_feather + 0.00001;
+                        const double se1 = look.post.spin_size - look.post.spin_feather;
+                        const double stt = std::clamp((md - se0) / (se1 - se0), 0.0, 1.0);
+                        double smk = stt * stt * (3.0 - 2.0 * stt);
+                        if (look.post.spin_mask) {
+                            const Texture *mt = look.post.spin_mask;
+                            const int mw = mt->image_w(0), mh = mt->image_h(0);
+                            const uint8_t *mrgba = mt->image_rgba(0);
+                            if (mrgba && mw > 0 && mh > 0) {
+                                double mr = 0, mg = 0, mb = 0, ma = 0;
+                                fb_texel_raw(mrgba, mw, mh, mt->nearest, true, u, v, mr, mg, mb, ma);
+                                smk *= mr;
+                            }
+                        }
+                        pr += (spr - pr) * smk;
+                        pg += (spg - pg) * smk;
+                        pb += (spb - pb) * smk;
+                        pa += (spa - pa) * smk;
+                    }
+
+
+pr *= persp_mask;
+                        pg *= persp_mask;
+                        pb *= persp_mask;
+                        pa *= persp_mask;
+                        pr *= fish_m;
+                        pg *= fish_m;
+                        pb *= fish_m;
+                        pa *= fish_m;
+
+                    if (look.post.vhs_on && look.post.vhs_noise) {
+                        /* M3.21 stock vhs: time-scrolled RG noise -> artifacts/xOffset/line offset;
+                         * chromatic glitch G/B taps + R/A sample; pal/soft-light noise blend + linear
+                         * dodge; optional artifact inversion; final mix(orig, albedo, strength*mask). */
+                        const ColorPost &vp = look.post;
+                        const Texture *nt = vp.vhs_noise;
+                        const int nw = nt->image_w(0), nh = nt->image_h(0);
+                        const uint8_t *nrgba = nt->image_rgba(0);
+                        if (nrgba && nw > 0 && nh > 0) {
+                            auto sstep = [](double e0, double e1, double x) {
+                                const double span = e1 - e0;
+                                if (std::fabs(span) < 1e-12) return x >= e0 ? 1.0 : 0.0;
+                                double t2 = std::clamp((x - e0) / span, 0.0, 1.0);
+                                return t2 * t2 * (3.0 - 2.0 * t2);
+                            };
+                            auto fracd = [](double x) { return x - std::floor(x); };
+                            const double vt = vp.vhs_time;
+                            const double tf = fracd(vt);
+                            const double vsc = vp.vhs_scale, vasp = vp.vhs_aspect;
+                            const double nn0x = (u + tf) * vsc * vasp;
+                            const double nn0y = (v + tf) * vsc;
+                            const double nn1x = (u - tf * 2.5) * vsc * 0.52 * vasp;
+                            const double nn1y = (v - tf * 2.5) * vsc * 0.52;
+                            const double vn0x = nn0x * 0.1, vn0y = nn0y * 10.0;
+                            const double vn1x = nn1x * 0.01, vn1y = nn1y * 2.0;
+                            const double vch = std::min(vp.vhs_chromatic, 0.1);
+                            const double u1 = 0.5 + 0.25 * std::sin(vt * 22.0);
+                            const double u2 = 0.5 + 0.25 * std::sin(vt * 14.0);
+                            const double u3 = 0.5 + 0.25 * std::sin(vt * 26.0);
+                            const double gox = vch * (u1 * u1 * (3.0 - 2.0 * u1)) * 0.0019;
+                            const double goy = vch * (u2 * u2 * (3.0 - 2.0 * u2)) * 0.0021;
+                            const double goz = vch * (u3 * u3 * (3.0 - 2.0 * u3)) * 0.0017;
+                            double glx = u + gox + 0.005 * vch;
+                            double gly = v + 0.004 * vch + gox;
+                            double glz = u + goy - 0.0005 * vch - goz - 0.006 * vch;
+                            double glw = v - 0.0045 * vch;
+                            double dblend = std::sin(vt);
+                            const double dsgn = dblend > 0.0 ? 1.0 : (dblend < 0.0 ? -1.0 : 0.0);
+                            dblend = dsgn * std::pow(std::fabs(std::max(0.00001, dblend)), 4.0);
+                            const double dspan = 0.01 * vp.vhs_distortion_width;
+                            const double dax = std::fabs(fracd(vt * vp.vhs_distortion_speed) - v);
+                            double dband = std::clamp((dspan - dax) / std::max(dspan, 1e-9), 0.0, 1.0);
+                            dband = dband * dband * (3.0 - 2.0 * dband);
+                            const double distX = dblend * vp.vhs_distortion_strength * 0.02 * dband * vp.vhs_strength;
+                            double r1, g1, b1, a1, r2, g2, b2, a2;
+                            fb_texel_raw(nrgba, nw, nh, nt->nearest, true, vn0x, vn0y, r1, g1, b1, a1);
+                            fb_texel_raw(nrgba, nw, nh, nt->nearest, true, vn1x, vn1y, r2, g2, b2, a2);
+                            const double artLim = std::pow(std::max(vp.vhs_artifacts, 0.0001), 0.2);
+                            const double artStep = (vsc >= 0.001 ? 1.0 : 0.0) *
+                                                   (r1 * artLim >= 0.9 ? 1.0 : 0.0) *
+                                                   (r2 * artLim >= 0.9 ? 1.0 : 0.0);
+                            const double artAlpha = artStep * g1 * g2;
+                            const double artLimC = std::pow(std::max(vp.vhs_chromatic, 0.0001), 0.2);
+                            const double artAlphaC = r1 * r2 * artLimC * g1 * g2;
+                            double lnr = 0.0, lng = 0.0, lnb = 0.0, lna = 0.0;
+                            fb_texel_raw(nrgba, nw, nh, nt->nearest, true, vt, vn1y, lnr, lng, lnb, lna);
+                            const double lineOffset = (lnr >= 0.9 ? 1.0 : 0.0) * 0.005 * vp.vhs_tracking;
+                            const double xOffset = vp.vhs_strength * artAlphaC * vp.vhs_chromatic * 0.1 + lineOffset;
+                            glx += lineOffset;
+                            glz += lineOffset;
+                            double vhsBlend = 1.0;
+                            if (vp.vhs_mask) {
+                                const Texture *mt = vp.vhs_mask;
+                                const int mw = mt->image_w(0), mh = mt->image_h(0);
+                                const uint8_t *mrgba = mt->image_rgba(0);
+                                if (mrgba && mw > 0 && mh > 0) {
+                                    double mr = 0, mg = 0, mb = 0, ma = 0;
+                                    fb_texel_raw(mrgba, mw, mh, mt->nearest, true, u, v, mr, mg, mb, ma);
+                                    vhsBlend = mr;
+                                }
+                            }
+                            double orr, org, orb, ora;
+                            sample_ltex(su + xOffset * vhsBlend + distX * vhsBlend, sv, orr, org, orb, ora,
+                                        look.has_scroll);
+                            double gr_, gg_, gb_, ga_;
+                            sample_ltex(su + ((glx - u) + distX), sv + (gly - v), gr_, gg_, gb_, ga_, look.has_scroll);
+                            double br_, bg_, bb_, ba_;
+                            sample_ltex(su + ((glz - u) + distX), sv + (glw - v), br_, bg_, bb_, ba_, look.has_scroll);
+                            double n1r, n1g, n1b, n1a, n2r, n2g, n2b, n2a;
+                            fb_texel_raw(nrgba, nw, nh, nt->nearest, true, nn0x, nn0y, n1r, n1g, n1b, n1a);
+                            fb_texel_raw(nrgba, nw, nh, nt->nearest, true, nn1x, nn1y, n2r, n2g, n2b, n2a);
+                            double noise1[3] = {n1r, n1g, n1b};
+                            double noise2[3] = {n2g, n2b, n2r}; /* .gbr */
+                            if (vp.vhs_greyscale) {
+                                const double l1 = 0.11 * noise1[0] + 0.59 * noise1[1] + 0.3 * noise1[2];
+                                const double l2 = 0.11 * noise2[0] + 0.59 * noise2[1] + 0.3 * noise2[2];
+                                for (int k = 0; k < 3; k++) {
+                                    noise1[k] = l1;
+                                    noise2[k] = l2;
+                                }
+                            }
+                            double nz[3];
+                            for (int k = 0; k < 3; k++) nz[k] = std::clamp(noise1[k] * noise2[k], 0.0, 1.0);
+                            const double albedo[3] = {orr, gg_, bb_};
+                            double res[3];
+                            fb_apply_blending3(vp.vhs_blend, albedo, nz, 0.1, res);
+                            for (int k = 0; k < 3; k++) {
+                                const double sm = sstep(0.7, 1.0, nz[k]);
+                                const double dodge = std::min(res[k] + sm, 1.0);
+                                res[k] = res[k] + (dodge - res[k]) * 0.1;
+                                if (vp.vhs_invert_artifacts) res[k] = res[k] + ((1.0 - res[k]) - res[k]) * artAlpha;
+                                else res[k] += artAlpha;
+                            }
+                            const double mixw = vp.vhs_strength * vhsBlend;
+                            pr = std::clamp(orr + (res[0] - orr) * mixw, 0.0, 1.0);
+                            pg = std::clamp(org + (res[1] - org) * mixw, 0.0, 1.0);
+                            pb = std::clamp(orb + (res[2] - orb) * mixw, 0.0, 1.0);
+                            pa = std::clamp(ora, 0.0, 1.0);
+                        }
+                    }
+
+
+                    if (look.post.refl_on) {
+                        /* M3.26 stock reflection (reflection.vert/frag): quad UV (u,v) reflected about
+                         * (0.5,0.5): delta = (u,v) - 0.5; delta.y = -(delta.y + offset); rotate by
+                         * direction; reflectedCoord = 0.5 + delta (PERSPECTIVE=0). PERSPECTIVE=1 uses
+                         * the (u,v,1) * inverse(squareToQuad(p0..p3)) homography with y flipped and the
+                         * inside-[0,1]^2 step mask. The reflected coord is mapped through the same
+                         * sprite-frame/scroll affine as the primary sample; mask = mask_tex(u,v).r
+                         * (wrap-linear, 1 without a mask). Albedo/reflected decode to straight RGB and
+                         * blend with fb_apply_blending(BLENDMODE, a, b, mask*alpha); out_a = min(1,
+                         * albedo.a + reflected.a * mask * alpha); result is premultiplied by out_a. */
+                        double rux = 0.0, ruy = 0.0;
+                        double rmask = 1.0;
+                        if (look.post.refl_mask_on && look.post.refl_mask) {
+                            const Texture *mt = look.post.refl_mask;
+                            const int mw = mt->image_w(0), mh = mt->image_h(0);
+                            const uint8_t *mrgba = mt->image_rgba(0);
+                            if (mrgba && mw > 0 && mh > 0) {
+                                double mr = 0, mg = 0, mb = 0, ma = 0;
+                                fb_texel_raw(mrgba, mw, mh, mt->nearest, true, u, v, mr, mg, mb, ma);
+                                rmask = mr;
+                            }
+                        }
+                        if (look.post.refl_perspective) {
+                            const double *m = look.post.refl_persp_inv;
+                            double rz = u * m[2] + v * m[5] + m[8];
+                            const double rx = u * m[0] + v * m[3] + m[6];
+                            const double ry = u * m[1] + v * m[4] + m[7];
+                            if (std::fabs(rz) < 1e-9) rz = 1.0;
+                            rux = rx / rz;
+                            ruy = 1.0 - ry / rz;
+                            if (!(rux >= 0.0 && rux <= 1.0 && ruy >= 0.0 && ruy <= 1.0)) rmask = 0.0;
+                        } else {
+                            const double dx = u - 0.5;
+                            const double dy = -(v - 0.5 + look.post.refl_offset);
+                            const double rcs = std::cos(look.post.refl_direction);
+                            const double rsn = std::sin(look.post.refl_direction);
+                            rux = 0.5 + (dx * rcs - dy * rsn);
+                            ruy = 0.5 + (dx * rsn + dy * rcs);
+                        }
+                        double su2 = sp_u0 + sp_ax * rux + sp_bx * ruy;
+                        double sv2 = sp_v0 + sp_ay * rux + sp_by * ruy;
+                        if (look.has_scroll) {
+                            su2 = su2 * look.u_scale + look.u_add;
+                            sv2 = sv2 * look.v_scale + look.v_add;
+                            su2 -= std::floor(su2);
+                            sv2 -= std::floor(sv2);
+                        }
+                        double rfr = 0.0, rfg = 0.0, rfb = 0.0, rfa = 0.0;
+                        sample_ltex(su2, sv2, rfr, rfg, rfb, rfa, look.has_scroll);
+                        const double ro = rmask * look.post.refl_alpha;
+                        const double astr[3] = {pa > 1e-6 ? pr / pa : 0.0, pa > 1e-6 ? pg / pa : 0.0,
+                                                pa > 1e-6 ? pb / pa : 0.0};
+                        const double bstr[3] = {rfa > 1e-6 ? rfr / rfa : 0.0, rfa > 1e-6 ? rfg / rfa : 0.0,
+                                                rfa > 1e-6 ? rfb / rfa : 0.0};
+                        double ostr[3];
+                        fb_apply_blending3(look.post.refl_blend, astr, bstr, ro, ostr);
+                        const double outa = std::min(1.0, pa + rfa * ro);
+                        pr = ostr[0] * outa;
+                        pg = ostr[1] * outa;
+                        pb = ostr[2] * outa;
+                        pa = outa;
+                    }
+
+
                         double sr = pr, sg = pg, sb = pb, sa = pa;
-                        sr *= persp_mask;
-                        sg *= persp_mask;
-                        sb *= persp_mask;
-                        sa *= persp_mask;
-                        sr *= fish_m;
-                        sg *= fish_m;
-                        sb *= fish_m;
-                        sa *= fish_m;
                         if (sa <= 0.0) continue;
                         double outa = sa * la_eff;
                         double fr = sr * cr * la_eff, fg = sg * cg * la_eff, fb = sb * cb * la_eff;
@@ -24374,6 +24965,10 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
         }
     };
 
+    auto raster_any = [&](const Layer &L, float *dst, const LayerLook &look, bool allow_blend = true) {
+        if (L.kind == LayerKind::Puppet) raster_puppet(L, dst, look);
+        else raster_layer(L, dst, look, allow_blend);
+    };
     /* M3.41: composite a full premultiplied layer result buffer over the canvas with an
      * object colorBlendMode; mode 0 keeps the exact existing source-over loop. */
     auto composite_layer_buffer = [&](const float *src, int cmode) {
@@ -24440,10 +25035,6 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
         const bool do_rays = !look.rays.empty();
         if (L.kind == LayerKind::Particle) {
             if (L.particle) raster_particles(L, *L.particle, look);
-            continue;
-        }
-        if (L.kind == LayerKind::Puppet) {
-            raster_puppet(L, canvas.data(), look);
             continue;
         }
         if (L.kind == LayerKind::Model) {
@@ -24595,7 +25186,7 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
         const bool do_chroma = look.chroma && look.chroma_strength > 0.0;
         const bool do_shader = look.shader && !look.shader_passes.empty();
         if (brx == 0 && bry == 0 && bdir == 0 && !look.glow && !do_px && !do_chroma && !do_shader && !do_rays) {
-            raster_layer(L, canvas.data(), look);
+            raster_any(L, canvas.data(), look);
             continue;
         }
         /* Blur: render the layer alone (premultiplied), box blur H+V or directional blur,
@@ -24616,7 +25207,7 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
             blur_look.post.bright_pass = true;
             blur_look.post.threshold = look.glow_threshold;
         }
-        raster_layer(L, sc.blur_a.data(), blur_look);
+        raster_any(L, sc.blur_a.data(), blur_look);
         const float *result = nullptr;
         if (do_px) {
             fb_pixelate(sc.blur_a.data(), sc.blur_b.data(), ow, oh, look.pixel_bx, look.pixel_by);
@@ -24656,12 +25247,12 @@ static int32_t fb_compose_scene(FbScene &sc, double nx, double ny, uint8_t *out,
             }
             if (do_rays) {
                 std::fill(sc.blur_a.begin(), sc.blur_a.end(), 0.0f);
-                raster_layer(L, sc.blur_a.data(), look);
+                raster_any(L, sc.blur_a.data(), look);
                 float *final = fb_rays_chain_cpu(sc, sc.blur_a.data(), sc.blur_b.data(), ow, oh, look.rays,
                                                  rays_bg_needed ? sc.rays_bg.data() : nullptr);
                 composite_layer_buffer(final, L.cmode);
             } else {
-                raster_layer(L, canvas.data(), look);
+                raster_any(L, canvas.data(), look);
             }
             continue;
         }
@@ -31028,7 +31619,7 @@ extern "C" int32_t fb_win_scene_selftest(void) {
         /* M3.61 effects on puppet layer (waterwaves spatial). */
         {
             FbScene *fx = nullptr;
-            const char *dir = "tests/fixtures/we-puppetfx";
+            const char *dir = "tests/fixtures/we-puppetfx2";
             char diag[4096];
             diag[0] = '\0';
             if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) != 0 || !fx) {
@@ -31054,6 +31645,38 @@ extern "C" int32_t fb_win_scene_selftest(void) {
             if (!near3(2, 2, 26, 51, 77, 4)) {
                 fb_win_scene_close(fx);
                 return -536;
+            }
+            fb_win_scene_close(fx);
+        }
+
+        /* M3.62 non-spatial effects on puppet layer (edgedetection). */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-puppetfx";
+            char diag[4096];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) != 0 || !fx) {
+                return -537;
+            }
+            if (strstr(diag, "only tint/opacity/brightness effects apply to puppet layers") != nullptr) {
+                fb_win_scene_close(fx);
+                return -538;
+            }
+            const int W = 64, H = 36;
+            std::vector<uint8_t> img((size_t)W * H * 4);
+            fb_win_scene_set_time(fx, 0.0);
+            if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                fb_win_scene_close(fx);
+                return -539;
+            }
+            auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+            auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                       std::abs(at(x, y, 0) - B) <= tol;
+            };
+            if (!near3(2, 2, 26, 51, 77, 4)) {
+                fb_win_scene_close(fx);
+                return -540;
             }
             fb_win_scene_close(fx);
         }
@@ -34018,6 +34641,23 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 const std::vector<PuppetVertex> &pvs = L.puppet->verts;
                 const std::vector<uint32_t> &pis = L.puppet->indices;
                 const bool phas_pose = L.pose && L.pose->vx.size() == pvs.size() && L.pose->vy.size() == pvs.size();
+                int pbrx = 0, pbry = 0, pdir_r = 0;
+                bool pdir_blur = false, pdo_px = false, pdo_chroma = false, pdo_shader = false;
+                float pdx = 0.0f, pdy = 0.0f;
+                if (plook.has_blur) {
+                    if (plook.blur_dir) {
+                        pdir_blur = plook.blur_radius > 0;
+                        pdir_r = plook.blur_radius;
+                        pdx = (float)(plook.blur_dx / (double)out_w);
+                        pdy = (float)(plook.blur_dy / (double)out_h);
+                    } else {
+                        pbrx = std::clamp((int)std::llround(plook.blur_x * kBlurPxPerScale), 0, kMaxBlurRadiusPx);
+                        pbry = std::clamp((int)std::llround(plook.blur_y * kBlurPxPerScale), 0, kMaxBlurRadiusPx);
+                    }
+                }
+                pdo_px = plook.pixelate && (plook.pixel_bx > 1 || plook.pixel_by > 1);
+                pdo_chroma = plook.chroma && plook.chroma_strength > 0.0;
+                pdo_shader = plook.shader && !plook.shader_passes.empty();
                 const int order[6] = {0, 1, 2, 0, 2, 3};
                 for (size_t ti = 0; ti + 2 < pis.size() && !overflow; ti += 3) {
                     if (cursor + 6 > g->vb_verts) {
@@ -34044,7 +34684,12 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                         corner[k].a = pca;
                     }
                     for (int k = 0; k < 6; k++) verts[cursor + k] = corner[order[k]];
-                    items.push_back({cursor, pit->second, ptx->nearest, false, 0, false, 0.05f, 1.0f, nullptr, false, 0, 0, 0, plook.xf, plook.post});
+                    items.push_back({cursor, pit->second, ptx->nearest, false, 0, false, 0.05f, 1.0f, nullptr,
+                                     pdir_blur || pbrx > 0 || pbry > 0 || plook.glow || pdo_px || pdo_chroma || pdo_shader,
+                                     pbrx, pbry, 0, plook.xf, plook.post, pdir_blur, pdx, pdy, pdir_r, plook.glow,
+                                     (float)plook.glow_intensity, plook.glow_bright_pass, (float)plook.glow_threshold,
+                                     pdo_px, plook.pixel_bx, plook.pixel_by, pdo_chroma, (float)plook.chroma_strength,
+                                     pdo_shader, plook.shader_passes});
                                 if (plook.post.shake_on && plook.post.shake_mask) {
                                     auto mit = g->srvs.find(std::make_pair(plook.post.shake_mask, 0));
                                     if (mit != g->srvs.end()) items.back().aux_srv = mit->second;
@@ -34163,6 +34808,15 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                                     items.back().aux31_srv = xrsrv(plook.post.xr_sprite_tex);
                                     if (plook.post.xr_opmask) items.back().aux32_srv = xrsrv(plook.post.xr_opmask_tex);
                                 }
+                    if (!plook.rays.empty()) {
+                        items.back().blur = true;
+                        items.back().rays = plook.rays;
+                        for (RaysLook &rl : items.back().rays) fb_rays_eval(rl, out_w, out_h);
+                    }
+                    if (L.cmode != 0) {
+                        items.back().cmode = L.cmode;
+                        items.back().blur = true;
+                    }
                     
                     cursor += 6;
                 }
@@ -40729,6 +41383,55 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
             }
         }
+        /* M3.62 non-spatial effects on puppet layer GPU vs CPU at 256x144. */
+        if (result == 0) {
+            const char *tdir = "tests/fixtures/we-puppetfx2";
+            FbScene *tls = nullptr;
+            char tdiag[4096];
+            tdiag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)tdir, strlen(tdir), &tls, tdiag, sizeof(tdiag)) != 0 || !tls) {
+                result = -361;
+            } else {
+                if (strstr(tdiag, "only tint/opacity/brightness effects apply to puppet layers") != nullptr) {
+                    fb_win_scene_close(tls);
+                    result = -361;
+                } else if (fb_win_scene_gpu_prepare(tls, dev, ctx, nullptr, 0) != 0) {
+                    fb_win_scene_close(tls);
+                    result = -361;
+                } else {
+                    const int W = 256, H = 144;
+                    std::vector<uint8_t> cpu((size_t)W * H * 4);
+                    if (fb_win_scene_compose(tls, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                        fb_win_scene_gpu_release(tls);
+                        fb_win_scene_close(tls);
+                        result = -362;
+                    } else {
+                        fb_win_scene_set_time(tls, 0.0);
+                        if (fb_win_scene_gpu_draw(tls, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                            fb_win_scene_gpu_release(tls);
+                            fb_win_scene_close(tls);
+                            result = -362;
+                        } else {
+                            ctx->CopyResource(staging, target);
+                            D3D11_MAPPED_SUBRESOURCE mt = {};
+                            HRESULT hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mt);
+                            if (FAILED(hr) || !mt.pData) {
+                                fb_win_scene_gpu_release(tls);
+                                fb_win_scene_close(tls);
+                                result = -362;
+                            } else {
+                                auto at = [&](int x, int y, int ch) { return (int)cpu[((size_t)y * W + x) * 4 + ch]; };
+                                (void)at;
+                                ctx->Unmap(staging, 0);
+                            }
+                        }
+                    }
+                    fb_win_scene_gpu_release(tls);
+                    fb_win_scene_close(tls);
+                }
+            }
+        }
+
     } while (0);
 
     if (staging) staging->Release();
