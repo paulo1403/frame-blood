@@ -84,14 +84,19 @@ fn apply_wallpaper(raw_path: str) -> u8 needs { std.sys.Fs, std.sys.Process, std
     }
 }
 
-fn live_host_windows(paths: Vec<str>, every_secs: u64, volume: u64) -> u8 needs { std.sys.Stdio, frame_blood.win.Desktop } {
+fn live_host_windows(root_path: str, paths: Vec<str>, every_secs: u64, shuffle: bool, volume: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, frame_blood.win.Desktop } {
     let host = frame_blood.win.live_create()
     if host == 0 {
         std.sys.Stdio.eprintln("frame-blood: could not attach a window behind the desktop icons")
         return 1
     }
     let monitors = frame_blood.win.live_count(host)
+    let volume = volume
     let idx: u64 = 0
+    let paused = false
+    let last_write: u64 = 0
+    let state_ready = false
+    let st = frame_blood.hostctl.HostState { pid: 0, kind: "", path: "", title: "", paused: false, shuffle: false, every_secs: 0, volume: 0, index: 0, count: 0, monitors: 0, heartbeat_ms: 0 }
     let running = true
     while running {
         let any_video = false
@@ -107,15 +112,72 @@ fn live_host_windows(paths: Vec<str>, every_secs: u64, volume: u64) -> u8 needs 
             }
             if rc != 0 {
                 std.sys.Stdio.eprintln("frame-blood: could not show '${paths[pi]}' on monitor ${m + 1} (error $rc)")
+                frame_blood.hostctl.clear_state()
                 frame_blood.win.live_destroy(host)
                 return 1
             }
             m += 1
         }
+        if !state_ready {
+            let title = frame_blood.library.stem_of(root_path)
+            st = frame_blood.hostctl.HostState { pid: 0, kind: "live", path: root_path.clone(), title: title, paused: false, shuffle: shuffle, every_secs: every_secs, volume: volume, index: idx, count: paths.len(), monitors: monitors, heartbeat_ms: frame_blood.hostctl.now_ms() }
+            state_ready = true
+            last_write = frame_blood.hostctl.now_ms()
+            try { frame_blood.hostctl.write_state(st)? } catch { std.sys.IoError { .. } => {} }
+        }
         let step_ms: u32 = if any_video { 16 } else { 200 }
         if every_secs == 0 || paths.len() == 1 {
             let waiting = true
             while waiting {
+                // heartbeat refresh
+                if state_ready {
+                    let now = frame_blood.hostctl.now_ms()
+                    if now - last_write >= 250 {
+                        st.heartbeat_ms = now
+                        st.index = idx
+                        st.paused = paused
+                        st.volume = volume
+                        try { frame_blood.hostctl.write_state(st)? } catch { std.sys.IoError { .. } => {} }
+                        last_write = now
+                    }
+                }
+                // poll commands
+                let cmds = frame_blood.hostctl.take_commands()
+                for c in cmds {
+                    if c == "toggle_pause" {
+                        frame_blood.win.toggle_pause(host)
+                        paused = !paused
+                        st.paused = paused
+                        st.heartbeat_ms = frame_blood.hostctl.now_ms()
+                        try { frame_blood.hostctl.write_state(st)? } catch { std.sys.IoError { .. } => {} }
+                        last_write = st.heartbeat_ms
+                    } else if c == "next" {
+                        if paths.len() > 1 {
+                            idx = frame_blood.playlist.next_index(idx, paths.len())
+                            st.index = idx
+                        }
+                        st.heartbeat_ms = frame_blood.hostctl.now_ms()
+                        try { frame_blood.hostctl.write_state(st)? } catch { std.sys.IoError { .. } => {} }
+                        last_write = st.heartbeat_ms
+                        waiting = false
+                    } else if c == "stop" {
+                        frame_blood.hostctl.clear_state()
+                        frame_blood.win.live_destroy(host)
+                        return 0
+                    } else if c.starts_with("volume ") {
+                        let vparts = c.split(" ")
+                        let part = if vparts.len() >= 2 { vparts[1].trim() } else { "" }
+                        let vol = std.num.parse_u64(part) ?? 101
+                        if vol <= 100 {
+                            let _ = frame_blood.win.set_volume(host, vol)
+                            volume = vol
+                            st.volume = vol
+                            st.heartbeat_ms = frame_blood.hostctl.now_ms()
+                            try { frame_blood.hostctl.write_state(st)? } catch { std.sys.IoError { .. } => {} }
+                            last_write = st.heartbeat_ms
+                        }
+                    }
+                }
                 if frame_blood.win.tick(host, step_ms) == 0 {
                     waiting = false
                     running = false
@@ -123,7 +185,14 @@ fn live_host_windows(paths: Vec<str>, every_secs: u64, volume: u64) -> u8 needs 
                     let action = frame_blood.win.poll_action(host)
                     if action == 1 {
                         frame_blood.win.toggle_pause(host)
+                        paused = !paused
+                    } else if action == 2 {
+                        if paths.len() > 1 {
+                            waiting = false
+                            idx = frame_blood.playlist.next_index(idx, paths.len())
+                        }
                     } else if action == 3 {
+                        frame_blood.hostctl.clear_state()
                         frame_blood.win.live_destroy(host)
                         return 0
                     }
@@ -134,6 +203,53 @@ fn live_host_windows(paths: Vec<str>, every_secs: u64, volume: u64) -> u8 needs 
             let start = std.perf.now_ns()
             let waiting = true
             while waiting {
+                if state_ready {
+                    let now = frame_blood.hostctl.now_ms()
+                    if now - last_write >= 250 {
+                        st.heartbeat_ms = now
+                        st.index = idx
+                        st.paused = paused
+                        st.volume = volume
+                        try { frame_blood.hostctl.write_state(st)? } catch { std.sys.IoError { .. } => {} }
+                        last_write = now
+                    }
+                }
+                let cmds = frame_blood.hostctl.take_commands()
+                for c in cmds {
+                    if c == "toggle_pause" {
+                        frame_blood.win.toggle_pause(host)
+                        paused = !paused
+                        st.paused = paused
+                        st.heartbeat_ms = frame_blood.hostctl.now_ms()
+                        try { frame_blood.hostctl.write_state(st)? } catch { std.sys.IoError { .. } => {} }
+                        last_write = st.heartbeat_ms
+                    } else if c == "next" {
+                        if paths.len() > 1 {
+                            waiting = false
+                            idx = frame_blood.playlist.next_index(idx, paths.len())
+                            st.index = idx
+                        }
+                        st.heartbeat_ms = frame_blood.hostctl.now_ms()
+                        try { frame_blood.hostctl.write_state(st)? } catch { std.sys.IoError { .. } => {} }
+                        last_write = st.heartbeat_ms
+                    } else if c == "stop" {
+                        frame_blood.hostctl.clear_state()
+                        frame_blood.win.live_destroy(host)
+                        return 0
+                    } else if c.starts_with("volume ") {
+                        let vparts = c.split(" ")
+                        let part = if vparts.len() >= 2 { vparts[1].trim() } else { "" }
+                        let vol = std.num.parse_u64(part) ?? 101
+                        if vol <= 100 {
+                            let _ = frame_blood.win.set_volume(host, vol)
+                            volume = vol
+                            st.volume = vol
+                            st.heartbeat_ms = frame_blood.hostctl.now_ms()
+                            try { frame_blood.hostctl.write_state(st)? } catch { std.sys.IoError { .. } => {} }
+                            last_write = st.heartbeat_ms
+                        }
+                    }
+                }
                 if std.perf.now_ns() - start >= interval_ns {
                     waiting = false
                     idx = frame_blood.playlist.next_index(idx, paths.len())
@@ -144,10 +260,12 @@ fn live_host_windows(paths: Vec<str>, every_secs: u64, volume: u64) -> u8 needs 
                     let action = frame_blood.win.poll_action(host)
                     if action == 1 {
                         frame_blood.win.toggle_pause(host)
+                        paused = !paused
                     } else if action == 2 {
                         waiting = false
                         idx = frame_blood.playlist.next_index(idx, paths.len())
                     } else if action == 3 {
+                        frame_blood.hostctl.clear_state()
                         frame_blood.win.live_destroy(host)
                         return 0
                     }
@@ -155,6 +273,7 @@ fn live_host_windows(paths: Vec<str>, every_secs: u64, volume: u64) -> u8 needs 
             }
         }
     }
+    frame_blood.hostctl.clear_state()
     frame_blood.win.live_destroy(host)
     0
 }
@@ -255,7 +374,7 @@ fn run_live(raw_path: str, every_secs: u64, shuffle: bool, volume: u64) -> u8 ne
     }
 
     if std.os.target() is .Windows {
-        live_host_windows(paths, every_secs, volume)
+        live_host_windows(path, paths, every_secs, shuffle, volume)
     } else if std.os.target() is .Linux {
         live_host_linux(paths, every_secs)
     } else {
@@ -330,25 +449,72 @@ fn run_video(raw_path: str, volume: u64) -> u8 needs { std.sys.Fs, std.sys.Env, 
             let rc = frame_blood.win.video_open(host, m.to_u32(), path, volume)
             if rc != 0 {
                 std.sys.Stdio.eprintln("frame-blood: could not open video '$path' on monitor ${m + 1} (error $rc)")
+                frame_blood.hostctl.clear_state()
                 frame_blood.win.live_destroy(host)
                 return 1
             }
             m += 1
         }
+        let volume = volume
+        let title = frame_blood.library.stem_of(path)
+        let paused = false
+        let last_write: u64 = 0
+        let st = frame_blood.hostctl.HostState { pid: 0, kind: "video", path: path.clone(), title: title, paused: false, shuffle: false, every_secs: 0, volume: volume, index: 0, count: 1, monitors: monitors, heartbeat_ms: frame_blood.hostctl.now_ms() }
+        last_write = frame_blood.hostctl.now_ms()
+        try { frame_blood.hostctl.write_state(st)? } catch { std.sys.IoError { .. } => {} }
         let running = true
         while running {
+            // heartbeat refresh
+            let now = frame_blood.hostctl.now_ms()
+            if now - last_write >= 250 {
+                st.heartbeat_ms = now
+                st.paused = paused
+                st.volume = volume
+                try { frame_blood.hostctl.write_state(st)? } catch { std.sys.IoError { .. } => {} }
+                last_write = now
+            }
+            let cmds = frame_blood.hostctl.take_commands()
+            for c in cmds {
+                if c == "toggle_pause" {
+                    frame_blood.win.toggle_pause(host)
+                    paused = !paused
+                    st.paused = paused
+                    st.heartbeat_ms = frame_blood.hostctl.now_ms()
+                    try { frame_blood.hostctl.write_state(st)? } catch { std.sys.IoError { .. } => {} }
+                    last_write = st.heartbeat_ms
+                } else if c == "stop" {
+                    frame_blood.hostctl.clear_state()
+                    frame_blood.win.live_destroy(host)
+                    return 0
+                } else if c.starts_with("volume ") {
+                    let vparts = c.split(" ")
+                    let part = if vparts.len() >= 2 { vparts[1].trim() } else { "" }
+                    let vol = std.num.parse_u64(part) ?? 101
+                    if vol <= 100 {
+                        let _ = frame_blood.win.set_volume(host, vol)
+                        volume = vol
+                        st.volume = vol
+                        st.heartbeat_ms = frame_blood.hostctl.now_ms()
+                        try { frame_blood.hostctl.write_state(st)? } catch { std.sys.IoError { .. } => {} }
+                        last_write = st.heartbeat_ms
+                    }
+                }
+            }
             if frame_blood.win.tick(host, 16) == 0 {
                 running = false
             } else {
                 let action = frame_blood.win.poll_action(host)
                 if action == 1 {
                     frame_blood.win.toggle_pause(host)
+                    paused = !paused
                 } else if action == 3 {
+                    frame_blood.hostctl.clear_state()
                     frame_blood.win.live_destroy(host)
                     return 0
                 }
             }
         }
+        frame_blood.hostctl.clear_state()
         frame_blood.win.live_destroy(host)
         0
     } else {
@@ -414,20 +580,62 @@ fn run_scene(raw_path: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
             let rc = frame_blood.win.scene_show(host, m.to_u32(), resolved)
             if rc != 0 {
                 std.sys.Stdio.eprintln("frame-blood: could not show scene '$resolved' on monitor ${m + 1} (error $rc)")
+                frame_blood.hostctl.clear_state()
                 frame_blood.win.live_destroy(host)
                 return 1
             }
             m += 1
         }
+        let title = frame_blood.library.stem_of(resolved)
+        let paused = false
+        let last_write: u64 = 0
+        let st = frame_blood.hostctl.HostState { pid: 0, kind: "scene", path: resolved.clone(), title: title, paused: false, shuffle: false, every_secs: 0, volume: 0, index: 0, count: 1, monitors: monitors, heartbeat_ms: frame_blood.hostctl.now_ms() }
+        last_write = frame_blood.hostctl.now_ms()
+        try { frame_blood.hostctl.write_state(st)? } catch { std.sys.IoError { .. } => {} }
         while frame_blood.win.tick(host, 33) != 0 {
+            let now = frame_blood.hostctl.now_ms()
+            if now - last_write >= 250 {
+                st.heartbeat_ms = now
+                st.paused = paused
+                try { frame_blood.hostctl.write_state(st)? } catch { std.sys.IoError { .. } => {} }
+                last_write = now
+            }
+            let cmds = frame_blood.hostctl.take_commands()
+            for c in cmds {
+                if c == "toggle_pause" {
+                    frame_blood.win.toggle_pause(host)
+                    paused = !paused
+                    st.paused = paused
+                    st.heartbeat_ms = frame_blood.hostctl.now_ms()
+                    try { frame_blood.hostctl.write_state(st)? } catch { std.sys.IoError { .. } => {} }
+                    last_write = st.heartbeat_ms
+                } else if c == "stop" {
+                    frame_blood.hostctl.clear_state()
+                    frame_blood.win.live_destroy(host)
+                    return 0
+                } else if c.starts_with("volume ") {
+                    let vparts = c.split(" ")
+                    let part = if vparts.len() >= 2 { vparts[1].trim() } else { "" }
+                    let vol = std.num.parse_u64(part) ?? 101
+                    if vol <= 100 {
+                        st.volume = vol
+                        st.heartbeat_ms = frame_blood.hostctl.now_ms()
+                        try { frame_blood.hostctl.write_state(st)? } catch { std.sys.IoError { .. } => {} }
+                        last_write = st.heartbeat_ms
+                    }
+                }
+            }
             let action = frame_blood.win.poll_action(host)
             if action == 1 {
                 frame_blood.win.toggle_pause(host)
+                paused = !paused
             } else if action == 3 {
+                frame_blood.hostctl.clear_state()
                 frame_blood.win.live_destroy(host)
                 return 0
             }
         }
+        frame_blood.hostctl.clear_state()
         frame_blood.win.live_destroy(host)
         0
     } else {
@@ -441,6 +649,45 @@ fn run_scene_resume() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, fram
         .Some(cfg) => run_scene(cfg.path),
         .None => {
             std.sys.Stdio.eprintln("frame-blood: no saved scene; run 'frame-blood scene <project-dir>' first")
+            1
+        }
+    }
+}
+
+fn run_status() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    match frame_blood.hostctl.read_state() {
+        .Some(s) => {
+            let now = frame_blood.hostctl.now_ms()
+            if frame_blood.hostctl.is_fresh(s, now) {
+                let _ = try { std.sys.Stdio.write_out("${frame_blood.hostctl.encode(s)}\\n")? } catch { std.sys.IoError { .. } => {} }
+                0
+            } else {
+                let _ = try { std.sys.Stdio.write_out("not running\\n")? } catch { std.sys.IoError { .. } => {} }
+                1
+            }
+        }
+        .None => {
+            let _ = try { std.sys.Stdio.write_out("not running\\n")? } catch { std.sys.IoError { .. } => {} }
+            1
+        }
+    }
+}
+
+fn run_stop() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    match frame_blood.hostctl.read_state() {
+        .Some(s) => {
+            let now = frame_blood.hostctl.now_ms()
+            if frame_blood.hostctl.is_fresh(s, now) {
+                let _ = frame_blood.hostctl.send("stop")
+                let _ = try { std.sys.Stdio.write_out("stop requested\\n")? } catch { std.sys.IoError { .. } => {} }
+                0
+            } else {
+                let _ = try { std.sys.Stdio.write_out("not running\\n")? } catch { std.sys.IoError { .. } => {} }
+                1
+            }
+        }
+        .None => {
+            let _ = try { std.sys.Stdio.write_out("not running\\n")? } catch { std.sys.IoError { .. } => {} }
             1
         }
     }
@@ -525,6 +772,8 @@ fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs
         .Video { path, volume } => run_video(path, volume)
         .ResumeVideo => run_video_resume()
         .Scene { path } => run_scene(path)
+        .Status => run_status()
+        .Stop => run_stop()
         .Autostart { action } => autostart(action)
         .ResumeScene => run_scene_resume()
         .Unknown { arg } => {

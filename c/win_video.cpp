@@ -535,6 +535,15 @@ void fb_video_audio_pause(FbVideo *v, int paused) {
     if (v && v->audio) fb_audio_pause(v->audio, paused);
 }
 
+int fb_video_set_volume(FbVideo *v, int volume) {
+    if (!v) return -1;
+    if (volume < 0) volume = 0;
+    if (volume > 100) volume = 100;
+    if (!v->audio || !v->audio->volume) return 0;
+    HRESULT hr = v->audio->volume->SetMasterVolume((float)volume / 100.0f, NULL);
+    return SUCCEEDED(hr) ? 0 : -1;
+}
+
 void fb_video_restart(FbVideo *v) {
     if (!v || !v->reader) return;
     if (v->pending_sample) {

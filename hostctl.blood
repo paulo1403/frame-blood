@@ -1,0 +1,157 @@
+/// Host state + command file helpers shared by live/video/scene hosts.
+namespace frame_blood.hostctl
+
+@derive(std.Json)
+pub struct HostState {
+    pid: u64 = 0
+    kind: str
+    path: str
+    title: str
+    paused: bool = false
+    shuffle: bool = false
+    every_secs: u64 = 0
+    volume: u64 = 0
+    index: u64 = 0
+    count: u64 = 0
+    monitors: u64 = 0
+    heartbeat_ms: u64 = 0
+}
+
+pub fn encode(s: HostState) -> str {
+    std.json.encode(s)
+}
+
+pub fn decode(text: str) -> Option<HostState> {
+    let loaded: Option<HostState> = try { .Some(std.json.decode<HostState>(text)?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    loaded
+}
+
+pub fn is_fresh(s: HostState, now_ms: u64) -> bool {
+    if now_ms >= s.heartbeat_ms {
+        return now_ms - s.heartbeat_ms <= 3000
+    }
+    true
+}
+
+pub fn split_commands(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+pub fn state_path() -> str needs { std.sys.Env } {
+    frame_blood.config.config_file("host.json")
+}
+
+pub fn cmd_path() -> str needs { std.sys.Env } {
+    frame_blood.config.config_file("host.cmd")
+}
+
+pub fn write_state(s: HostState) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let path = state_path()
+    let dir = std.path.parent(path) ?? "."
+    std.sys.Fs.make_dir_all(dir)?
+    let text = std.json.encode(s)
+    std.sys.write_text(path, text)?
+}
+
+pub fn clear_state() needs { std.sys.Fs, std.sys.Env } {
+    let path = state_path()
+    let exists = std.sys.Fs.exists(path) ?? false
+    if exists {
+        let _ = try { std.sys.write_text(path, "")? } catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+pub fn read_state() -> Option<HostState> needs { std.sys.Fs, std.sys.Env } {
+    let path = state_path()
+    let exists = std.sys.Fs.exists(path) ?? false
+    if !exists { return .None }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => { return .None }
+        std.Malformed { .. } => { return .None }
+    }
+    decode(text)
+}
+
+pub fn send(cmd: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let path = cmd_path()
+    let dir = std.path.parent(path) ?? "."
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => {} }
+    let existing = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => ""
+        std.Malformed { .. } => ""
+    }
+    let text = existing
+    if !text.is_empty() && !text.ends_with("\n") {
+        text.push("\n")
+    }
+    text.push(cmd)
+    text.push("\n")
+    let ok = try { std.sys.write_text(path, text)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    ok
+}
+
+pub fn take_commands() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let path = cmd_path()
+    let exists = std.sys.Fs.exists(path) ?? false
+    if !exists { return Vec.new() }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => { return Vec.new() }
+        std.Malformed { .. } => { return Vec.new() }
+    }
+    let _ = try { std.sys.write_text(path, "")? } catch { std.sys.IoError { .. } => {} }
+    split_commands(text)
+}
+
+pub fn now_ms() -> u64 {
+    std.perf.now_ns() / 1_000_000
+}
+
+test "host state json round-trip" {
+    let s = HostState { pid: 42, kind: "scene", path: "C:/x", title: "t", paused: true, shuffle: false, every_secs: 5, volume: 30, index: 2, count: 4, monitors: 2, heartbeat_ms: 1000 }
+    let text = encode(s)
+    let back = decode(text) ?? HostState { kind: "", path: "", title: "" }
+    assert back.pid == 42
+    assert back.kind == "scene"
+    assert back.paused
+    assert back.volume == 30
+    assert back.heartbeat_ms == 1000
+}
+
+test "host state decode rejects invalid text" {
+    let bad = decode("not json")
+    assert bad is .None
+}
+
+test "host state decode accepts missing fields" {
+    let old = decode("{\"kind\":\"live\",\"path\":\"C:/p\",\"title\":\"t\"}") ?? HostState { kind: "", path: "", title: "" }
+    assert old.kind == "live"
+    assert old.paused == false
+    assert old.volume == 0
+}
+
+test "is_fresh boundaries" {
+    let s = HostState { kind: "", path: "", title: "", heartbeat_ms: 1000 }
+    assert is_fresh(s, 1000)
+    assert is_fresh(s, 4000)
+    assert !is_fresh(s, 4001)
+    assert is_fresh(s, 500)
+}
+
+test "split commands trims and skips blanks" {
+    let cmds = split_commands("toggle_pause\r\n\n  next  \r\nvolume 50\n")
+    assert cmds.len() == 3
+    assert cmds[0] == "toggle_pause"
+    assert cmds[1] == "next"
+    assert cmds[2] == "volume 50"
+}

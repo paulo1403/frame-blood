@@ -34,6 +34,8 @@ pub extern service Desktop {
     @target(os: "windows")
     fn fb_win_desktop_toggle_pause(handle: u64) = "fb_win_desktop_toggle_pause";
     @target(os: "windows")
+    fn fb_win_set_volume(handle: u64, volume: u32) -> i32 = "fb_win_set_volume";
+    @target(os: "windows")
     fn fb_win_autostart_on() -> i32 = "fb_win_autostart_on";
     @target(os: "windows")
     fn fb_win_autostart_off() -> i32 = "fb_win_autostart_off";
@@ -104,6 +106,11 @@ pub fn poll_action(handle: u64) -> i32 needs { frame_blood.win.Desktop } {
 /// Toggles the user pause state (tray icon). Video playback is skipped while paused.
 pub fn toggle_pause(handle: u64) needs { frame_blood.win.Desktop } {
     if std.os.target() is .Windows { Desktop.fb_win_desktop_toggle_pause(handle) }
+}
+
+/// Sets audio volume (0..100) on any active Media Foundation audio session of the host.
+pub fn set_volume(handle: u64, volume: u64) -> i32 needs { frame_blood.win.Desktop } {
+    if std.os.target() is .Windows { Desktop.fb_win_set_volume(handle, volume.to_u32()) } else { 0 }
 }
 
 /// Registers frame-blood under HKCU\...\Run with the quoted current exe path. Returns 0 on success.

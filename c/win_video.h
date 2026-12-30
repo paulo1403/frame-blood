@@ -36,6 +36,9 @@ void fb_video_restart(FbVideo *v);
 void fb_video_audio_feed(FbVideo *v);
 /* Pauses/stops or resumes the audio client with the video pause policy. */
 void fb_video_audio_pause(FbVideo *v, int paused);
+/* Sets the master volume (0..100) on the video's audio session, if any. Returns 0 on
+   success or no-op (no audio active). */
+int fb_video_set_volume(FbVideo *v, int volume);
 void fb_video_close(FbVideo *v);
 
 #ifdef __cplusplus

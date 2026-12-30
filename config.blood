@@ -21,7 +21,7 @@ pub struct SceneConfig {
 }
 
 /// `%APPDATA%\frame-blood\<name>` on Windows, else `$HOME/.config/frame-blood/<name>`.
-fn config_file(name: str) -> str needs { std.sys.Env } {
+pub fn config_file(name: str) -> str needs { std.sys.Env } {
     let appdata = std.sys.Env.var("APPDATA") ?? ""
     if !appdata.is_empty() {
         return std.path.join(std.path.join(appdata, "frame-blood"), name)

@@ -1027,6 +1027,19 @@ extern "C" int32_t fb_win_desktop_video_open(uint64_t handle, uint32_t monitor_i
     return 0;
 }
 
+extern "C" int32_t fb_win_set_volume(uint64_t handle, int volume) {
+    if (handle == 0) return 0;
+    FbDesktop *d = (FbDesktop *)(uintptr_t)handle;
+    if (!d) return 0;
+    if (volume < 0) volume = 0;
+    if (volume > 100) volume = 100;
+    for (int i = 0; i < d->count; i++) {
+        FbMonitor *m = d->mon[i];
+        if (m && m->video) fb_video_set_volume(m->video, volume);
+    }
+    return 0;
+}
+
 static const double FB_SCENE_FRAME_MS = 33.0; /* ~30 fps cap for parallax recomposition */
 
 /* Normalized cursor relative to a monitor: (0,0) center, +x right, +y down, [-0.5, 0.5]. */
