@@ -1,0 +1,73 @@
+/// UI settings (ui.json) load/save for the frame-blood control panel.
+namespace frame_blood_ui.settings
+
+@derive(std.Json)
+pub struct Settings {
+    dark: bool = true
+    disabled_sources: Vec<str> = []
+    custom_folders: Vec<str> = []
+    volume: u64 = 0
+    every_secs: u64 = 30
+    shuffle: bool = false
+}
+
+pub fn default_settings() -> Settings {
+    Settings { dark: true, disabled_sources: [], custom_folders: [], volume: 0, every_secs: 30, shuffle: false }
+}
+
+pub fn path() -> str needs { std.sys.Env } {
+    frame_blood.config.config_file("ui.json")
+}
+
+pub fn decode_or_default(text: str) -> Settings {
+    let loaded: Option<Settings> = try { .Some(std.json.decode<Settings>(text)?) } catch { std.json.Bad { .. } => .None }
+    match loaded {
+        .Some(s) => s
+        .None => default_settings()
+    }
+}
+
+pub fn load() -> Settings needs { std.sys.Fs, std.sys.Env } {
+    let p = path()
+    let exists = std.sys.Fs.exists(p) ?? false
+    if !exists { return default_settings() }
+    let text = try { std.sys.Fs.read_text(p)? } catch {
+        std.sys.IoError { .. } => { return default_settings() }
+        std.Malformed { .. } => { return default_settings() }
+    }
+    decode_or_default(text)
+}
+
+pub fn save(s: Settings) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let p = path()
+    let dir = std.path.parent(p) ?? "."
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => { return false } }
+    let ok = try { std.sys.write_text(p, std.json.encode(s))?; true } catch { std.sys.IoError { .. } => false }
+    ok
+}
+
+test "settings round-trip" {
+    let s = Settings { dark: false, disabled_sources: ["pictures"], custom_folders: ["C:\\x"], volume: 40, every_secs: 15, shuffle: true }
+    let text = std.json.encode(s)
+    let back = std.json.decode<Settings>(text) ?? default_settings()
+    assert !back.dark
+    assert back.disabled_sources.len() == 1
+    assert back.custom_folders[0] == "C:\\x"
+    assert back.volume == 40
+    assert back.every_secs == 15
+    assert back.shuffle
+}
+
+test "settings decode accepts missing fields" {
+    let old = decode_or_default("{\"dark\":false}")
+    assert !old.dark
+    assert old.volume == 0
+    assert old.every_secs == 30
+    assert old.disabled_sources.len() == 0
+}
+
+test "settings decode rejects invalid json to defaults" {
+    let bad = decode_or_default("not json")
+    assert bad.dark
+    assert bad.every_secs == 30
+}

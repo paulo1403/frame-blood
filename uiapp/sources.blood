@@ -1,0 +1,297 @@
+/// Source definitions and scanning for the frame-blood control panel (pure, VM-testable).
+namespace frame_blood_ui.sources
+
+pub struct SourceSpec {
+    id: str
+    label: str
+    root: str
+    enabled: bool
+    auto: bool
+}
+
+pub struct Entry {
+    path: str
+    label: str
+    kind: frame_blood.library.MediaKind
+    source: str
+    detail: str
+}
+
+/// Pure path join using backslash (VM-testable, Windows-oriented).
+fn join_path(a: str, b: str) -> str {
+    if a.is_empty() { return b.clone() }
+    if a.ends_with("\\") { return "${a}${b}" }
+    "${a}\\${b}"
+}
+
+/// Pure source list for a given home + candidate steam roots + paths that exist.
+pub fn sources_for(home: str, steam_roots: Vec<str>, existing: Vec<str>) -> Vec<SourceSpec> {
+    let out: Vec<SourceSpec> = []
+    let roots: Vec<str> = []
+    for r in steam_roots {
+        if !existing.contains(r) { continue }
+        if roots.contains(r) { continue }
+        roots.push(r.clone())
+    }
+    for sr in roots {
+        let workshop = join_path(join_path(join_path(sr, "steamapps"), "workshop"), "content")
+        let workshop431960 = join_path(workshop, "431960")
+        if existing.contains(workshop431960) {
+            if !contains_root(out, workshop431960) {
+                out.push(SourceSpec { id: "steam-workshop", label: "Steam Workshop", root: workshop431960, enabled: true, auto: true })
+            }
+        }
+        let we_projects = join_path(join_path(join_path(join_path(sr, "steamapps"), "common"), "wallpaper_engine"), "projects")
+        if existing.contains(we_projects) {
+            if !contains_root(out, we_projects) {
+                out.push(SourceSpec { id: "wallpaper-engine-projects", label: "Wallpaper Engine projects", root: we_projects, enabled: true, auto: true })
+            }
+        }
+    }
+    if !home.is_empty() {
+        let fb_pics = join_path(join_path(home, "Pictures"), "frame-blood")
+        if existing.contains(fb_pics) {
+            out.push(SourceSpec { id: "pictures-frame-blood", label: "Pictures\\frame-blood", root: fb_pics, enabled: true, auto: true })
+        }
+        let pics = join_path(home, "Pictures")
+        if existing.contains(pics) {
+            out.push(SourceSpec { id: "pictures", label: "Pictures", root: pics, enabled: true, auto: true })
+        }
+        let vids = join_path(home, "Videos")
+        if existing.contains(vids) {
+            out.push(SourceSpec { id: "videos", label: "Videos", root: vids, enabled: true, auto: true })
+        }
+    }
+    out
+}
+
+fn contains_root(specs: Vec<SourceSpec>, root: str) -> bool {
+    for s in specs {
+        if s.root == root { return true }
+    }
+    false
+}
+
+/// Auto-detect sources using environment + filesystem.
+pub fn default_sources() -> Vec<SourceSpec> needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("USERPROFILE") ?? std.sys.Env.var("HOME") ?? ""
+    let steam_roots: Vec<str> = []
+    steam_roots.push("C:\\Program Files (x86)\\Steam")
+    steam_roots.push("C:\\Program Files\\Steam")
+    match std.sys.Env.var("STEAM_PATH") {
+        .Some(p) => steam_roots.push(p)
+        .None => ()
+    }
+    let existing: Vec<str> = []
+    for sr in steam_roots {
+        if (std.sys.Fs.exists(sr) ?? false) { existing.push(sr.clone()) }
+        let workshop = std.path.join(std.path.join(std.path.join(sr, "steamapps"), "workshop"), "content")
+        let workshop431960 = std.path.join(workshop, "431960")
+        if (std.sys.Fs.exists(workshop431960) ?? false) { existing.push(workshop431960) }
+        let we_projects = std.path.join(std.path.join(std.path.join(std.path.join(sr, "steamapps"), "common"), "wallpaper_engine"), "projects")
+        if (std.sys.Fs.exists(we_projects) ?? false) { existing.push(we_projects) }
+    }
+    if !home.is_empty() {
+        let fb_pics = std.path.join(std.path.join(home, "Pictures"), "frame-blood")
+        if (std.sys.Fs.exists(fb_pics) ?? false) { existing.push(fb_pics) }
+        let pics = std.path.join(home, "Pictures")
+        if (std.sys.Fs.exists(pics) ?? false) { existing.push(pics) }
+        let vids = std.path.join(home, "Videos")
+        if (std.sys.Fs.exists(vids) ?? false) { existing.push(vids) }
+    }
+    // Convert std.path.join results to backslash form is already on Windows.
+    sources_for(home, steam_roots, existing)
+}
+
+/// Apply disabled ids + custom folders to a source list.
+pub fn apply_settings(specs: Vec<SourceSpec>, disabled: Vec<str>, custom: Vec<str>) -> Vec<SourceSpec> {
+    let out: Vec<SourceSpec> = []
+    for s in specs {
+        let spec = s.clone()
+        if disabled.contains(s.id) { spec.enabled = false }
+        out.push(spec)
+    }
+    for c in custom {
+        let b = frame_blood.library.base_name(c)
+        let label = if b.is_empty() { "Custom" } else { b }
+        out.push(SourceSpec { id: "custom:${c}", label: label, root: c.clone(), enabled: true, auto: false })
+    }
+    out
+}
+
+fn kind_rank(k: frame_blood.library.MediaKind) -> u64 {
+    match k {
+        .Scene => 0
+        .Video => 1
+        .Image => 2
+    }
+}
+
+fn scan_root(spec: SourceSpec, mut out: Vec<Entry>) needs { std.sys.Fs } {
+    let exists_dir = std.sys.Fs.exists(spec.root) ?? false
+    if !exists_dir { return }
+    let stat = try { std.sys.Fs.lstat(spec.root)? } catch { std.sys.IoError { .. } => { return } }
+    if !(stat.kind is .Dir) { return }
+    let listed = try { std.sys.Fs.list(spec.root)? } catch { std.sys.IoError { .. } => { return } }
+    for de in listed {
+        if de.hidden || de.name.starts_with(".") { continue }
+        let full = std.path.join(spec.root, de.name)
+        if de.kind is .Dir {
+            let scene_json = std.path.join(full, "scene.json")
+            if (std.sys.Fs.exists(scene_json) ?? false) {
+                out.push(Entry { path: full, label: de.name.clone(), kind: .Scene, source: spec.label.clone(), detail: "Wallpaper Engine scene" })
+                continue
+            }
+            let proj_json = std.path.join(full, "project.json")
+            if (std.sys.Fs.exists(proj_json) ?? false) {
+                match frame_blood.we.load_project(full) {
+                    .Some(p) => {
+                        if p.kind is .Scene {
+                            out.push(Entry { path: full, label: de.name.clone(), kind: .Scene, source: spec.label.clone(), detail: "Wallpaper Engine scene project" })
+                        } else if p.kind is .Video {
+                            out.push(Entry { path: full, label: de.name.clone(), kind: .Video, source: spec.label.clone(), detail: "Wallpaper Engine video project" })
+                        }
+                    }
+                    .None => ()
+                }
+            }
+        } else if de.kind is .File {
+            match frame_blood.library.classify_file(de.name) {
+                .Some(k) => {
+                    out.push(Entry { path: full, label: frame_blood.library.stem_of(de.name), kind: k, source: spec.label.clone(), detail: de.name.clone() })
+                }
+                .None => ()
+            }
+        }
+    }
+}
+
+/// Scan enabled specs into entries. Disabled ids are skipped.
+pub fn scan(specs: Vec<SourceSpec>, disabled: Vec<str>) -> Vec<Entry> needs { std.sys.Fs } {
+    let out: Vec<Entry> = []
+    for spec in specs {
+        if !spec.enabled { continue }
+        if disabled.contains(spec.id) { continue }
+        scan_root(spec, mut out)
+    }
+    out.sort_by { (a: Entry, b: Entry) -> std.Ordering =>
+        let ra = kind_rank(a.kind)
+        let rb = kind_rank(b.kind)
+        if ra < rb { .Less }
+        else if ra > rb { .Greater }
+        else {
+            let la = frame_blood.library.ascii_lower(a.label)
+            let lb = frame_blood.library.ascii_lower(b.label)
+            if la < lb { .Less }
+            else if la > lb { .Greater }
+            else { .Equal }
+        }
+    }
+    out
+}
+
+/// Filter entries by kind, source label and case-insensitive query over label/detail/path.
+pub fn filter(entries: Vec<Entry>, kind_filter: Option<frame_blood.library.MediaKind>, source_filter: str, query: str) -> Vec<Entry> {
+    let q = frame_blood.library.ascii_lower(query.trim())
+    let sf = frame_blood.library.ascii_lower(source_filter.trim())
+    let out: Vec<Entry> = []
+    for e in entries {
+        if kind_filter is .Some(k) {
+            if e.kind != k { continue }
+        }
+        if !sf.is_empty() {
+            if frame_blood.library.ascii_lower(e.source) != sf { continue }
+        }
+        if !q.is_empty() {
+            let ql = frame_blood.library.ascii_lower(e.label)
+            let qd = frame_blood.library.ascii_lower(e.detail)
+            let qp = frame_blood.library.ascii_lower(e.path)
+            if !ql.contains(q) && !qd.contains(q) && !qp.contains(q) { continue }
+        }
+        out.push(e.clone())
+    }
+    out
+}
+
+/// Counts of scenes, videos, images.
+pub fn counts(entries: Vec<Entry>) -> Vec<u64> {
+    let s = 0u64
+    let v = 0u64
+    let i = 0u64
+    for e in entries {
+        match e.kind {
+            .Scene => { s = s + 1u64 }
+            .Video => { v = v + 1u64 }
+            .Image => { i = i + 1u64 }
+        }
+    }
+    let out: Vec<u64> = []
+    out.push(s)
+    out.push(v)
+    out.push(i)
+    out
+}
+
+test "sources_for skips missing dirs" {
+    let out = sources_for("C:\\Users\\x", ["C:\\Steam"], [])
+    assert out.len() == 0u64
+}
+
+test "sources_for detects steam workshop and WE projects" {
+    let sr = "C:\\Steam"
+    let workshop = join_path(join_path(join_path(sr, "steamapps"), "workshop"), "content")
+    let workshop431960 = join_path(workshop, "431960")
+    let we_projects = join_path(join_path(join_path(join_path(sr, "steamapps"), "common"), "wallpaper_engine"), "projects")
+    let existing: Vec<str> = [sr.clone(), workshop431960.clone(), we_projects.clone(), "C:\\Users\\x\\Pictures", "C:\\Users\\x\\Videos"]
+    let out = sources_for("C:\\Users\\x", [sr.clone()], existing)
+    assert out.len() >= 4u64
+}
+
+test "sources_for labels and roots" {
+    let existing: Vec<str> = ["C:\\Users\\x\\Pictures"]
+    let out = sources_for("C:\\Users\\x", [], existing)
+    assert out.len() == 1u64
+    assert out[0].label == "Pictures"
+    assert out[0].enabled
+    assert out[0].auto
+}
+
+test "apply_settings disables and appends custom" {
+    let specs: Vec<SourceSpec> = [SourceSpec { id: "pictures", label: "Pictures", root: "C:\\Pics", enabled: true, auto: true }]
+    let disabled: Vec<str> = ["pictures"]
+    let custom: Vec<str> = ["C:\\Custom\\Folder"]
+    let out = apply_settings(specs, disabled, custom)
+    assert out.len() == 2u64
+    assert !out[0].enabled
+    assert out[1].auto == false
+    assert out[1].enabled
+    assert out[1].label == "Folder"
+}
+
+test "filter by kind and query" {
+    let entries: Vec<Entry> = [
+        Entry { path: "C:\\a.png", label: "Beach", kind: .Image, source: "Pictures", detail: "a.png" },
+        Entry { path: "C:\\b.mp4", label: "Loop", kind: .Video, source: "Videos", detail: "b.mp4" }
+    ]
+    let imgs = filter(entries, .Some(.Image), "", "")
+    assert imgs.len() == 1u64
+    assert imgs[0].label == "Beach"
+    let q = filter(entries, .None, "", "loop")
+    assert q.len() == 1u64
+    assert q[0].label == "Loop"
+    let src = filter(entries, .None, "Videos", "")
+    assert src.len() == 1u64
+}
+
+test "counts sums kinds" {
+    let entries: Vec<Entry> = [
+        Entry { path: "a", label: "a", kind: .Scene, source: "s", detail: "d" },
+        Entry { path: "b", label: "b", kind: .Image, source: "s", detail: "d" },
+        Entry { path: "c", label: "c", kind: .Image, source: "s", detail: "d" }
+    ]
+    let c = counts(entries)
+    assert c[0] == 1u64
+    assert c[1] == 0u64
+    assert c[2] == 2u64
+}
+
