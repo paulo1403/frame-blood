@@ -24,14 +24,24 @@ fn join_path(a: str, b: str) -> str {
     "${a}\\${b}"
 }
 
+/// Normalize separators so std.path.join (mixed "/") and manual join_path ("\") compare equal.
+fn norm_slashes(s: str) -> str {
+    s.replace("/", "\\")
+}
+
 /// Pure source list for a given home + candidate steam roots + paths that exist.
-pub fn sources_for(home: str, steam_roots: Vec<str>, existing: Vec<str>) -> Vec<SourceSpec> {
+pub fn sources_for(home: str, steam_roots: Vec<str>, existing_raw: Vec<str>) -> Vec<SourceSpec> {
     let out: Vec<SourceSpec> = []
+    let existing: Vec<str> = []
+    for e in existing_raw {
+        existing.push(norm_slashes(e))
+    }
     let roots: Vec<str> = []
     for r in steam_roots {
-        if !existing.contains(r) { continue }
-        if roots.contains(r) { continue }
-        roots.push(r.clone())
+        let rn = norm_slashes(r)
+        if !existing.contains(rn) { continue }
+        if roots.contains(rn) { continue }
+        roots.push(rn)
     }
     for sr in roots {
         let workshop = join_path(join_path(join_path(sr, "steamapps"), "workshop"), "content")
@@ -49,15 +59,16 @@ pub fn sources_for(home: str, steam_roots: Vec<str>, existing: Vec<str>) -> Vec<
         }
     }
     if !home.is_empty() {
-        let fb_pics = join_path(join_path(home, "Pictures"), "frame-blood")
+        let hn = norm_slashes(home)
+        let fb_pics = join_path(join_path(hn, "Pictures"), "frame-blood")
         if existing.contains(fb_pics) {
             out.push(SourceSpec { id: "pictures-frame-blood", label: "Pictures\\frame-blood", root: fb_pics, enabled: true, auto: true })
         }
-        let pics = join_path(home, "Pictures")
+        let pics = join_path(hn, "Pictures")
         if existing.contains(pics) {
             out.push(SourceSpec { id: "pictures", label: "Pictures", root: pics, enabled: true, auto: true })
         }
-        let vids = join_path(home, "Videos")
+        let vids = join_path(hn, "Videos")
         if existing.contains(vids) {
             out.push(SourceSpec { id: "videos", label: "Videos", root: vids, enabled: true, auto: true })
         }
@@ -146,10 +157,12 @@ fn scan_root(spec: SourceSpec, mut out: Vec<Entry>) needs { std.sys.Fs } {
             if (std.sys.Fs.exists(proj_json) ?? false) {
                 match frame_blood.we.load_project(full) {
                     .Some(p) => {
+                        // Use the project.json title when present (Workshop folders are numeric ids).
+                        let label = if p.title.trim().is_empty() { de.name.clone() } else { p.title.trim().clone() }
                         if p.kind is .Scene {
-                            out.push(Entry { path: full, label: de.name.clone(), kind: .Scene, source: spec.label.clone(), detail: "Wallpaper Engine scene project" })
+                            out.push(Entry { path: full, label: label.clone(), kind: .Scene, source: spec.label.clone(), detail: "Wallpaper Engine scene project" })
                         } else if p.kind is .Video {
-                            out.push(Entry { path: full, label: de.name.clone(), kind: .Video, source: spec.label.clone(), detail: "Wallpaper Engine video project" })
+                            out.push(Entry { path: full, label: label.clone(), kind: .Video, source: spec.label.clone(), detail: "Wallpaper Engine video project" })
                         }
                     }
                     .None => ()
@@ -245,6 +258,15 @@ test "sources_for detects steam workshop and WE projects" {
     let existing: Vec<str> = [sr.clone(), workshop431960.clone(), we_projects.clone(), "C:\\Users\\x\\Pictures", "C:\\Users\\x\\Videos"]
     let out = sources_for("C:\\Users\\x", [sr.clone()], existing)
     assert out.len() >= 4u64
+}
+
+test "sources_for tolerates mixed separators from std.path.join" {
+    let mixed: Vec<str> = ["C:\\Program Files (x86)\\Steam", "C:\\Program Files (x86)\\Steam/steamapps/workshop/content/431960", "C:\\Users\\x/Pictures"]
+    let out = sources_for("C:\\Users\\x", ["C:\\Program Files (x86)\\Steam"], mixed)
+    assert out.len() == 2u64
+    assert out[0].id == "steam-workshop"
+    assert out[0].root == "C:\\Program Files (x86)\\Steam\\steamapps\\workshop\\content\\431960"
+    assert out[1].id == "pictures"
 }
 
 test "sources_for labels and roots" {

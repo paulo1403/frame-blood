@@ -13,6 +13,7 @@ pub enum Kind {
 pub struct Project {
     kind: Kind
     file: str
+    title: str
 }
 
 /// Lowercase display name for a project kind.
@@ -36,6 +37,9 @@ pub fn parse_project(json: str) -> Option<Project> {
     let file = try { c.opt_str("file")? } catch {
         std.json.Bad { .. } => { return .None }
     } ?? ""
+    let title = try { c.opt_str("title")? } catch {
+        std.json.Bad { .. } => { return .None }
+    } ?? ""
     let kind: Kind = match t {
         "video" => Kind.Video
         "scene" => Kind.Scene
@@ -43,7 +47,7 @@ pub fn parse_project(json: str) -> Option<Project> {
         "application" => Kind.Application
         _ => Kind.Unknown
     }
-    .Some(Project { kind: kind, file: file })
+    .Some(Project { kind: kind, file: file, title: title })
 }
 
 /// Reads `<dir>/project.json` and parses it. `.None` if absent, unreadable or invalid.
@@ -67,25 +71,25 @@ pub fn video_file(dir: str) -> Option<str> needs { std.sys.Fs } {
 }
 
 test "parse_project video project" {
-    let p = parse_project("{\"type\":\"video\",\"file\":\"video.mp4\",\"title\":\"Demo\"}") ?? Project { kind: .Unknown, file: "" }
+    let p = parse_project("{\"type\":\"video\",\"file\":\"video.mp4\",\"title\":\"Demo\"}") ?? Project { kind: .Unknown, file: "", title: "" }
     assert p.kind is .Video
     assert p.file == "video.mp4"
 }
 
 test "parse_project scene project" {
-    let p = parse_project("{\"type\":\"scene\",\"file\":\"scene.pkg\"}") ?? Project { kind: .Unknown, file: "" }
+    let p = parse_project("{\"type\":\"scene\",\"file\":\"scene.pkg\"}") ?? Project { kind: .Unknown, file: "", title: "" }
     assert p.kind is .Scene
     assert p.file == "scene.pkg"
 }
 
 test "parse_project kinds" {
-    assert (parse_project("{\"type\":\"web\"}") ?? Project { kind: .Unknown, file: "" }).kind is .Web
-    assert (parse_project("{\"type\":\"application\"}") ?? Project { kind: .Unknown, file: "" }).kind is .Application
-    assert (parse_project("{\"type\":\"other\"}") ?? Project { kind: .Unknown, file: "" }).kind is .Unknown
+    assert (parse_project("{\"type\":\"web\"}") ?? Project { kind: .Unknown, file: "", title: "" }).kind is .Web
+    assert (parse_project("{\"type\":\"application\"}") ?? Project { kind: .Unknown, file: "", title: "" }).kind is .Application
+    assert (parse_project("{\"type\":\"other\"}") ?? Project { kind: .Unknown, file: "", title: "" }).kind is .Unknown
 }
 
 test "parse_project missing file leaves empty" {
-    let p = parse_project("{\"type\":\"video\"}") ?? Project { kind: .Unknown, file: "x" }
+    let p = parse_project("{\"type\":\"video\"}") ?? Project { kind: .Unknown, file: "x", title: "" }
     assert p.kind is .Video
     assert p.file.is_empty()
 }
