@@ -43,6 +43,10 @@ pub extern service Desktop {
     fn fb_win_autostart_query(mut buf: [u8]) -> i32 = "fb_win_autostart_query";
     @target(os: "windows")
     fn fb_win_preview(path: [u8], out_path: [u8], width: i32, height: i32, time_sec: f64) -> i32 = "fb_win_preview";
+    @target(os: "windows")
+    fn fb_win_pick_folder(@ptr initial: [u8], @ptr title: [u8], mut out: [u8]) -> i32 = "fb_win_pick_folder";
+    @target(os: "windows")
+    fn fb_win_pick_file(@ptr initial: [u8], @ptr title: [u8], @ptr filter_name: [u8], @ptr filter_spec: [u8], mut out: [u8]) -> i32 = "fb_win_pick_file";
 }
 
 /// Sets the desktop wallpaper to `path` (absolute). Returns false on failure or non-Windows.
@@ -141,4 +145,48 @@ pub fn autostart_status() -> Option<str> needs { frame_blood.win.Desktop } {
     if n < 0 { return .None }
     if n == 0 { return .Some("") }
     .Some(std.text.from_utf8_lossy(std.buf.view_of(b)[0..n.to_u64()]))
+}
+
+/// Opens a native folder picker. Returns `.None` on cancel/error or non-Windows.
+pub fn pick_folder(initial: str, title: str) -> Option<str> needs { frame_blood.win.Desktop } {
+    if !(std.os.target() is .Windows) { return .None }
+    let ib = std.bytes.Bytes.new()
+    ib.push_str(initial)
+    ib.push_byte(0)
+    let tb = std.bytes.Bytes.new()
+    tb.push_str(title)
+    tb.push_byte(0)
+    let b: buf<u8> = std.buf.filled(4096, 0)
+    let bufview = std.buf.view_of_mut(mut b)
+    let rc = Desktop.fb_win_pick_folder(ib.view_of(), tb.view_of(), mut bufview)
+    if rc != 1 { return .None }
+    let v = std.buf.view_of(b)
+    let len: u64 = 0
+    while len < 4096 && v[len] != 0 { len += 1 }
+    .Some(std.text.from_utf8_lossy(v[0..len]))
+}
+
+/// Opens a native file picker. Returns `.None` on cancel/error or non-Windows.
+pub fn pick_file(initial: str, title: str, filter_name: str, filter_spec: str) -> Option<str> needs { frame_blood.win.Desktop } {
+    if !(std.os.target() is .Windows) { return .None }
+    let ib = std.bytes.Bytes.new()
+    ib.push_str(initial)
+    ib.push_byte(0)
+    let tb = std.bytes.Bytes.new()
+    tb.push_str(title)
+    tb.push_byte(0)
+    let nb = std.bytes.Bytes.new()
+    nb.push_str(filter_name)
+    nb.push_byte(0)
+    let sb = std.bytes.Bytes.new()
+    sb.push_str(filter_spec)
+    sb.push_byte(0)
+    let b: buf<u8> = std.buf.filled(4096, 0)
+    let bufview = std.buf.view_of_mut(mut b)
+    let rc = Desktop.fb_win_pick_file(ib.view_of(), tb.view_of(), nb.view_of(), sb.view_of(), mut bufview)
+    if rc != 1 { return .None }
+    let v = std.buf.view_of(b)
+    let len: u64 = 0
+    while len < 4096 && v[len] != 0 { len += 1 }
+    .Some(std.text.from_utf8_lossy(v[0..len]))
 }

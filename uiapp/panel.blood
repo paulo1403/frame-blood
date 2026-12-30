@@ -34,6 +34,10 @@ priv enum Msg {
     OpenFolder
     AddFolderInput { value: str }
     AddFolder
+    BrowseAddFolder
+    BrowseRotationFolder
+    BrowseOpenFile
+    BrowseOpenFolder
     Rescan
     // Settings
     ToggleSource { id: str }
@@ -54,7 +58,7 @@ priv struct Entry {
 
 priv struct Model {
     theme: hero.theme.Theme
-    page: Page = .Home
+    page: Page = .Library
     settings: frame_blood_ui.settings.Settings = frame_blood_ui.settings.default_settings()
     // sources
     specs: Vec<frame_blood_ui.sources.SourceSpec> = []
@@ -320,6 +324,23 @@ fn do_play(mut s: Model) needs { std.sys.Process, std.sys.Fs } {
     }
 }
 
+fn do_add_folder(mut s: Model) needs { std.sys.Fs, std.sys.Env } {
+    let raw = s.add_folder_input.trim()
+    if raw.is_empty() { notice(mut s, "Empty path", "Enter a folder path.", .Warning); return }
+    let path = std.path.normalize_in(std.path.host_flavor(), raw)
+    let exists = std.sys.Fs.exists(path) ?? false
+    if !exists { notice(mut s, "Not found", path, .Danger); return }
+    let stat = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => { notice(mut s, "Cannot read", path, .Danger); return } }
+    if !(stat.kind is .Dir) { notice(mut s, "Not a folder", path, .Warning); return }
+    if !s.settings.custom_folders.contains(path) {
+        s.settings.custom_folders.push(path.clone())
+        let _ = frame_blood_ui.settings.save(s.settings)
+    }
+    s.add_folder_input = ""
+    rescan(mut s)
+    notice(mut s, "Folder added", path, .Success)
+}
+
 fn rescan(mut s: Model) needs { std.sys.Fs, std.sys.Env } {
     s.specs = frame_blood_ui.sources.apply_settings(frame_blood_ui.sources.default_sources(), s.settings.disabled_sources, s.settings.custom_folders)
     s.entries = frame_blood_ui.sources.scan(s.specs, s.settings.disabled_sources)
@@ -421,6 +442,7 @@ fn home_view(s: Model, mut v: ui.View<Msg>, narrow: bool) {
                 v.col("input", ui.Box { w: .Fill, h: .Hug }) { mut v =>
                     hero.input(mut v, "rot_path", "C:\\Pictures\\frame-blood", s.rotation_path, t, hero.Input { secondary: true, clearable: true }) { move value => .RotationPathInput(move value) }
                 }
+                hero.button(mut v, "browse_rot", "Browse…", t, hero.Button { variant: .Outline, size: .Sm, icon: .Some(.FolderOpen) }, .BrowseRotationFolder)
             }
             v.row("every", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 hero.description(mut v, "every_lbl", "Every (seconds)", t)
@@ -447,6 +469,8 @@ fn library_view(s: Model, mut v: ui.View<Msg>, narrow: bool) {
             v.col("input", ui.Box { w: .Fill, h: .Hug }) { mut v =>
                 hero.input(mut v, "path", "C:\\Pictures\\frame-blood\\beach.png", s.path_input, t, hero.Input { secondary: true, clearable: true }) { move value => .PathInput(move value) }
             }
+            hero.button(mut v, "browse_file", "Browse file…", t, hero.Button { variant: .Outline, size: .Sm, icon: .Some(.File) }, .BrowseOpenFile)
+            hero.button(mut v, "browse_folder", "Browse folder…", t, hero.Button { variant: .Outline, size: .Sm, icon: .Some(.FolderOpen) }, .BrowseOpenFolder)
             hero.button(mut v, "open", if narrow { "Go" } else { "Open" }, t, hero.Button { icon: .Some(.Play) }, .OpenPath)
         }
     }
@@ -511,6 +535,7 @@ fn library_view(s: Model, mut v: ui.View<Msg>, narrow: bool) {
             v.col("input", ui.Box { w: .Fill, h: .Hug }) { mut v =>
                 hero.input(mut v, "addf", "Add custom folder path", s.add_folder_input, t, hero.Input { secondary: true, clearable: true }) { move value => .AddFolderInput(move value) }
             }
+            hero.button(mut v, "browse_add", "Browse…", t, hero.Button { variant: .Outline, size: .Sm, icon: .Some(.FolderOpen) }, .BrowseAddFolder)
             hero.button(mut v, "add", "Add", t, hero.Button {}, .AddFolder)
         }
     }
@@ -551,6 +576,7 @@ fn settings_view(s: Model, mut v: ui.View<Msg>) {
             v.col("input", ui.Box { w: .Fill, h: .Hug }) { mut v =>
                 hero.input(mut v, "set_addf", "Add custom folder path", s.add_folder_input, t, hero.Input { secondary: true, clearable: true }) { move value => .AddFolderInput(move value) }
             }
+            hero.button(mut v, "browse_add", "Browse…", t, hero.Button { variant: .Outline, size: .Sm, icon: .Some(.FolderOpen) }, .BrowseAddFolder)
             hero.button(mut v, "add", "Add", t, hero.Button { size: .Sm }, .AddFolder)
         }
     }
@@ -571,7 +597,7 @@ fn settings_view(s: Model, mut v: ui.View<Msg>) {
         v.row("badges", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             hero.chip(mut v, "ui", "BloodHeroUI 0.1.4", t, hero.Chip { color: .Accent, icon: .Some(.Sparkles) })
             hero.chip(mut v, "engine", "Blood 0.0.23", t, hero.Chip { icon: .Some(.Layers) })
-            hero.chip(mut v, "ver", "v0.131.0", t, hero.Chip {})
+            hero.chip(mut v, "ver", "v0.132.0", t, hero.Chip {})
         }
     }
 }
@@ -585,7 +611,7 @@ fn draw_view(s: Model, mut v: ui.View<Msg>) {
                 hero.hero_icon(mut v, "logo", .Sparkles, 22.0, t.accent, "frame-blood")
                 hero.heading(mut v, "title", "frame-blood", t, .H2)
                 v.spacer("space", .Fill, .Hug)
-                hero.chip(mut v, "version", "v0.131.0", t, hero.Chip {})
+                hero.chip(mut v, "version", "v0.132.0", t, hero.Chip {})
                 hero.button(mut v, "mode", if t.is_dark() { "Light" } else { "Dark" }, t, hero.Button { variant: .Outline, icon: .Some(.SunMoon), icon_only: narrow }, .ToggleMode)
             }
             hero.description(mut v, "tagline", "Live wallpapers, videos and Wallpaper Engine scenes on your desktop.", t)
@@ -666,6 +692,24 @@ fn handle(mut s: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             refresh_host(mut s)
         }
         .RotationPathInput { value } => s.rotation_path = value
+        .BrowseRotationFolder => {
+            match frame_blood.win.pick_folder(s.rotation_path, "Choose a rotation folder") {
+                .Some(p) => s.rotation_path = p
+                .None => ()
+            }
+        }
+        .BrowseOpenFile => {
+            match frame_blood.win.pick_file(s.path_input, "Open a wallpaper", "Wallpapers", "*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp;*.mp4;*.mkv;*.webm;*.avi;*.mov;*.m4v") {
+                .Some(p) => { s.path_input = p; do_open_path(mut s) }
+                .None => ()
+            }
+        }
+        .BrowseOpenFolder => {
+            match frame_blood.win.pick_folder(s.path_input, "Choose a scene project folder") {
+                .Some(p) => { s.path_input = p; do_open_path(mut s) }
+                .None => ()
+            }
+        }
         .RotationEveryInput { value } => s.rotation_every = value
         .ToggleRotationShuffle => {
             s.settings.shuffle = !s.settings.shuffle
@@ -736,21 +780,15 @@ fn handle(mut s: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             notice(mut s, "Open folder", "Use your file manager to open the wallpaper's folder.", .Accent)
         }
         .AddFolderInput { value } => s.add_folder_input = value
-        .AddFolder => {
-            let raw = s.add_folder_input.trim()
-            if raw.is_empty() { notice(mut s, "Empty path", "Enter a folder path.", .Warning); return }
-            let path = std.path.normalize_in(std.path.host_flavor(), raw)
-            let exists = std.sys.Fs.exists(path) ?? false
-            if !exists { notice(mut s, "Not found", path, .Danger); return }
-            let stat = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => { notice(mut s, "Cannot read", path, .Danger); return } }
-            if !(stat.kind is .Dir) { notice(mut s, "Not a folder", path, .Warning); return }
-            if !s.settings.custom_folders.contains(path) {
-                s.settings.custom_folders.push(path.clone())
-                let _ = frame_blood_ui.settings.save(s.settings)
+        .AddFolder => do_add_folder(mut s)
+        .BrowseAddFolder => {
+            match frame_blood.win.pick_folder(s.add_folder_input, "Choose a folder to add to the library") {
+                .Some(p) => {
+                    s.add_folder_input = p.clone()
+                    do_add_folder(mut s)
+                }
+                .None => ()
             }
-            s.add_folder_input = ""
-            rescan(mut s)
-            notice(mut s, "Folder added", path, .Success)
         }
         .Rescan => rescan(mut s)
         .ToggleSource { id } => {

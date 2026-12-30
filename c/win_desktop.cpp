@@ -1303,3 +1303,312 @@ extern "C" int32_t fb_win_autostart_query(uint8_t *buf, size_t cap) {
     if (need <= 0 || (size_t)need > cap) return -1;
     return need;
 }
+
+#include <objbase.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <shlwapi.h>
+#include <commdlg.h>
+#include <string>
+#include <vector>
+#include <thread>
+
+static std::wstring fb_utf8_to_wide(const char *s) {
+    if (!s || !s[0]) return std::wstring();
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    if (n <= 0) return std::wstring();
+    std::vector<wchar_t> buf(n);
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, buf.data(), n);
+    return std::wstring(buf.data());
+}
+
+static int fb_wide_to_utf8(const wchar_t *s, char *out, int cap) {
+    if (!s) return 0;
+    int n = WideCharToMultiByte(CP_UTF8, 0, s, -1, NULL, 0, NULL, NULL);
+    if (n <= 0) return -3;
+    if (n > cap) return -3;
+    WideCharToMultiByte(CP_UTF8, 0, s, -1, out, cap, NULL, NULL);
+    return 1;
+}
+
+static int CALLBACK fb_browse_callback(HWND hwnd, UINT uMsg, LPARAM lParam, LPARAM lpData) {
+    if (uMsg == BFFM_INITIALIZED && lpData) {
+        SendMessageW(hwnd, BFFM_SETSELECTIONW, TRUE, lpData);
+    }
+    return 0;
+}
+
+static int fb_pick_folder_impl(HWND owner, const char *initial, const char *title, char *out, int cap) {
+    std::wstring wtitle = fb_utf8_to_wide(title);
+    std::wstring winitial = fb_utf8_to_wide(initial);
+
+    // Modern IFileOpenDialog
+    IFileOpenDialog *pfd = NULL;
+    HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, IID_IFileOpenDialog, (void **)&pfd);
+    if (SUCCEEDED(hr) && pfd) {
+        DWORD opts = 0;
+        pfd->GetOptions(&opts);
+        pfd->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+        if (!wtitle.empty()) pfd->SetTitle(wtitle.c_str());
+
+        if (!winitial.empty()) {
+            // if directory, set folder; else try parent
+            DWORD attr = GetFileAttributesW(winitial.c_str());
+            if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                IShellItem *psi = NULL;
+                if (SUCCEEDED(SHCreateItemFromParsingName(winitial.c_str(), NULL, IID_IShellItem, (void **)&psi)) && psi) {
+                    pfd->SetFolder(psi);
+                    psi->Release();
+                }
+            } else {
+                // try parent
+                std::wstring parent = winitial;
+                size_t pos = parent.find_last_of(L"\\/");
+                if (pos != std::wstring::npos) {
+                    parent = parent.substr(0, pos);
+                    IShellItem *psi = NULL;
+                    if (SUCCEEDED(SHCreateItemFromParsingName(parent.c_str(), NULL, IID_IShellItem, (void **)&psi)) && psi) {
+                        pfd->SetFolder(psi);
+                        psi->Release();
+                    }
+                    std::wstring base = winitial.substr(pos + 1);
+                    if (!base.empty()) pfd->SetFileName(base.c_str());
+                } else {
+                    pfd->SetFileName(winitial.c_str());
+                }
+            }
+        }
+
+        hr = pfd->Show(owner);
+        if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+            pfd->Release();
+            return 0;
+        }
+        if (SUCCEEDED(hr)) {
+            IShellItem *psiRes = NULL;
+            hr = pfd->GetResult(&psiRes);
+            if (SUCCEEDED(hr) && psiRes) {
+                PWSTR psz = NULL;
+                hr = psiRes->GetDisplayName(SIGDN_FILESYSPATH, &psz);
+                if (SUCCEEDED(hr) && psz) {
+                    int rc = fb_wide_to_utf8(psz, out, cap);
+                    CoTaskMemFree(psz);
+                    psiRes->Release();
+                    pfd->Release();
+                    return rc == 1 ? 1 : rc;
+                }
+                if (psiRes) psiRes->Release();
+            }
+        }
+        pfd->Release();
+        // fall through to fallback on failure
+    }
+
+    // Fallback SHBrowseForFolderW
+    std::vector<wchar_t> initbuf(winitial.size() + 1);
+    if (!winitial.empty()) {
+        wcscpy(initbuf.data(), winitial.c_str());
+    } else {
+        initbuf.assign(1, 0);
+    }
+    BROWSEINFOW bi;
+    ZeroMemory(&bi, sizeof(bi));
+    bi.hwndOwner = owner;
+    bi.lpszTitle = wtitle.empty() ? L"Choose a folder" : wtitle.c_str();
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_USENEWUI;
+    bi.lpfn = fb_browse_callback;
+    bi.lParam = (LPARAM)initbuf.data();
+
+    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) return 0;
+    wchar_t wpath[MAX_PATH * 4];
+    ZeroMemory(wpath, sizeof(wpath));
+    if (!SHGetPathFromIDListW(pidl, wpath)) {
+        CoTaskMemFree(pidl);
+        return -2;
+    }
+    int rc = fb_wide_to_utf8(wpath, out, cap);
+    CoTaskMemFree(pidl);
+    return rc == 1 ? 1 : (rc < 0 ? rc : 0);
+}
+
+static int fb_pick_file_impl(HWND owner, const char *initial, const char *title, const char *filter_name, const char *filter_spec, char *out, int cap) {
+    std::wstring wtitle = fb_utf8_to_wide(title);
+    std::wstring winitial = fb_utf8_to_wide(initial);
+    std::wstring wfname = fb_utf8_to_wide(filter_name);
+    std::wstring wfspec = fb_utf8_to_wide(filter_spec);
+
+    // Modern IFileOpenDialog
+    IFileOpenDialog *pfd = NULL;
+    HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, IID_IFileOpenDialog, (void **)&pfd);
+    if (SUCCEEDED(hr) && pfd) {
+        DWORD opts = 0;
+        pfd->GetOptions(&opts);
+        pfd->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST);
+        if (!wtitle.empty()) pfd->SetTitle(wtitle.c_str());
+
+        // file types
+        if (wfspec.empty()) {
+            std::wstring allname = wfname.empty() ? L"All files" : wfname;
+            COMDLG_FILTERSPEC spec;
+            spec.pszName = allname.c_str();
+            spec.pszSpec = L"*.*";
+            pfd->SetFileTypes(1, &spec);
+        } else {
+            std::wstring name = wfname.empty() ? L"Files" : wfname;
+            COMDLG_FILTERSPEC spec;
+            spec.pszName = name.c_str();
+            spec.pszSpec = wfspec.c_str();
+            pfd->SetFileTypes(1, &spec);
+        }
+        pfd->SetFileTypeIndex(1);
+
+        if (!winitial.empty()) {
+            DWORD attr = GetFileAttributesW(winitial.c_str());
+            if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                IShellItem *psi = NULL;
+                if (SUCCEEDED(SHCreateItemFromParsingName(winitial.c_str(), NULL, IID_IShellItem, (void **)&psi)) && psi) {
+                    pfd->SetFolder(psi);
+                    psi->Release();
+                }
+            } else {
+                std::wstring parent = winitial;
+                size_t pos = parent.find_last_of(L"\\/");
+                if (pos != std::wstring::npos) {
+                    std::wstring pdir = parent.substr(0, pos);
+                    IShellItem *psi = NULL;
+                    if (SUCCEEDED(SHCreateItemFromParsingName(pdir.c_str(), NULL, IID_IShellItem, (void **)&psi)) && psi) {
+                        pfd->SetFolder(psi);
+                        psi->Release();
+                    }
+                    std::wstring base = winitial.substr(pos + 1);
+                    if (!base.empty()) pfd->SetFileName(base.c_str());
+                } else {
+                    pfd->SetFileName(winitial.c_str());
+                }
+            }
+        }
+
+        hr = pfd->Show(owner);
+        if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+            pfd->Release();
+            return 0;
+        }
+        if (SUCCEEDED(hr)) {
+            IShellItem *psiRes = NULL;
+            hr = pfd->GetResult(&psiRes);
+            if (SUCCEEDED(hr) && psiRes) {
+                PWSTR psz = NULL;
+                hr = psiRes->GetDisplayName(SIGDN_FILESYSPATH, &psz);
+                if (SUCCEEDED(hr) && psz) {
+                    int rc = fb_wide_to_utf8(psz, out, cap);
+                    CoTaskMemFree(psz);
+                    psiRes->Release();
+                    pfd->Release();
+                    return rc == 1 ? 1 : rc;
+                }
+                if (psiRes) psiRes->Release();
+            }
+        }
+        pfd->Release();
+        // fall through
+    }
+
+    // Fallback GetOpenFileNameW
+    std::vector<wchar_t> file(4096, 0);
+    if (!winitial.empty()) {
+        wcsncpy(file.data(), winitial.c_str(), file.size() - 1);
+    }
+    // build filter string
+    std::vector<wchar_t> filter;
+    if (wfspec.empty()) {
+        const wchar_t *n = L"All files";
+        const wchar_t *s = L"*.*";
+        for (const wchar_t *p = n; *p; p++) filter.push_back(*p);
+        filter.push_back(0);
+        for (const wchar_t *p = s; *p; p++) filter.push_back(*p);
+        filter.push_back(0);
+        filter.push_back(0);
+    } else {
+        std::wstring name = wfname.empty() ? L"Files" : wfname;
+        for (wchar_t c : name) filter.push_back(c);
+        filter.push_back(0);
+        for (wchar_t c : wfspec) filter.push_back(c);
+        filter.push_back(0);
+        filter.push_back(0);
+    }
+
+    OPENFILENAMEW ofn;
+    ZeroMemory(&ofn, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner;
+    ofn.lpstrFile = file.data();
+    ofn.nMaxFile = (DWORD)file.size();
+    ofn.lpstrFilter = filter.data();
+    ofn.lpstrTitle = wtitle.empty() ? L"Open a file" : wtitle.c_str();
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (GetOpenFileNameW(&ofn)) {
+        int rc = fb_wide_to_utf8(file.data(), out, cap);
+        return rc == 1 ? 1 : (rc < 0 ? rc : 0);
+    }
+    if (CommDlgExtendedError() == 0) return 0;
+    return -2;
+}
+
+static void fb_pick_folder_thread(const char *initial, const char *title, char *out, int cap, HWND owner, int *result) {
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    bool uninit = SUCCEEDED(hr) || hr == S_FALSE;
+    *result = fb_pick_folder_impl(owner, initial, title, out, cap);
+    if (uninit) CoUninitialize();
+}
+
+static void fb_pick_file_thread(const char *initial, const char *title, const char *fname, const char *fspec, char *out, int cap, HWND owner, int *result) {
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    bool uninit = SUCCEEDED(hr) || hr == S_FALSE;
+    *result = fb_pick_file_impl(owner, initial, title, fname, fspec, out, cap);
+    if (uninit) CoUninitialize();
+}
+
+extern "C" int32_t fb_win_pick_folder(const char *initial_utf8, const char *title_utf8, char *out_utf8, int out_cap) {
+    if (!out_utf8 || out_cap <= 0) return -1;
+    // ensure buffer cleared
+    out_utf8[0] = '\0';
+    if (initial_utf8 == NULL) initial_utf8 = "";
+    if (title_utf8 == NULL) title_utf8 = "";
+
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (hr == RPC_E_CHANGED_MODE) {
+        HWND owner = GetForegroundWindow();
+        int result = 0;
+        std::thread t(fb_pick_folder_thread, initial_utf8, title_utf8, out_utf8, out_cap, owner, &result);
+        t.join();
+        return result;
+    }
+    bool uninit = SUCCEEDED(hr) || hr == S_FALSE;
+    int result = fb_pick_folder_impl(GetForegroundWindow(), initial_utf8, title_utf8, out_utf8, out_cap);
+    if (uninit) CoUninitialize();
+    return result;
+}
+
+extern "C" int32_t fb_win_pick_file(const char *initial_utf8, const char *title_utf8, const char *filter_name_utf8, const char *filter_spec_utf8, char *out_utf8, int out_cap) {
+    if (!out_utf8 || out_cap <= 0) return -1;
+    out_utf8[0] = '\0';
+    if (initial_utf8 == NULL) initial_utf8 = "";
+    if (title_utf8 == NULL) title_utf8 = "";
+    if (filter_name_utf8 == NULL) filter_name_utf8 = "";
+    if (filter_spec_utf8 == NULL) filter_spec_utf8 = "";
+
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (hr == RPC_E_CHANGED_MODE) {
+        HWND owner = GetForegroundWindow();
+        int result = 0;
+        std::thread t(fb_pick_file_thread, initial_utf8, title_utf8, filter_name_utf8, filter_spec_utf8, out_utf8, out_cap, owner, &result);
+        t.join();
+        return result;
+    }
+    bool uninit = SUCCEEDED(hr) || hr == S_FALSE;
+    int result = fb_pick_file_impl(GetForegroundWindow(), initial_utf8, title_utf8, filter_name_utf8, filter_spec_utf8, out_utf8, out_cap);
+    if (uninit) CoUninitialize();
+    return result;
+}
+
