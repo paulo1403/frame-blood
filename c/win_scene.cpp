@@ -844,6 +844,7 @@ struct Texture {
     double video_cur_pts = 0.0;    /* ms of the frame currently in rgba */
     double video_duration = 0.0;   /* ms; discovered when the stream reaches EOF */
     std::vector<uint8_t> video_bgra;
+    std::vector<uint8_t> video_bytes; /* embedded MP4 payload for TEX video textures */
     uint64_t video_frame_id = 0;   /* bumped each decoded frame (GPU re-upload key) */
 
     int image_count() const { return 1 + (int)extra.size(); }
@@ -1065,6 +1066,7 @@ static bool fb_decode_tex(const uint8_t *d, size_t n, Texture &out, std::string 
     /* M3.7: TEXB0003+ embedded FreeImage payloads (JPEG/PNG/...) decode via WIC below;
      * -1 = raw GPU pixels. */
     int32_t free_fmt = -1;
+    bool video_tex = false;
     if (ver >= 3) {
         if (pos + 4 > n) return fail("truncated .tex container header");
         free_fmt = (int32_t)fb_rd_u32(d + pos);
@@ -1075,7 +1077,7 @@ static bool fb_decode_tex(const uint8_t *d, size_t n, Texture &out, std::string 
             is_video = fb_rd_u32(d + pos);
             pos += 4;
         }
-        if (is_video == 1) return fail("embedded MP4 texture is unsupported");
+        if (is_video == 1) video_tex = true;
     }
     const bool embedded = free_fmt != -1;
 
@@ -1086,7 +1088,8 @@ static bool fb_decode_tex(const uint8_t *d, size_t n, Texture &out, std::string 
     out.extra.clear();
     out.frames.clear();
     std::vector<int> image_pw(image_count, 0), image_ph(image_count, 0);
-
+    std::vector<uint8_t> mp4_bytes;
+ 
     for (uint32_t img = 0; img < image_count; img++) {
         if (pos + 4 > n) return fail("truncated mip table");
         uint32_t mip_count = fb_rd_u32(d + pos);
@@ -1125,9 +1128,13 @@ static bool fb_decode_tex(const uint8_t *d, size_t n, Texture &out, std::string 
                     src = payload;
                     src_len = byte_count;
                 }
-                /* TEXB0003/0004 raw payloads that are actually embedded MP4 video files (some WE
-                 * scenes store the MP4 as a "raw" mip with free_fmt=-1 / is_video=0) are unsupported. */
-                if (src_len >= 8 && memcmp(src + 4, "ftyp", 4) == 0) return fail("embedded MP4 texture is unsupported");
+                /* Embedded MP4 video texture: capture the MP4 payload and skip normal image decode. */
+                if (src_len >= 8 && memcmp(src + 4, "ftyp", 4) == 0) video_tex = true;
+                if (video_tex && img == 0 && mip == 0) {
+                    mp4_bytes.assign(src, src + src_len);
+                    pos += byte_count;
+                    continue; /* skip decode; pos already advanced */
+                }
                 TexImage decoded;
                 if (embedded) {
                     if (!fb_decode_embedded_image(src, src_len, decoded, err)) return false;
@@ -1157,6 +1164,40 @@ static bool fb_decode_tex(const uint8_t *d, size_t n, Texture &out, std::string 
             }
             pos += byte_count;
         }
+    }
+
+    if (video_tex) {
+        if (mp4_bytes.empty()) return fail("embedded MP4 texture has no payload");
+        out.is_video = true;
+        out.video_bytes = std::move(mp4_bytes);
+        /* open the embedded video via Media Foundation */
+        if (fb_video_open_mem(&out.video, out.video_bytes.data(), out.video_bytes.size()) != 0 || !out.video) {
+            out.video_failed = true;
+            out.is_video = false;
+            return fail("embedded MP4 texture failed to open");
+        }
+        out.w = fb_video_width(out.video);
+        out.h = fb_video_height(out.video);
+        out.video_fps = fb_video_fps(out.video);
+        if (out.w <= 0 || out.h <= 0) {
+            fb_video_close(out.video);
+            out.video = nullptr;
+            out.video_failed = true;
+            out.is_video = false;
+            return fail("embedded MP4 texture has invalid dimensions");
+        }
+        out.rgba.assign((size_t)out.w * (size_t)out.h * 4, 0);
+        out.video_bgra.assign((size_t)out.w * (size_t)out.h * 4, 0);
+        double pts = 0.0;
+        if (fb_video_next_pts_ms(out.video, &pts) == 0) {
+            out.video_have_next = true;
+            out.video_next_pts = pts;
+        } else {
+            out.video_eof = true;
+        }
+        out.video_opened = true;
+        /* skip TEXS parsing for video textures */
+        return true;
     }
 
     /* Optional TEXS spritesheet frame table after the images (magic "TEXS0001".."TEXS0003").
@@ -31681,7 +31722,51 @@ extern "C" int32_t fb_win_scene_selftest(void) {
             fb_win_scene_close(fx);
         }
 
-        /* M3.58: Workshop-style custom shader fixture. */
+        /* M3.63 embedded MP4 video texture (clip.tex). */
+{
+    FbScene *fx = nullptr;
+    const char *dir = "tests/fixtures/we-mp4tex";
+    char diag[4096];
+    diag[0] = '\0';
+    if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) != 0 || !fx) {
+        return -541;
+    }
+    if (strstr(diag, "embedded MP4 texture is unsupported") != nullptr) {
+        fb_win_scene_close(fx);
+        return -542;
+    }
+    const int W = 64, H = 36;
+    std::vector<uint8_t> img((size_t)W * H * 4);
+    auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+    fb_win_scene_set_time(fx, 0.05);
+    if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+        fb_win_scene_close(fx);
+        return -543;
+    }
+    if (std::abs(at(32, 18, 2) - 255) > 14 || std::abs(at(32, 18, 1) - 0) > 14 ||
+        std::abs(at(32, 18, 0) - 2) > 14) {
+        fb_win_scene_close(fx);
+        return -543;
+    }
+    fb_win_scene_set_time(fx, 0.35);
+    if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+        fb_win_scene_close(fx);
+        return -544;
+    }
+    if (std::abs(at(32, 18, 2) - 2) > 14 || std::abs(at(32, 18, 1) - 254) > 14 ||
+        std::abs(at(32, 18, 0) - 3) > 14) {
+        fb_win_scene_close(fx);
+        return -544;
+    }
+    if (std::abs(at(2, 2, 2) - 26) > 4 || std::abs(at(2, 2, 1) - 51) > 4 ||
+        std::abs(at(2, 2, 0) - 77) > 4) {
+        fb_win_scene_close(fx);
+        return -544;
+    }
+    fb_win_scene_close(fx);
+}
+
+/* M3.58: Workshop-style custom shader fixture. */
         {
             FbScene *fx = nullptr;
             const char *dir = "tests/fixtures/we-wshader1";
@@ -36702,7 +36787,52 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 fb_win_scene_close(cs);
             }
         }
-        /* M3.4d: MP4 video texture GPU (UpdateSubresource per decoded frame) vs CPU at 256x144. */
+        /* M3.63 embedded MP4 video texture GPU (clip.tex) vs CPU at 256x144. */
+        if (result == 0) {
+            const char *vdir = "tests/fixtures/we-mp4tex";
+            FbScene *vs = nullptr;
+            if (fb_win_scene_open((const uint8_t *)vdir, strlen(vdir), &vs, nullptr, 0) != 0 || !vs) {
+                result = -365;
+            } else {
+                if (fb_win_scene_gpu_prepare(vs, dev, ctx, nullptr, 0) != 0) {
+                    fb_win_scene_close(vs);
+                    result = -365;
+                } else {
+                    const double vtime[2] = {0.05, 0.35};
+                    for (int k = 0; k < 2 && result == 0; k++) {
+                        fb_win_scene_set_time(vs, vtime[k]);
+                        if (fb_win_scene_gpu_draw(vs, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                            result = -366;
+                            break;
+                        }
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE m7 = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &m7);
+                        if (FAILED(hr) || !m7.pData) {
+                            result = -366;
+                            break;
+                        }
+                        if (fb_win_scene_compose(vs, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                            result = -367;
+                        } else {
+                            size_t bad7 = 0;
+                            int md7 = 0;
+                            if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(m7.pData), m7.RowPitch, cpu.data(),
+                                                W, H, &bad7, &md7)) {
+                                fprintf(stderr, "fb_win_scene_gpu_selftest: we-mp4tex t=%.2f: %zu/%d pixels exceed tolerance (max diff %d)\n",
+                                        vtime[k], bad7, W * H, md7);
+                                result = -367;
+                            }
+                        }
+                        ctx->Unmap(staging, 0);
+                    }
+                }
+                fb_win_scene_gpu_release(vs);
+                fb_win_scene_close(vs);
+            }
+        }
+
+/* M3.4d: MP4 video texture GPU (UpdateSubresource per decoded frame) vs CPU at 256x144. */
         if (result == 0) {
             const char *vdir = "tests/fixtures/we-video";
             FbScene *vs = nullptr;

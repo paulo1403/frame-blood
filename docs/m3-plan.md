@@ -728,6 +728,7 @@ deferred (`docs/linux-status.md`).
   solidos sin tamano (4 grupos), 2 clips .mdl corruptos, y los 281 shaders de material no
   stock aproximados como imagen (por diseno).
 - **M3.62 non-spatial effects on puppet layers (0.124.0)**: blur (incl. bokeh/motionblur), shine, godrays, reflection, edgedetection, vhs colour pass and custom shaders now apply to puppet layers on CPU and GPU; puppet-effect diagnostic 8 -> 0. Fixture `tests/fixtures/we-puppetfx2`, CPU selftest -537..-540, GPU -361..-364.
+- **M3.63 embedded MP4 video textures (0.125.0)**: TEX-wrapped MP4 textures decode via Media Foundation and render as animated textures looping by scene time; corpus 309/309, 0 fail; `embedded MP4 texture is unsupported` 17 -> 0. Fixture `tests/fixtures/we-mp4tex`, CPU -541..-544, GPU -365..-368.
 - **Remaining (not yet implemented)**: stock WE shader/effect pipeline (user's WE `assets/`
   dir + stock genericimage2 and full WE dialect; frame-rust reaches ~94.8% of stock shaders -
   very large; current custom shader subset supports simple fragment post-effects only);

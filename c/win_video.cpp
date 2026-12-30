@@ -11,6 +11,7 @@
 #include <mferror.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <shlwapi.h>
 #include <objbase.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -371,6 +372,67 @@ int fb_video_open(FbVideo **out, const char *utf8_path, int volume) {
     v->stride = (int)stride;
     v->fps = fps;
     v->audio = fb_audio_open(utf8_path, volume);
+    *out = v;
+    return 0;
+}
+
+int fb_video_open_mem(FbVideo **out, const void *data, size_t size) {
+    if (!out || !data || size == 0) return -1;
+    *out = NULL;
+    if (fb_video_ensure_mf() != 0) return -2;
+    IStream *stream = SHCreateMemStream((const BYTE *)data, (UINT)size);
+    if (!stream) return -3;
+    IMFByteStream *bs = NULL;
+    HRESULT hr = MFCreateMFByteStreamOnStream(stream, &bs);
+    stream->Release();
+    if (FAILED(hr) || !bs) return -4;
+    IMFAttributes *attrs = NULL;
+    if (SUCCEEDED(MFCreateAttributes(&attrs, 1)) && attrs) {
+        attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+    }
+    IMFSourceReader *reader = NULL;
+    hr = MFCreateSourceReaderFromByteStream(bs, attrs, &reader);
+    bs->Release();
+    if (attrs) attrs->Release();
+    if (FAILED(hr) || !reader) {
+        fprintf(stderr, "frame-blood: MFCreateSourceReaderFromByteStream failed (0x%08lx)\n", (unsigned long)hr);
+        return -5;
+    }
+    reader->SetStreamSelection((DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
+    reader->SetStreamSelection((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
+    IMFMediaType *out_type = NULL;
+    hr = MFCreateMediaType(&out_type);
+    if (FAILED(hr) || !out_type) { reader->Release(); return -6; }
+    out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+    hr = reader->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, out_type);
+    out_type->Release();
+    if (FAILED(hr)) { reader->Release(); return -7; }
+    IMFMediaType *cur = NULL;
+    hr = reader->GetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur);
+    if (FAILED(hr) || !cur) { reader->Release(); return -8; }
+    UINT32 w = 0, h = 0;
+    MFGetAttributeSize(cur, MF_MT_FRAME_SIZE, &w, &h);
+    UINT32 us = 0;
+    LONG stride = 0;
+    if (SUCCEEDED(cur->GetUINT32(MF_MT_DEFAULT_STRIDE, &us))) stride = (LONG)(int32_t)us;
+    if (stride == 0) stride = (LONG)w * 4;
+    UINT32 fn = 0, fd = 0;
+    double fps = 30.0;
+    if (SUCCEEDED(MFGetAttributeRatio(cur, MF_MT_FRAME_RATE, &fn, &fd)) && fd) {
+        double f = (double)fn / (double)fd;
+        if (f >= 1.0 && f <= 240.0) fps = f;
+    }
+    cur->Release();
+    if (w == 0 || h == 0) { reader->Release(); return -9; }
+    FbVideo *v = (FbVideo *)calloc(1, sizeof(FbVideo));
+    if (!v) { reader->Release(); return -10; }
+    v->reader = reader;
+    v->width = (int)w;
+    v->height = (int)h;
+    v->stride = (int)stride;
+    v->fps = fps;
+    v->audio = NULL;
     *out = v;
     return 0;
 }

@@ -13,6 +13,9 @@ typedef struct FbVideo FbVideo;
  * `volume` is 0-100; 0 keeps the video muted and creates no audio client or audio decoder.
  */
 int fb_video_open(FbVideo **out, const char *utf8_path, int volume);
+/* Opens a video from an in-memory buffer (the buffer must remain valid for the
+ * lifetime of the returned FbVideo). No audio. */
+int fb_video_open_mem(FbVideo **out, const void *data, size_t size);
 int fb_video_width(FbVideo *v);
 int fb_video_height(FbVideo *v);
 double fb_video_fps(FbVideo *v);
