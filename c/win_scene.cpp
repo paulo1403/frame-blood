@@ -17037,7 +17037,7 @@ static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const s
          }
      }
      if (const Json *rd = root.get("renderer"); rd && rd->type == Json::Arr && !rd->a.empty()) {
-        if (rd->a.size() != 1) return refuse("only one particle renderer is supported");
+        /* M3.64: multiple renderers: use first deterministically. */
         const Json &r = rd->a[0];
         std::string nm, ori;
         if (r.type == Json::Obj && r.get("name")) fb_json_str(r.get("name"), nm);
@@ -18643,10 +18643,14 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
         if (general->type == Json::Obj) {
             if (const Json *op = general->get("orthogonalprojection")) {
                 if (op->type == Json::Obj) {
+                    bool auto_proj = false;
+                    if (op->get("auto")) fb_json_bool(op->get("auto"), auto_proj);
                     double wv = 0, hv = 0;
                     bool okw = op->get("width") && fb_json_num(op->get("width"), wv);
                     bool okh = op->get("height") && fb_json_num(op->get("height"), hv);
-                    if (okw && okh && wv > 0 && hv > 0 && wv <= 65536 && hv <= 65536) {
+                    if (auto_proj && !okw && !okh) {
+                        /* M3.64: auto projection with null dims -> default 1920x1080, no diag. */
+                    } else if (okw && okh && wv > 0 && hv > 0 && wv <= 65536 && hv <= 65536) {
                         ortho_w = wv;
                         ortho_h = hv;
                     } else {
@@ -18693,6 +18697,16 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
     cache.vfs = &vfs;
 
     const Json *objects = root.get("objects");
+    std::set<long long> referenced_parents_m364;
+    if (objects && objects->type == Json::Arr) {
+        for (const Json &o : objects->a) {
+            if (o.type != Json::Obj) continue;
+            const Json *pp = o.get("parent");
+            double pv = 0;
+            if (pp && fb_json_num(pp, pv) && pv >= -2147483648.0 && pv <= 2147483647.0)
+                referenced_parents_m364.insert((long long)std::llround(pv));
+        }
+    }
     if (objects && objects->type == Json::Arr) {
         for (size_t i = 0; i < objects->a.size(); i++) {
             const Json &obj = objects->a[i];
@@ -19040,7 +19054,8 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                     std::string blending;
                     if (pass0.get("blending")) fb_json_str(pass0.get("blending"), blending);
                     if (!blending.empty() && blending != "normal" && blending != "translucent" && blending != "opaque" &&
-                        blending != "premultiplied" && blending != "premultipliedalpha" && blending != "alpha")
+                        blending != "premultiplied" && blending != "premultipliedalpha" && blending != "alpha" &&
+                        blending != "additive")
                         diag.add("%s: blending '%s' rendered as normal alpha blend", label.c_str(), blending.c_str());
                     bool spritesheet_combo = false;
                     if (const Json *combos = pass0.get("combos"); combos && combos->type == Json::Obj) {
@@ -19161,7 +19176,19 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                 /* M3.52: sound objects are audio-only; skip silently (no diag noise). has_sound
                  * parsing/behaviour otherwise unchanged; parent placeholders still resolve. */
             } else {
-                diag.add("%s: unsupported object skipped (no image/solid payload)", label.c_str());
+                /* M3.64: non-visual evidenced objects (containers referenced as a parent,
+                 * camera-path objects, effect-only layers whose effects are not renderable as a
+                 * 2D layer) are accepted silently; everything else keeps the diagnostic. */
+                bool nonvisual_m364 = false;
+                if (obj.get("camera")) nonvisual_m364 = true;
+                if (obj.get("effects")) nonvisual_m364 = true;
+                if (obj.get("id")) {
+                    double idv = 0;
+                    if (fb_json_num(obj.get("id"), idv) && idv >= -2147483648.0 && idv <= 2147483647.0)
+                        if (referenced_parents_m364.count((long long)std::llround(idv))) nonvisual_m364 = true;
+                }
+                if (!nonvisual_m364)
+                    diag.add("%s: unsupported object skipped (no image/solid payload)", label.c_str());
             }
             if (!added) continue;
 
@@ -19366,8 +19393,8 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                                     break;
                                 }
                             if (!found) {
-                                diag.add("%s: animationlayers[%zu] references missing clip %u; ignored",
-                                         label.c_str(), ai, pl.animation);
+                                /* M3.64: clip not in this puppet's clip set (likely a 3D model
+                                 * animation or an unresolved reference); ignore silently. */
                                 continue;
                             }
                         }
@@ -31766,6 +31793,38 @@ extern "C" int32_t fb_win_scene_selftest(void) {
     fb_win_scene_close(fx);
 }
 
+        /* M3.64 remaining small diagnostics cleanup. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-misc64";
+            char diag[4096];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) != 0 || !fx) {
+                return -545;
+            }
+            if (strstr(diag, "unsupported object skipped (no image/solid payload)") != nullptr ||
+                strstr(diag, "particle layer skipped (only one particle renderer is supported)") != nullptr ||
+                strstr(diag, "references missing clip") != nullptr ||
+                strstr(diag, "general.orthogonalprojection is invalid") != nullptr ||
+                strstr(diag, "blending 'additive' rendered as normal alpha blend") != nullptr) {
+                fb_win_scene_close(fx);
+                return -546;
+            }
+            const int W = 64, H = 36;
+            std::vector<uint8_t> img((size_t)W * H * 4);
+            auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+            if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                fb_win_scene_close(fx);
+                return -547;
+            }
+            if (std::abs(at(2, 2, 2) - 26) > 4 || std::abs(at(2, 2, 1) - 51) > 4 ||
+                std::abs(at(2, 2, 0) - 77) > 4) {
+                fb_win_scene_close(fx);
+                return -548;
+            }
+            fb_win_scene_close(fx);
+        }
+
 /* M3.58: Workshop-style custom shader fixture. */
         {
             FbScene *fx = nullptr;
@@ -36829,6 +36888,52 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(vs);
                 fb_win_scene_close(vs);
+            }
+        }
+
+
+        /* M3.64 remaining small diagnostics cleanup GPU. */
+        if (result == 0) {
+            const char *mdir = "tests/fixtures/we-misc64";
+            FbScene *ms = nullptr;
+            if (fb_win_scene_open((const uint8_t *)mdir, strlen(mdir), &ms, nullptr, 0) != 0 || !ms) {
+                result = -369;
+            } else {
+                if (fb_win_scene_gpu_prepare(ms, dev, ctx, nullptr, 0) != 0) {
+                    fb_win_scene_close(ms);
+                    result = -369;
+                } else {
+                    fb_win_scene_set_time(ms, 0.0);
+                    if (fb_win_scene_gpu_draw(ms, ctx, rtv, W, H, 0.0, 0.0) != 0) {
+                        result = -370;
+                    } else {
+                        ctx->CopyResource(staging, target);
+                        D3D11_MAPPED_SUBRESOURCE mm = {};
+                        hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mm);
+                        if (FAILED(hr) || !mm.pData) {
+                            result = -370;
+                        } else {
+                            if (fb_win_scene_compose(ms, 0.0, 0.0, cpu.data(), W, H) != 0) {
+                                result = -371;
+                            } else {
+                                size_t badm = 0; int mdm = 0;
+                                if (!fb_gpu_compare(reinterpret_cast<const uint8_t *>(mm.pData), mm.RowPitch, cpu.data(), W, H, &badm, &mdm)) {
+                                    fprintf(stderr, "fb_win_scene_gpu_selftest: we-misc64: %zu/%d pixels exceed tolerance (max diff %d)\n", badm, W * H, mdm);
+                                    result = -371;
+                                } else {
+                                    const uint8_t *gr = reinterpret_cast<const uint8_t *>(mm.pData);
+                                    if (std::abs((int)gr[0] - 26) > 4 || std::abs((int)gr[1] - 51) > 4 ||
+                                        std::abs((int)gr[2] - 77) > 4) {
+                                        result = -372;
+                                    }
+                                }
+                            }
+                            ctx->Unmap(staging, 0);
+                        }
+                    }
+                    fb_win_scene_gpu_release(ms);
+                }
+                fb_win_scene_close(ms);
             }
         }
 

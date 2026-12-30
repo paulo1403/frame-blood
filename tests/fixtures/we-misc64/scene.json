@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "auto": true, "width": null, "height": null }
+  },
+  "objects": [
+    { "id": 10, "name": "container", "origin": "0 0 0", "visible": true },
+    { "id": 11, "name": "child", "parent": 10, "image": "models/box.json", "origin": "0 0 0", "size": "4 4", "color": "1 0 0", "alpha": 1.0, "visible": true }
+  ]
+}
