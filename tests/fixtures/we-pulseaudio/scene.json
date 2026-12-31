@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "general": {
+    "clearenabled": true,
+    "clearcolor": "0.1 0.2 0.3",
+    "orthogonalprojection": { "width": 64, "height": 36 }
+  },
+  "objects": [
+    { "id": 1, "name": "pulsed", "solid": true, "origin": "32 18 0", "size": "8 8", "color": "0.784314 0.313725 0.156863", "alpha": 1.0, "visible": true,
+      "effects": [
+        { "file": "effects/pulse/effect.json", "passes": [ { "combos": {
+            "AUDIOPROCESSING": 0, "PULSECOLOR": 1, "PULSEALPHA": 0, "BLENDMODE": 9
+          }, "constantshadervalues": {
+            "ui_editor_properties_pulse_amount": 1, "ui_editor_properties_pulse_speed": 1,
+            "ui_editor_properties_pulse_phase": 3.14159265, "ui_editor_properties_power": 1,
+            "ui_editor_properties_pulse_bounds": "0 1",
+            "ui_editor_properties_tint_low": "0.5 1 1", "ui_editor_properties_tint_high": "1 1 1",
+            "ui_editor_properties_noise_amount": 0
+          }, "textures": [null, "util/noise", "materials/mask_left.tex"] } ] },
+        { "file": "effects/pulse/effect.json", "passes": [ { "combos": {
+            "AUDIOPROCESSING": 3, "PULSECOLOR": 1, "PULSEALPHA": 0, "BLENDMODE": 9
+          }, "constantshadervalues": {
+            "ui_editor_properties_audio_amount": 1, "ui_editor_properties_audio_bounds": "0 0.25",
+            "ui_editor_properties_audio_exponent": 1.5,
+            "ui_editor_properties_frequency_min": 0, "ui_editor_properties_frequency_max": 5,
+            "ui_editor_properties_pulse_amount": 1, "ui_editor_properties_power": 2,
+            "ui_editor_properties_noise_amount": 0.3, "ui_editor_properties_noise_speed": 0.5,
+            "ui_editor_properties_tint_low": "1 1 1", "ui_editor_properties_tint_high": "0.1 0.1 1"
+          }, "textures": [null, "util/noise", "materials/mask_right.tex"] } ] }
+      ] }
+  ]
+}

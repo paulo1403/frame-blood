@@ -944,7 +944,7 @@ fn sidebar_view(s: Model, mut v: ui.View<Msg>) {
         if !s.engine_present {
             hero.chip(mut v, "eng", "Engine not found", t, hero.Chip { color: .Warning })
         }
-        hero.description(mut v, "ver", "v0.137.0", t)
+        hero.description(mut v, "ver", "v0.138.0", t)
     }
 }
 
@@ -1469,7 +1469,7 @@ fn settings_view(s: Model, mut v: ui.View<Msg>) {
         v.row("badges", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             hero.chip(mut v, "ui", "BloodHeroUI 0.1.4", t, hero.Chip { color: .Accent, icon: .Some(.Sparkles) })
             hero.chip(mut v, "engine", "Blood 0.0.23", t, hero.Chip { icon: .Some(.Layers) })
-            hero.chip(mut v, "ver", "v0.137.0", t, hero.Chip {})
+            hero.chip(mut v, "ver", "v0.138.0", t, hero.Chip {})
         }
     }
 }

@@ -1,0 +1,1 @@
+{ "name": "pulse", "passes": [ { "material": "materials/effects/pulse.json" } ] }

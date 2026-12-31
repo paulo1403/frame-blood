@@ -2869,20 +2869,31 @@ struct BlendTexRef {
     long long composite_id = 0;
     bool composite = false;
 };
+/* M3.76 stock pulse chain: each stock pulse pass transforms the previous pass output
+ * (albedo = ApplyBlending(rgb*tint_low, rgb*tint_high, k); optional PULSEALPHA; then
+ * albedo = mix(previous_sample, albedo, mask)). Up to kMaxPulseStages per layer in list order. */
+constexpr int kMaxPulseStages = 8;
+struct PulseStage {
+    bool on = false;
+    bool color = true;
+    bool alpha = false;
+    bool mask_on = false;
+    int blend_mode = 9; /* WE BLENDMODE combo; 9 = add (stock default) */
+    double k = 0.0;     /* evaluated per-frame pulse factor */
+    double low[3] = {1.0, 1.0, 1.0};
+    double high[3] = {1.0, 1.0, 1.0};
+    const Texture *mask = nullptr;
+    double mask_sx = 1.0, mask_sy = 1.0; /* mask UV scale (see fb_layer_look M3.76 note) */
+};
 struct ColorPost {
     double vibrance = 0.0; /* M3.2u: selective saturation boost (-1..4) */
     double posterize = 0.0; /* M3.2v: quantize levels 2..16 (0 = off) */
     bool threshold_on = false; /* M3.2v: hard luma threshold */
     bool bright_pass = false; /* M3.2y bloom bright-pass: zero pixels with luma < threshold */
     double threshold = 0.5;
-    /* M3.9 pulse: per-frame factor k = pow(smoothstep(bounds, sin(t*speed+phase-pi/2)*.5+.5)*amount, power) */
-    bool pulse_on = false;
-    bool pulse_color = true;
-    bool pulse_alpha = false;
-    int pulse_blend_mode = 9; /* WE BLENDMODE combo; 9 = add (stock default) */
-    double pulse_k = 0.0;
-    double pulse_low[3] = {1.0, 1.0, 1.0};
-    double pulse_high[3] = {1.0, 1.0, 1.0};
+    /* M3.76 stock pulse chain (up to kMaxPulseStages stages; extra pulse effects ignored). */
+    int pulse_count = 0;
+    PulseStage pulse[kMaxPulseStages];
     /* M3.10 stock waterwaves (single wave) */
     bool ww_on = false;
     double ww_dirx = 0.0, ww_diry = 1.0;
@@ -3310,12 +3321,19 @@ struct LayerEffect {
     int rays_blend = 9;  /* combine BLENDMODE (0 = rays only) */
     bool rays_copybg = false;
     std::shared_ptr<Texture> rays_mask, rays_noise_tex;
-    /* M3.9 pulse (stock pulse.frag approximation; noise texture term ignored in v1) */
+    /* M3.9 pulse (stock pulse.frag; M3.76 adds AUDIOPROCESSING, mask, chained stages, noise) */
     double pulse_amount = 1.0, pulse_speed = 3.0, pulse_phase = 0.0, pulse_power = 1.0;
     double pulse_bounds[2] = {0.0, 1.0};
     double pulse_low[3] = {1.0, 1.0, 1.0}, pulse_high[3] = {1.0, 1.0, 1.0};
     bool pulse_color = true, pulse_alpha = false;
     int pulse_blend_mode = 9;
+    int pulse_audio = 0; /* AUDIOPROCESSING combo: 0 = time sin, 1/2/3 = left/right/both audio */
+    double pulse_audio_amount = 1.0, pulse_audio_exp = 1.0;
+    double pulse_audio_bounds[2] = {0.5, 1.0};
+    int pulse_fmin = 0, pulse_fmax = 1;
+    double pulse_noise_amount = 0.0, pulse_noise_speed = 0.5;
+    bool pulse_mask_on = false;
+    std::shared_ptr<Texture> pulse_mask, pulse_noise_tex;
     /* M3.4a/c clean-room custom post-effect shader chain (GLSL subset translated to HLSL + CPU eval) */
     std::vector<std::shared_ptr<ShaderFx>> shader_passes;
     /* M3.2b timelines on effect parameters (c0..) sampled at the scene clock */
@@ -14179,7 +14197,56 @@ static void fb_parse_layer_effects(const Json *fx, const Vfs &vfs, TexCache &tex
             le.pulse_alpha = combo_num("PULSEALPHA", 0.0) != 0.0;
             le.pulse_color = combo_num("PULSECOLOR", 1.0) != 0.0;
             le.pulse_blend_mode = (int)std::llround(combo_num("BLENDMODE", 9.0));
-            /* noiseamount/noisespeed (stock noise texture term) ignored in v1. */
+            /* M3.76 stock pulse.vert/frag: audio-response branch, time-branch noise term and
+             * opacity mask (textures[2], combo MASK auto-detected from texture presence). */
+            le.pulse_audio = (int)std::clamp(std::llround(combo_num("AUDIOPROCESSING", 0.0)), 0LL, 3LL);
+            le.pulse_audio_amount = std::clamp(pnum("ui_editor_properties_audio_amount", "audioamount", 1.0), 0.0, 4.0);
+            double aexp = pnum("ui_editor_properties_audio_exponent", "audioexponent", std::nan(""));
+            if (!std::isfinite(aexp)) aexp = pnum("ui_editor_properties_audio_power", "audio_power", 1.0);
+            le.pulse_audio_exp = std::clamp(std::isfinite(aexp) ? aexp : 1.0, 0.0, 8.0);
+            double abnd[2] = {0.5, 1.0};
+            pvec("ui_editor_properties_audio_bounds", "audiobounds", abnd, 2);
+            le.pulse_audio_bounds[0] = std::isfinite(abnd[0]) ? abnd[0] : 0.5;
+            le.pulse_audio_bounds[1] = std::isfinite(abnd[1]) ? abnd[1] : 1.0;
+            le.pulse_fmin = (int)std::clamp(std::llround(pnum("ui_editor_properties_frequency_min", "frequencymin", 0.0)),
+                                            0LL, 15LL);
+            le.pulse_fmax = (int)std::clamp(std::llround(pnum("ui_editor_properties_frequency_max", "frequencymax", 1.0)),
+                                            0LL, 15LL);
+            le.pulse_noise_amount = std::clamp(pnum("ui_editor_properties_noise_amount", "noiseamount", 0.0), 0.0, 8.0);
+            le.pulse_noise_speed = std::clamp(pnum("ui_editor_properties_noise_speed", "noisespeed", 0.5), 0.0, 4.0);
+            auto picktex = [&](const Json *ps, int idx, std::string &out) {
+                if (!ps || ps->type != Json::Arr) return false;
+                for (int pi = (int)ps->a.size() - 1; pi >= 0; pi--) {
+                    const Json &p = ps->a[(size_t)pi];
+                    if (p.type != Json::Obj) continue;
+                    const Json *ts = p.get("textures");
+                    if (!ts || ts->type != Json::Arr || (int)ts->a.size() <= idx) continue;
+                    std::string ref;
+                    if (fb_json_str(&ts->a[(size_t)idx], ref) && !ref.empty()) {
+                        out = ref;
+                        return true;
+                    }
+                }
+                return false;
+            };
+            std::string maskref, noiseref;
+            const bool has_maskref = picktex(inst_passes, 2, maskref) || picktex(def_passes, 2, maskref);
+            if (has_maskref && maskref != "util/white" && combo_num("MASK", 1.0) != 0.0) {
+                std::string terr;
+                auto mtex = fb_load_texture(texcache, maskref, file, terr);
+                if (mtex && mtex->valid_image(0)) {
+                    le.pulse_mask = mtex;
+                    le.pulse_mask_on = true;
+                }
+            }
+            if (le.pulse_noise_amount > 0.0) {
+                if (!picktex(inst_passes, 1, noiseref) && !picktex(def_passes, 1, noiseref)) noiseref = "util/noise";
+                if (!noiseref.empty()) {
+                    std::string nerr;
+                    auto ntex = fb_load_texture(texcache, noiseref, file, nerr);
+                    if (ntex && ntex->valid_image(0)) le.pulse_noise_tex = ntex;
+                }
+            }
             break;
         }
         case EffectKind::WaterWaves: {
@@ -19782,7 +19849,10 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
             if (ef.kind == EffectKind::CustomShader && !ef.shader_passes.empty() && ef.shader_passes[0] &&
                 ef.shader_passes[0]->valid)
                 has_blur = true;
-            if (ef.kind == EffectKind::Pulse && ef.pulse_amount > 1e-9 && ef.pulse_speed > 1e-9)
+            if (ef.kind == EffectKind::Pulse &&
+                ((ef.pulse_audio != 0 && ef.pulse_audio_amount > 1e-9) ||
+                 (ef.pulse_amount > 1e-9 && ef.pulse_speed > 1e-9) ||
+                 (ef.pulse_noise_amount > 1e-9 && ef.pulse_noise_speed > 1e-9)))
                 fx_playing = true;
             if (ef.kind == EffectKind::WaterWaves && ef.ww_strength > 1e-9 && ef.ww_speed > 1e-9) fx_playing = true;
             if (ef.kind == EffectKind::Shake && ef.shake_strength > 1e-9 && ef.shake_mask &&
@@ -20985,7 +21055,21 @@ static void fb_blend_straight_cpu(const LayerEffect &ef, const std::map<long lon
         ab = std::clamp(out[2], 0.0, 1.0);
     }
 }
-static inline void fb_xf_apply_d(double &r, double &g, double &b, const ColorXf &xf, const ColorPost &post,
+/* M3.76 stock pulse opacity mask: raw .r sample at mask UV (wrap-linear like smp15).
+ * Stock pulse.vert scales mask UV by g_Texture2Resolution.z/.x = mapped_w/physical_w to skip
+ * power-of-two padding; our loader crops textures to the mapped region, so the equivalent
+ * mapping is plain layer UV (mask stretched 0..1 over the layer; mask_sx/sy stay 1.0). */
+static inline double fb_pulse_mask_sample(const PulseStage &ps, double u, double v) {
+    const Texture *t = ps.mask;
+    if (!t) return 1.0;
+    const int mw = t->image_w(0), mh = t->image_h(0);
+    const uint8_t *mrgba = t->image_rgba(0);
+    if (!mrgba || mw <= 0 || mh <= 0) return 1.0;
+    double mr = 0.0, mg = 0.0, mb = 0.0, ma = 0.0;
+    fb_texel_raw(mrgba, mw, mh, t->nearest, true, u * ps.mask_sx, v * ps.mask_sy, mr, mg, mb, ma);
+    return std::clamp(mr, 0.0, 1.0);
+}
+static inline void fb_xf_apply_d(double &r, double &g, double &b, double &a, const ColorXf &xf, const ColorPost &post,
                                  double u = -1.0, double v = -1.0) {
     double rr = r, gg = g, bb = b;
     if (!xf.identity) {
@@ -21006,23 +21090,37 @@ static inline void fb_xf_apply_d(double &r, double &g, double &b, const ColorXf 
     rr = std::clamp(rr, 0.0, 1.0);
     gg = std::clamp(gg, 0.0, 1.0);
     bb = std::clamp(bb, 0.0, 1.0);
-    if (post.pulse_on && post.pulse_color) {
-        /* M3.9 stock pulse color: ApplyBlending(mode, rgb*tintlow, rgb*tinthigh, k). */
-        const double kk = std::clamp(post.pulse_k, 0.0, 1.0);
-        auto blend1 = [&](double base, double low, double high) {
-            const double A = base * low, B = base * high;
-            switch (post.pulse_blend_mode) {
-            case 5: return std::min(A, B);
-            case 10: return std::max(A, B);
-            case 2: return A + (A * B - A) * kk;
-            case 7: return A + ((1.0 - (1.0 - A) * (1.0 - B)) - A) * kk;
-            case 9: return A + ((A + B) - A) * kk;
-            default: return A + (B - A) * kk;
-            }
-        };
-        rr = std::clamp(blend1(rr, post.pulse_low[0], post.pulse_high[0]), 0.0, 1.0);
-        gg = std::clamp(blend1(gg, post.pulse_low[1], post.pulse_high[1]), 0.0, 1.0);
-        bb = std::clamp(blend1(bb, post.pulse_low[2], post.pulse_high[2]), 0.0, 1.0);
+    /* M3.76 chained stock pulse stages: each pass blends its color/alpha over the previous pass
+     * output and mixes the result back with the unmasked sample by the opacity mask. */
+    for (int pi = 0; pi < post.pulse_count && pi < kMaxPulseStages; pi++) {
+        const PulseStage &ps = post.pulse[pi];
+        if (!ps.on) continue;
+        const double kk = std::clamp(ps.k, 0.0, 1.0);
+        const double sr0 = rr, sg0 = gg, sb0 = bb, sa0 = a;
+        double dr = rr, dg = gg, db = bb, da = a;
+        if (ps.color) {
+            auto blend1 = [&](double base, double low, double high) {
+                const double A = base * low, B = base * high;
+                switch (ps.blend_mode) {
+                case 5: return std::min(A, B);
+                case 10: return std::max(A, B);
+                case 2: return A + (A * B - A) * kk;
+                case 7: return A + ((1.0 - (1.0 - A) * (1.0 - B)) - A) * kk;
+                case 9: return A + ((A + B) - A) * kk;
+                default: return A + (B - A) * kk;
+                }
+            };
+            dr = std::clamp(blend1(rr, ps.low[0], ps.high[0]), 0.0, 1.0);
+            dg = std::clamp(blend1(gg, ps.low[1], ps.high[1]), 0.0, 1.0);
+            db = std::clamp(blend1(bb, ps.low[2], ps.high[2]), 0.0, 1.0);
+        }
+        if (ps.alpha) da = std::clamp(a * kk, 0.0, 1.0);
+        double pm = 1.0;
+        if (ps.mask_on && ps.mask && u >= 0.0 && v >= 0.0) pm = fb_pulse_mask_sample(ps, u, v);
+        rr = sr0 + (dr - sr0) * pm;
+        gg = sg0 + (dg - sg0) * pm;
+        bb = sb0 + (db - sb0) * pm;
+        a = sa0 + (da - sa0) * pm;
     }
     if (post.grain_on && post.grain_noise && u >= 0.0 && v >= 0.0) {
         /* M3.12 stock filmgrain: two scrolling noise samples (second swizzled .gbr), optional
@@ -21114,14 +21212,15 @@ static inline void fb_xf_premul(const ColorXf &xf, const ColorPost &post, double
     const bool fire_run = post.fire_on && u >= 0.0 && v >= 0.0;
     const bool wc_run = post.wc_on && u >= 0.0 && v >= 0.0;
     if ((xf.identity && post.vibrance == 0.0 && post.posterize < 2.0 && !post.threshold_on && !post.bright_pass &&
-         !post.pulse_on && !(post.grain_on && u >= 0.0) && !post.ckey_on && !cloud_run && !nitro_run && !fire_run &&
-         !wc_run) ||
+         post.pulse_count == 0 && !(post.grain_on && u >= 0.0) && !post.ckey_on && !cloud_run && !nitro_run &&
+         !fire_run && !wc_run) ||
         (!(a > 1e-9) && !(cloud_run && post.cloud_writealpha) && !(nitro_run && post.nitro_writealpha)))
         return;
     const double a0 = a;
     double sr = a0 > 1e-9 ? r / a0 : 0.0, sg = a0 > 1e-9 ? g / a0 : 0.0, sb = a0 > 1e-9 ? b / a0 : 0.0;
-    fb_xf_apply_d(sr, sg, sb, xf, post, u, v);
-    if (post.pulse_on && post.pulse_alpha) a = std::clamp(a0 * post.pulse_k, 0.0, 1.0);
+    double ac = a0;
+    fb_xf_apply_d(sr, sg, sb, ac, xf, post, u, v);
+    a = ac;
     if (cloud_run && post.cloud_writealpha) a = fb_cloud_apply(post, u, v, nullptr);
     /* M3.28 nitro WRITEALPHA: stock sets albedo.a = blend (straight output); here a becomes blend so
      * the re-premultiply below yields (rgb_out * blend, blend), matching the GPU PS o.a = nblend
@@ -21536,21 +21635,72 @@ static void fb_layer_look(const FbScene &sc, const Layer &L, double t, LayerLook
             break;
         }
         case EffectKind::Pulse: {
-            /* M3.9: k = pow(smoothstep(bounds, sin(t*speed + phase - pi/2)*.5+.5) * amount, power). */
-            const double s01 = std::sin(t * ef.pulse_speed + (ef.pulse_phase - 1.57079632679)) * 0.5 + 0.5;
-            double lo = ef.pulse_bounds[0], hi = ef.pulse_bounds[1];
-            if (!(hi > lo)) hi = lo + 1e-4;
-            const double x = std::clamp((s01 - lo) / (hi - lo), 0.0, 1.0);
-            const double sm = x * x * (3.0 - 2.0 * x);
-            lk.post.pulse_on = true;
-            lk.post.pulse_color = ef.pulse_color;
-            lk.post.pulse_alpha = ef.pulse_alpha;
-            lk.post.pulse_blend_mode = ef.pulse_blend_mode;
-            lk.post.pulse_k = std::pow(std::max(sm * ef.pulse_amount, 0.0), std::max(ef.pulse_power, 0.0));
+            /* M3.76 stock pulse.frag: chained stages; AUDIOPROCESSING != 0 evaluates the audio
+             * response (smoothstep bounds, saturate(pow(., exponent)) * amount), else the time
+             * sin + texture noise term then pow(., power). */
+            if (lk.post.pulse_count >= kMaxPulseStages) break; /* ponytail: cap 8 stages per layer */
+            PulseStage &ps = lk.post.pulse[lk.post.pulse_count];
+            ps = PulseStage{};
+            ps.on = true;
+            ps.color = ef.pulse_color;
+            ps.alpha = ef.pulse_alpha;
+            ps.blend_mode = ef.pulse_blend_mode;
             for (int k = 0; k < 3; k++) {
-                lk.post.pulse_low[k] = ef.pulse_low[k];
-                lk.post.pulse_high[k] = ef.pulse_high[k];
+                ps.low[k] = ef.pulse_low[k];
+                ps.high[k] = ef.pulse_high[k];
             }
+            double pk = 0.0;
+            if (ef.pulse_audio != 0) {
+                /* Approximated from the 4-band engine audio (bass/mid/treble/level) mapped over
+                 * the 16 stock spectrum bins; left/right use the same mono bands. */
+                const auto &ab = fb_audio_view(sc);
+                const int fmin = std::min(ef.pulse_fmin, ef.pulse_fmax);
+                const int fmax = std::max(ef.pulse_fmin, ef.pulse_fmax);
+                double resp = 0.0;
+                for (int a = fmin; a <= fmax; a++) {
+                    const double f = (double)a / 15.0;
+                    resp += f < 0.34 ? ab[0] : f < 0.67 ? ab[1] : ab[2];
+                }
+                resp /= (double)(fmax - fmin + 1);
+                const double e0 = ef.pulse_audio_bounds[0], e1 = ef.pulse_audio_bounds[1];
+                double sm = 0.0;
+                if (e1 > e0) {
+                    const double x = std::clamp((resp - e0) / (e1 - e0), 0.0, 1.0);
+                    sm = x * x * (3.0 - 2.0 * x);
+                } else {
+                    sm = resp >= e0 ? 1.0 : 0.0;
+                }
+                pk = std::clamp(std::pow(sm, std::max(ef.pulse_audio_exp, 0.0)), 0.0, 1.0) * ef.pulse_audio_amount;
+            } else {
+                const double s01 = std::sin(t * ef.pulse_speed + (ef.pulse_phase - 1.57079632679)) * 0.5 + 0.5;
+                double lo = ef.pulse_bounds[0], hi = ef.pulse_bounds[1];
+                if (!(hi > lo)) hi = lo + 1e-4;
+                const double x = std::clamp((s01 - lo) / (hi - lo), 0.0, 1.0);
+                const double sm = x * x * (3.0 - 2.0 * x);
+                double p = sm * ef.pulse_amount;
+                if (ef.pulse_noise_amount > 0.0 && ef.pulse_noise_tex) {
+                    const Texture *nt = ef.pulse_noise_tex.get();
+                    const int nw = nt->image_w(0), nh = nt->image_h(0);
+                    const uint8_t *nrgba = nt->image_rgba(0);
+                    if (nrgba && nw > 0 && nh > 0) {
+                        double nr = 0.0, ng = 0.0, nb = 0.0, na = 0.0;
+                        fb_texel_raw(nrgba, nw, nh, nt->nearest, true, t * 0.08333333 * ef.pulse_noise_speed,
+                                     t * 0.02777777 * ef.pulse_noise_speed, nr, ng, nb, na);
+                        p += nr * ef.pulse_noise_amount;
+                    }
+                }
+                pk = std::pow(std::max(p, 0.0), std::max(ef.pulse_power, 0.0));
+            }
+            ps.k = pk;
+            if (ef.pulse_mask_on && ef.pulse_mask && ef.pulse_mask->valid_image(0)) {
+                ps.mask_on = true;
+                ps.mask = ef.pulse_mask.get();
+                /* Stock mask UV = layer uv * mapped/physical; our textures are cropped to the
+                 * mapped region at decode so plain layer UV already samples the full mask. */
+                ps.mask_sx = 1.0;
+                ps.mask_sy = 1.0;
+            }
+            lk.post.pulse_count++;
             break;
         }
         case EffectKind::DirectionalBlur: {
@@ -32258,6 +32408,73 @@ extern "C" int32_t fb_win_scene_selftest(void) {
             fb_win_scene_close(fx);
         }
 
+        /* M3.76 stock pulse chain: audio response + opacity masks + two chained stages. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-pulseaudio";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) != 0 || !fx) {
+                return -557;
+            }
+            if (strstr(diag, "unsupported") != nullptr || strstr(diag, "ignored") != nullptr ||
+                strstr(diag, "missing") != nullptr) {
+                fb_win_scene_close(fx);
+                return -557;
+            }
+            const int W = 64, H = 36;
+            std::vector<uint8_t> img((size_t)W * H * 4);
+            auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+            auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                       std::abs(at(x, y, 0) - B) <= tol;
+            };
+            fb_win_scene_set_time(fx, 0.0);
+            if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                fb_win_scene_close(fx);
+                return -557;
+            }
+            /* silence t=0: stage1 (add, mask left=1) -> (255,160,80) at left; right stays base. */
+            if (!near3(30, 18, 255, 160, 80, 7) || !near3(34, 18, 200, 80, 40, 7) ||
+                !near3(2, 2, 26, 51, 77, 4)) {
+                fb_win_scene_close(fx);
+                return -558;
+            }
+            /* feed 100 Hz tone (bass band high) -> stage2 audio k>0 tints right half only. */
+            std::vector<float> pcm(4096);
+            for (int f = 0; f < 4096; f++)
+                pcm[(size_t)f] = (float)(0.5 * std::sin(2.0 * 3.14159265358979323846 * 100.0 * (double)f / 48000.0));
+            if (fb_win_scene_audio_feed(fx, pcm.data(), 4096, 1, 48000) != 0) {
+                fb_win_scene_close(fx);
+                return -559;
+            }
+            double bands[4] = {0.0, 0.0, 0.0, 0.0};
+            fb_win_scene_audio_get(fx, bands);
+            const double resp = std::clamp(bands[0], 0.0, 1.0); /* bins 0..5 all map to bass */
+            double sm = 0.0;
+            {
+                const double x = std::clamp((resp - 0.0) / 0.25, 0.0, 1.0);
+                sm = x * x * (3.0 - 2.0 * x);
+            }
+            const double k2 = std::clamp(std::pow(sm, 1.5), 0.0, 1.0);
+            if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                fb_win_scene_close(fx);
+                return -559;
+            }
+            /* independent oracle: right pixel = clamp(base*(1 + (0.1,0.1,1)*k2)). */
+            const double base[3] = {0.784314, 0.313725, 0.156863};
+            const double high[3] = {0.1, 0.1, 1.0};
+            auto er = [&](int ch) {
+                return (int)std::lround(std::clamp(base[ch] * (1.0 + high[ch] * k2), 0.0, 1.0) * 255.0);
+            };
+            if (k2 < 0.3 || !near3(34, 18, er(0), er(1), er(2), 5) || !near3(30, 18, 255, 160, 80, 7) ||
+                !near3(2, 2, 26, 51, 77, 4)) {
+                fb_win_scene_close(fx);
+                return -560;
+            }
+            fb_win_scene_close(fx);
+        }
+
         return 0;
     }
     return 0;
@@ -32276,6 +32493,7 @@ constexpr int kMaxBlendStages = 4;
 constexpr int kBlendTexBase = 33;
 constexpr int kBlendTexPerStage = 7;
 constexpr int kBlendTexCount = kMaxBlendStages * kBlendTexPerStage;
+constexpr int kPulseTexBase = 61; /* M3.76 pulse mask chain textures t61..t68 (shared smp15) */
 struct FbGpu {
     ID3D11Device *device = nullptr;
     ID3D11DeviceContext *context = nullptr;
@@ -32357,7 +32575,7 @@ const char kFbGpuVS[] =
     "VSOut main(VSIn i) { VSOut o; o.pos = float4(i.pos, 0.0, 1.0); o.uv = i.uv; o.col = i.col; return o; }\n";
 
 const char kFbGpuPS[] =
-    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 prow0; float4 prow1; float4 prow2; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; float4 rrow0; float4 rrow1; float4 rrow2; float4 wflow0; float4 wflow1; float4 wflow2; float4 spin0; float4 spin1; float4 spin2; float4 crow0; float4 crow1; float4 crow2; float4 crow3; float4 crow4; float4 crow5; float4 crow6; float4 crow7; float4 crow8; float4 crow9; float4 vhs0; float4 vhs1; float4 vhs2; float4 vhs3; float4 irow0; float4 irow1; float4 pxrow0; float4 pxrow1; float4 pxrow2; float4 ckrow0; float4 ckrow1; float4 ckrow2; float4 fsrow0; float4 fsrow1; float4 rfrow0; float4 rfrow1; float4 rfrow2; float4 rfrow3; float4 rfrow4; float4 nrow0; float4 nrow1; float4 nrow2; float4 nrow3; float4 nrow4; float4 nrow5; float4 frrow0; float4 frrow1; float4 frrow2; float4 frrow3; float4 frrow4; float4 dpr0; float4 dpr1; float4 dpr2; float4 erow0; float4 erow1; float4 erow2; float4 erow3; float4 swrow0; float4 swrow1; float4 swrow2; float4 swrow3; float4 wcrow0; float4 wcrow1; float4 wcrow2; float4 wcrow3; float4 wcrow4; float4 wcp0; float4 wcp1; float4 wcp2; float4 twrow0; float4 twrow1; float4 twrow2; float4 twrow3; float4 tfrow0; float4 tfrow1; float4 xrrow0; float4 xrrow1; float4 xrrow2;__FB_BLEND_ROWS__ };\n"
+    "cbuffer ColorParams : register(b1) { float4 row0; float4 row1; float4 row2; float4 cpad; float4 wrow0; float4 wrow1; float4 srow0; float4 grow0; float4 grow1; float4 frow0; float4 frow1; float4 frow2; float4 rrow0; float4 rrow1; float4 rrow2; float4 wflow0; float4 wflow1; float4 wflow2; float4 spin0; float4 spin1; float4 spin2; float4 crow0; float4 crow1; float4 crow2; float4 crow3; float4 crow4; float4 crow5; float4 crow6; float4 crow7; float4 crow8; float4 crow9; float4 vhs0; float4 vhs1; float4 vhs2; float4 vhs3; float4 irow0; float4 irow1; float4 pxrow0; float4 pxrow1; float4 pxrow2; float4 ckrow0; float4 ckrow1; float4 ckrow2; float4 fsrow0; float4 fsrow1; float4 rfrow0; float4 rfrow1; float4 rfrow2; float4 rfrow3; float4 rfrow4; float4 nrow0; float4 nrow1; float4 nrow2; float4 nrow3; float4 nrow4; float4 nrow5; float4 frrow0; float4 frrow1; float4 frrow2; float4 frrow3; float4 frrow4; float4 dpr0; float4 dpr1; float4 dpr2; float4 erow0; float4 erow1; float4 erow2; float4 erow3; float4 swrow0; float4 swrow1; float4 swrow2; float4 swrow3; float4 wcrow0; float4 wcrow1; float4 wcrow2; float4 wcrow3; float4 wcrow4; float4 wcp0; float4 wcp1; float4 wcp2; float4 twrow0; float4 twrow1; float4 twrow2; float4 twrow3; float4 tfrow0; float4 tfrow1; float4 xrrow0; float4 xrrow1; float4 xrrow2;__FB_BLEND_ROWS__ float4 prs[24]; };\n"
     "Texture2D tex0 : register(t0);\n"
     "Texture2D tex1 : register(t1);\n"
     "Texture2D tex2 : register(t2);\n"
@@ -32392,6 +32610,14 @@ const char kFbGpuPS[] =
     "Texture2D tex31 : register(t31);\n"
     "Texture2D tex32 : register(t32);\n"
     "__FB_BLEND_TEX__"
+    "Texture2D tex61 : register(t61);\n"
+    "Texture2D tex62 : register(t62);\n"
+    "Texture2D tex63 : register(t63);\n"
+    "Texture2D tex64 : register(t64);\n"
+    "Texture2D tex65 : register(t65);\n"
+    "Texture2D tex66 : register(t66);\n"
+    "Texture2D tex67 : register(t67);\n"
+    "Texture2D tex68 : register(t68);\n"
     "SamplerState smp0 : register(s0);\n"
     "SamplerState smp1 : register(s1);\n"
     "SamplerState smp2 : register(s2);\n"
@@ -32475,6 +32701,17 @@ const char kFbGpuPS[] =
     "    else if (mode == 30) { float3 aa = saturate(a); r = lerp(aa, max(aa.r, max(aa.g, aa.b)) * saturate(b), o); }\n"
     "    else if (mode == 29) { float3 aa = saturate(a); float3 ah = fb_rgb2hsl(aa); float3 bh = fb_rgb2hsl(saturate(b)); r = lerp(aa, fb_hsl2rgb(float3(ah.x, ah.y, bh.z)), o); }\n"
     "    return r;\n"
+    "}\n"
+    "float fb_pmask(int idx, float2 uv) {\n"
+    "    if (idx == 0) return tex61.Sample(smp15, uv).r;\n"
+    "    if (idx == 1) return tex62.Sample(smp15, uv).r;\n"
+    "    if (idx == 2) return tex63.Sample(smp15, uv).r;\n"
+    "    if (idx == 3) return tex64.Sample(smp15, uv).r;\n"
+    "    if (idx == 4) return tex65.Sample(smp15, uv).r;\n"
+    "    if (idx == 5) return tex66.Sample(smp15, uv).r;\n"
+    "    if (idx == 6) return tex67.Sample(smp15, uv).r;\n"
+    "    if (idx == 7) return tex68.Sample(smp15, uv).r;\n"
+    "    return 1.0;\n"
     "}\n"
     "struct PSIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 col : COLOR0; };\n"
     "float4 main(PSIn i) : SV_Target {\n"
@@ -32954,22 +33191,37 @@ const char kFbGpuPS[] =
     "        float tl = dot(rgb, float3(0.299, 0.587, 0.114));\n"
     "        rgb = tl >= cpad.z ? float3(1.0, 1.0, 1.0) : float3(0.0, 0.0, 0.0);\n"
     "    }\n"
-    "    if (prow2.x > 0.5 || prow2.y > 0.5) {\n"
-    "        float pk = prow1.z;\n"
+    "    // M3.76 stock pulse chain: prs[3] rows per stage: a=(low.rgb,high.r), b=(high.gb,k,mode),\n"
+    "    // c=(flags,mask_sx,mask_sy,0); flags bit0 color, bit1 alpha, bit2 mask, bit3 stage active.\n"
+    "    // Stages mix their blended albedo with the previous pass sample by the mask (stretched uv).\n"
+    "    [loop] for (int ps = 0; ps < 24; ps += 3) {\n"
+    "        float4 pa = prs[ps];\n"
+    "        float4 pb = prs[ps + 1];\n"
+    "        float4 pc = prs[ps + 2];\n"
+    "        int psf = (int)(pc.x + 0.5);\n"
+    "        if ((psf & 8) == 0) continue;\n"
+    "        float pk = pb.z;\n"
     "        float kk = clamp(pk, 0.0, 1.0);\n"
-    "        if (prow2.x > 0.5) {\n"
-    "            float3 A = rgb * prow0.xyz;\n"
-    "            float3 B = rgb * float3(prow0.w, prow1.x, prow1.y);\n"
-    "            int mode = (int)(prow1.w + 0.5);\n"
+    "        float3 psamp = rgb;\n"
+    "        float3 palb = rgb;\n"
+    "        if ((psf & 1) != 0) {\n"
+    "            float3 A = rgb * pa.xyz;\n"
+    "            float3 B = rgb * float3(pa.w, pb.x, pb.y);\n"
+    "            int mode = (int)(pb.w + 0.5);\n"
     "            float3 blended = A + (B - A) * kk;\n"
     "            if (mode == 9) blended = A + ((A + B) - A) * kk;\n"
     "            else if (mode == 2) blended = A + ((A * B) - A) * kk;\n"
     "            else if (mode == 7) blended = A + (((1.0 - (1.0 - A) * (1.0 - B))) - A) * kk;\n"
     "            else if (mode == 5) blended = min(A, B);\n"
     "            else if (mode == 10) blended = max(A, B);\n"
-    "            rgb = saturate(blended);\n"
+    "            palb = saturate(blended);\n"
     "        }\n"
-    "        if (prow2.y > 0.5) o.a = saturate(o.a * pk);\n"
+    "        float asamp = o.a;\n"
+    "        float aalb = ((psf & 2) != 0) ? saturate(o.a * pk) : o.a;\n"
+    "        float pm = 1.0;\n"
+    "        if ((psf & 4) != 0) pm = saturate(fb_pmask(ps / 3, i.uv * pc.yz));\n"
+    "        rgb = lerp(psamp, palb, pm);\n"
+    "        o.a = lerp(asamp, aalb, pm);\n"
     "    }\n"
     "    if (grow0.x > 0.5) {\n"
     "        float gt = grow1.z;\n"
@@ -34209,7 +34461,7 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
         }
         {
             D3D11_BUFFER_DESC cbd = {};
-            cbd.ByteWidth = 1728; /* + iris (M3.22) + perspective (M3.23) + colorkey (M3.24) + fisheye (M3.25) + reflection (M3.26) + nitro (M3.28) + fire (M3.30) + depthparallax (M3.31) + edgedetection (M3.32) + swing (M3.33) + watercaustics (M3.34) + twirl (M3.36) + transform (M3.37) + xray (M3.38) + blend (M3.48: 432 floats = 108 float4 rows) */
+            cbd.ByteWidth = 2064; /* + iris (M3.22) + perspective (M3.23) + colorkey (M3.24) + fisheye (M3.25) + reflection (M3.26) + nitro (M3.28) + fire (M3.30) + depthparallax (M3.31) + edgedetection (M3.32) + swing (M3.33) + watercaustics (M3.34) + twirl (M3.36) + transform (M3.37) + xray (M3.38) + blend (M3.48: 16 rows) + pulse chain (M3.76: 24 rows): 516 floats = 129 float4 rows */
             cbd.Usage = D3D11_USAGE_DYNAMIC;
             cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -34431,7 +34683,9 @@ extern "C" int32_t fb_win_scene_gpu_prepare(FbScene *scene, void *d3d_device, vo
                     /* M3.38: stock xray aux textures read raw (blend .rgb/.a, sprite .ra, opacity
                      * mask .r): upload unpremultiplied so GPU matches CPU fb_texel_raw. */
                     !upload_aux(ef.xr_blendtex.get(), false) || !upload_aux(ef.xr_sprite.get(), false) ||
-                    !upload_aux(ef.xr_opmask.get(), false))
+                    !upload_aux(ef.xr_opmask.get(), false) ||
+                    /* M3.76 stock pulse opacity mask and time-branch noise read raw .r. */
+                    !upload_aux(ef.pulse_mask.get(), false) || !upload_aux(ef.pulse_noise_tex.get(), false))
                     return fail(-4);
                 if (ef.kind == EffectKind::Blend) {
                     /* M3.48 stock blend static textures are sampled raw (straight RGBA) via smp15,
@@ -34656,6 +34910,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         int cmode = 0; /* M3.41 object colorBlendMode composite (0 normal source-over) */
         std::array<ID3D11ShaderResourceView *, kBlendTexCount> blend_srv{}; /* M3.48 t33..t60 */
         std::array<float, kMaxBlendStages * 16> blend_rows{}; /* M3.48 cbuffer rows (4 per stage) */
+        std::array<ID3D11ShaderResourceView *, kMaxPulseStages> pulse_srv{}; /* M3.76 pulse masks t61..t68 */
     };
     try {
         fb_scene_set_view(*scene, (double)out_w, (double)out_h);
@@ -34711,6 +34966,7 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
             bool wrap;
             ColorXf xf;
             ColorPost post;
+            std::array<ID3D11ShaderResourceView *, kMaxPulseStages> pulse_srv{};
         };
         std::vector<RefDraw> ref_draws;
         for (long long rid : drawable_ref_ids) {
@@ -35805,6 +36061,18 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         }
         ctx->Unmap(g->vb, 0);
         if (overflow) return -3;
+        /* M3.76: resolve pulse mask SRVs (t61..t68) from look.post stages for every item/ref draw. */
+        auto resolve_pulse = [&](const ColorPost &post,
+                                 std::array<ID3D11ShaderResourceView *, kMaxPulseStages> &dst) {
+            for (int pi = 0; pi < post.pulse_count && pi < kMaxPulseStages; pi++) {
+                const PulseStage &ps = post.pulse[pi];
+                if (!(ps.on && ps.mask_on && ps.mask)) continue;
+                auto mit = g->srvs.find(std::make_pair(ps.mask, 0));
+                if (mit != g->srvs.end()) dst[(size_t)pi] = mit->second;
+            }
+        };
+        for (DrawItem &it : items) resolve_pulse(it.post, it.pulse_srv);
+        for (RefDraw &rd : ref_draws) resolve_pulse(rd.post, rd.pulse_srv);
 
         const float clear[4] = {(float)scene->clear_r, (float)scene->clear_g, (float)scene->clear_b, 1.0f};
         ctx->ClearRenderTargetView(view, clear);
@@ -35831,16 +36099,11 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
         auto set_color_cb = [&](const ColorXf &xf, const ColorPost &post, const float *bl_rows = nullptr) {
             D3D11_MAPPED_SUBRESOURCE cm = {};
             if (SUCCEEDED(ctx->Map(g->cb_color, 0, D3D11_MAP_WRITE_DISCARD, 0, &cm)) && cm.pData) {
-                float rows[432] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
+                float rows[516] = {(float)xf.m[0][0], (float)xf.m[0][1], (float)xf.m[0][2], (float)xf.m[0][3],
                                         (float)xf.m[1][0], (float)xf.m[1][1], (float)xf.m[1][2], (float)xf.m[1][3],
                                         (float)xf.m[2][0], (float)xf.m[2][1], (float)xf.m[2][2], (float)xf.m[2][3],
                                         (float)post.vibrance, (float)post.posterize, (float)post.threshold,
                                         post.bright_pass ? 2.0f : (post.threshold_on ? 1.0f : 0.0f),
-                                        (float)post.pulse_low[0], (float)post.pulse_low[1], (float)post.pulse_low[2],
-                                        (float)post.pulse_high[0], (float)post.pulse_high[1], (float)post.pulse_high[2],
-                                        (float)post.pulse_k, (float)post.pulse_blend_mode,
-                                        post.pulse_on && post.pulse_color ? 1.0f : 0.0f,
-                                        post.pulse_on && post.pulse_alpha ? 1.0f : 0.0f, 0.0f, 0.0f,
                                         (float)post.ww_dirx, (float)post.ww_diry, (float)post.ww_time,
                                         post.ww_on ? 1.0f : 0.0f,
                                         (float)post.ww_speed, (float)post.ww_scale, (float)post.ww_exponent,
@@ -36004,7 +36267,32 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                                         (float)post.xr_puvw,
                                         (float)post.xr_aspect, (float)post.xr_blend, 0.0f, 0.0f};
                 if (bl_rows)
-                    for (int bi = 0; bi < kMaxBlendStages * 16; bi++) rows[368 + bi] = bl_rows[bi];
+                    for (int bi = 0; bi < kMaxBlendStages * 16; bi++) rows[356 + bi] = bl_rows[bi];
+                /* M3.76 pulse chain rows at float offset 420 (row 105, right after the blend rows):
+                 * 3 float4 rows per stage: a=(low.rgb,high.r), b=(high.gb,k,mode),
+                 * c=(flags,mask_sx,mask_sy,0); flags bit0 color, bit1 alpha, bit2 mask, bit3 active. */
+                for (int pi = 0; pi < kMaxPulseStages; pi++) {
+                    float *prow = rows + 420 + pi * 12;
+                    if (pi < post.pulse_count) {
+                        const PulseStage &ps = post.pulse[pi];
+                        const unsigned int pflags = (ps.on ? 8u : 0u) | (ps.color ? 1u : 0u) |
+                                                    (ps.alpha ? 2u : 0u) | (ps.mask_on ? 4u : 0u);
+                        prow[0] = (float)ps.low[0];
+                        prow[1] = (float)ps.low[1];
+                        prow[2] = (float)ps.low[2];
+                        prow[3] = (float)ps.high[0];
+                        prow[4] = (float)ps.high[1];
+                        prow[5] = (float)ps.high[2];
+                        prow[6] = (float)ps.k;
+                        prow[7] = (float)ps.blend_mode;
+                        prow[8] = (float)pflags;
+                        prow[9] = (float)ps.mask_sx;
+                        prow[10] = (float)ps.mask_sy;
+                        prow[11] = 0.0f;
+                    } else {
+                        for (int k = 0; k < 12; k++) prow[k] = 0.0f;
+                    }
+                }
                 memcpy(cm.pData, rows, sizeof(rows));
                 ctx->Unmap(g->cb_color, 0);
             }
@@ -36033,7 +36321,13 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                     if (rd.wrap) rsmp = rd.point ? g->sampler_point_wrap : g->sampler_linear_wrap;
                     else rsmp = rd.point ? g->sampler_point : g->sampler_linear;
                     ctx->PSSetSamplers(0, 1, &rsmp);
+                    ID3D11SamplerState *psmp = g->sampler_linear_wrap;
+                    ctx->PSSetSamplers(15, 1, &psmp);
                     ctx->PSSetShaderResources(0, 1, &rd.srv);
+                    ID3D11ShaderResourceView *psr[kMaxPulseStages];
+                    for (int pi = 0; pi < kMaxPulseStages; pi++)
+                        psr[pi] = rd.pulse_srv[(size_t)pi] ? rd.pulse_srv[(size_t)pi] : g->white_srv;
+                    ctx->PSSetShaderResources((UINT)kPulseTexBase, (UINT)kMaxPulseStages, psr);
                     set_color_cb(rd.xf, rd.post, nullptr);
                     ctx->Draw(6, rd.start);
                     ID3D11ShaderResourceView *ns0 = nullptr;
@@ -36285,6 +36579,11 @@ extern "C" int32_t fb_win_scene_gpu_draw(FbScene *scene, void *d3d_context, void
                 for (int bi = 0; bi < kBlendTexCount; bi++)
                     bsrvs[bi] = it.blend_srv[(size_t)bi] ? it.blend_srv[(size_t)bi] : g->white_srv;
                 ctx->PSSetShaderResources((UINT)kBlendTexBase, (UINT)kBlendTexCount, bsrvs);
+                /* M3.76: pulse chain masks t61..t68 (white when unused), sampled via smp15. */
+                ID3D11ShaderResourceView *psrvs[kMaxPulseStages];
+                for (int pi = 0; pi < kMaxPulseStages; pi++)
+                    psrvs[pi] = it.pulse_srv[(size_t)pi] ? it.pulse_srv[(size_t)pi] : g->white_srv;
+                ctx->PSSetShaderResources((UINT)kPulseTexBase, (UINT)kMaxPulseStages, psrvs);
                 ctx->PSSetSamplers(1, 1, &asmp);
                 ctx->PSSetSamplers(2, 1, &asmp);
                 ctx->PSSetSamplers(3, 1, &asmp);
@@ -42041,6 +42340,103 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                     fb_win_scene_gpu_release(tls);
                     fb_win_scene_close(tls);
                 }
+            }
+        }
+        /* M3.76 stock pulse chain (audio response + opacity masks + chained stages) GPU vs CPU. */
+        if (result == 0) {
+            const char *pudir = "tests/fixtures/we-pulseaudio";
+            FbScene *pua = nullptr;
+            char puadiag[1024];
+            puadiag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)pudir, strlen(pudir), &pua, puadiag, sizeof(puadiag)) != 0 || !pua) {
+                result = -377;
+            } else if (fb_win_scene_gpu_prepare(pua, dev, ctx, nullptr, 0) != 0) {
+                fb_win_scene_close(pua);
+                result = -377;
+            } else {
+                const int Wp = 256, Hp = 144;
+                std::vector<uint8_t> cpua((size_t)Wp * Hp * 4, 0);
+                auto close_to = [](int v, int e, int tol) { return v >= e - tol && v <= e + tol; };
+                auto pu_run = [&](int code_draw, int code_check, const double expR[3]) -> int {
+                    fb_win_scene_set_time(pua, 0.0);
+                    if (fb_win_scene_gpu_draw(pua, ctx, rtv, Wp, Hp, 0.0, 0.0) != 0) return code_draw;
+                    ctx->CopyResource(staging, target);
+                    D3D11_MAPPED_SUBRESOURCE pm = {};
+                    HRESULT mhr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &pm);
+                    if (FAILED(mhr) || !pm.pData) return code_draw;
+                    int rc = 0;
+                    if (fb_win_scene_compose(pua, 0.0, 0.0, cpua.data(), Wp, Hp) != 0) rc = code_draw;
+                    size_t bad = 0;
+                    int md = 0;
+                    if (rc == 0 && !fb_gpu_compare(reinterpret_cast<const uint8_t *>(pm.pData), pm.RowPitch,
+                                                   cpua.data(), Wp, Hp, &bad, &md)) {
+                        fprintf(stderr,
+                                "fb_win_scene_gpu_selftest: we-pulseaudio: %zu/%d pixels exceed tolerance "
+                                "(max diff %d)\n",
+                                bad, Wp * Hp, md);
+                        rc = code_check;
+                    }
+                    if (rc == 0) {
+                        /* 256x144 (4x scale): layer 8x8 world at (32,18) -> px 112..144 x 56..88;
+                         * left pixel x=120 (mask1=1, mask2=0), right x=136 (mask1=0, mask2=1). */
+                        const uint8_t *grow = reinterpret_cast<const uint8_t *>(pm.pData) + (size_t)72 * pm.RowPitch;
+                        auto gr = [&](int x) { return (int)grow[(size_t)x * 4 + 0]; };
+                        auto gg = [&](int x) { return (int)grow[(size_t)x * 4 + 1]; };
+                        auto gb = [&](int x) { return (int)grow[(size_t)x * 4 + 2]; };
+                        auto cs = [&](int x, int ch) { return (int)cpua[((size_t)72 * Wp + x) * 4 + ch]; };
+                        const int eR = (int)std::lround(expR[0] * 255.0);
+                        const int eG = (int)std::lround(expR[1] * 255.0);
+                        const int eB = (int)std::lround(expR[2] * 255.0);
+                        if (!close_to(gr(136), eR, 9) || !close_to(gg(136), eG, 9) || !close_to(gb(136), eB, 9) ||
+                            !close_to(cs(136, 2), eR, 5) || !close_to(cs(136, 1), eG, 5) ||
+                            !close_to(cs(136, 0), eB, 5))
+                            rc = code_check;
+                        if (rc == 0 &&
+                            (!close_to(gr(120), 255, 9) || !close_to(gg(120), 160, 9) || !close_to(gb(120), 80, 9) ||
+                             !close_to(cs(120, 2), 255, 5) || !close_to(cs(120, 1), 160, 5) ||
+                             !close_to(cs(120, 0), 80, 5)))
+                            rc = code_check;
+                        if (rc == 0 && (!close_to(gb(16), 77, 9) || !close_to(gg(16), 51, 9) || !close_to(gr(16), 26, 9)))
+                            rc = code_check;
+                    }
+                    ctx->Unmap(staging, 0);
+                    return rc;
+                };
+                const double baseC[3] = {0.784314, 0.313725, 0.156863};
+                int rcp = pu_run(-378, -379, baseC);
+                if (rcp != 0) {
+                    result = rcp;
+                } else {
+                    std::vector<float> pcm((size_t)4096 * 2);
+                    for (int f = 0; f < 4096; f++) {
+                        const float sx = (float)(0.5 * std::sin(2.0 * 3.14159265358979323846 * 100.0 *
+                                                             (double)f / 48000.0));
+                        pcm[(size_t)f * 2] = sx;
+                        pcm[(size_t)f * 2 + 1] = sx;
+                    }
+                    if (fb_win_scene_audio_feed(pua, pcm.data(), 4096, 2, 48000) != 0) {
+                        result = -380;
+                    } else {
+                        double bands[4] = {0.0, 0.0, 0.0, 0.0};
+                        fb_win_scene_audio_get(pua, bands);
+                        const double resp = std::clamp(bands[0], 0.0, 1.0);
+                        double sm = 0.0;
+                        {
+                            const double x = std::clamp(resp / 0.25, 0.0, 1.0);
+                            sm = x * x * (3.0 - 2.0 * x);
+                        }
+                        const double k2 = std::clamp(std::pow(sm, 1.5), 0.0, 1.0);
+                        const double highC[3] = {0.1, 0.1, 1.0};
+                        double audioC[3];
+                        for (int kk = 0; kk < 3; kk++)
+                            audioC[kk] = std::clamp(baseC[kk] * (1.0 + highC[kk] * k2), 0.0, 1.0);
+                        /* 256x144 (4x scale): layer 8x8 world at (32,18) -> px 112..144 x 56..88;
+                         * left pixel x=120 (mask1=1, mask2=0), right x=136 (mask1=0, mask2=1). */
+                        result = (k2 < 0.3) ? -380 : pu_run(-380, -380, audioC);
+                    }
+                }
+                fb_win_scene_gpu_release(pua);
+                fb_win_scene_close(pua);
             }
         }
 
