@@ -90,6 +90,77 @@ pub fn ensure_preview(engine_exe: str, path: str, w: u64, h: u64) -> Option<Vec<
     .Some(bytes)
 }
 
+fn local_app_dir() -> str needs { std.sys.Env } {
+    let local = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    if !local.is_empty() {
+        return std.path.join(local, "frame-blood")
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        return std.path.join(std.path.join(home, ".cache"), "frame-blood")
+    }
+    "frame-blood"
+}
+
+/// `%LOCALAPPDATA%\frame-blood\online` (cache for online JSON + raw thumbnails + temp downloads).
+pub fn online_dir() -> str needs { std.sys.Env } {
+    std.path.join(local_app_dir(), "online")
+}
+
+pub fn online_thumbs_dir() -> str needs { std.sys.Env } {
+    std.path.join(online_dir(), "thumbs")
+}
+
+pub fn online_tmp_dir() -> str needs { std.sys.Env } {
+    std.path.join(online_dir(), "tmp")
+}
+
+/// Raw 512x288 RGBA cache path for an online thumbnail URL.
+pub fn raw_thumb_path(url: str, w: u64, h: u64) -> str needs { std.sys.Env } {
+    let key = cache_key(url, w, h)
+    std.path.join(online_thumbs_dir(), "${key}.rgba")
+}
+
+/// Like `ensure_preview` but starting from an already-downloaded image file:
+/// runs `frame-blood preview` into the online temp dir, returns the raw BGRA bytes
+/// (w*h*4) and deletes the temp raw file. The caller stores the raw cache.
+pub fn preview_file(engine_exe: str, src_file: str, w: u64, h: u64) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process, std.sys.Env, frame_blood.win.Desktop } {
+    if engine_exe.is_empty() || src_file.is_empty() { return .None }
+    let key = cache_key(src_file, w, h)
+    let dir = online_tmp_dir()
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => {} }
+    let tmp = std.path.join(dir, "${key}.raw.rgba")
+    let cmd = std.sys.command(engine_exe)
+    cmd.args = ["preview", src_file.clone(), "--out", tmp.clone(), "--width", "${w}", "--height", "${h}"]
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: false
+        reset_sigpipe: false
+        detached: false
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { .. } => { return .None } }
+    let exit = try { child.close_exit()? } catch { std.sys.IoError { .. } => { return .None } }
+    let ok = match exit {
+        .Code(code) => code == 0
+        _ => false
+    }
+    if !ok {
+        let _ = frame_blood.win.file_delete(tmp)
+        return .None
+    }
+    let bytes = try { std.sys.Fs.read(tmp)? } catch {
+        std.sys.IoError { .. } => {
+            let _ = frame_blood.win.file_delete(tmp)
+            return .None
+        }
+    }
+    let _ = frame_blood.win.file_delete(tmp)
+    if bytes.len() != w * h * 4 { return .None }
+    .Some(bytes)
+}
+
 test "cache_key is deterministic and 16 hex" {
     let a = cache_key("C:\\x\\a.png", 320, 180)
     let b = cache_key("C:\\x\\a.png", 320, 180)

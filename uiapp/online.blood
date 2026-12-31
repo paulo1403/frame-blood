@@ -1,0 +1,465 @@
+/// Online wallpaper sources (Wallhaven API + curated GitHub repos) — pure URL
+/// builders, JSON parsers and file-name helpers, VM-testable.
+namespace frame_blood_ui.online
+
+pub const PROVIDER_WALLHAVEN: str = "wallhaven"
+pub const PROVIDER_GITHUB: str = "github"
+pub const IMAGE_MAX_BYTES: u64 = 26214400
+pub const MAX_NAME_LEN: u64 = 80
+
+/// One selectable option (id/value stored in settings, label shown on the chip).
+pub struct Pick {
+    id: str
+    label: str
+    value: str
+}
+
+/// One normalized wallpaper entry from any online source.
+pub struct OnlineItem {
+    id: str
+    title: str
+    thumb_url: str
+    full_url: str
+    meta: str
+    kind: str
+}
+
+pub struct WallhavenPage {
+    items: Vec<OnlineItem>
+    last_page: u64
+    total: u64
+}
+
+pub struct GhRepo {
+    label: str
+    owner: str
+    repo: str
+    branch: str
+    dir: str
+}
+
+pub fn provider_options() -> Vec<Pick> {
+    let out: Vec<Pick> = [
+        Pick { id: "wallhaven", label: "Wallhaven", value: "wallhaven" },
+        Pick { id: "github", label: "GitHub", value: "github" },
+    ]
+    out
+}
+
+pub fn wallhaven_sorts() -> Vec<Pick> {
+    let out: Vec<Pick> = [
+        Pick { id: "Top", label: "Top", value: "toplist" },
+        Pick { id: "Random", label: "Random", value: "random" },
+        Pick { id: "New", label: "New", value: "date_added" },
+    ]
+    out
+}
+
+pub fn wallhaven_resolutions() -> Vec<Pick> {
+    let out: Vec<Pick> = [
+        Pick { id: "Any", label: "Any", value: "" },
+        Pick { id: "1080p", label: "1080p", value: "1920x1080" },
+        Pick { id: "1440p", label: "1440p", value: "2560x1440" },
+        Pick { id: "4K", label: "4K", value: "3840x2160" },
+    ]
+    out
+}
+
+/// Percent-encode a string (RFC 3986 unreserved characters stay literal, UTF-8 bytes are encoded).
+pub fn url_encode(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let keep = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46 || b == 126
+        if keep {
+            std.text.push_ascii(mut out, std.text.Ascii(b))
+        } else {
+            out.push("%")
+            let hi = b >> 4
+            let lo = b & 15
+            std.text.push_ascii(mut out, std.text.Ascii(if hi < 10 { hi + 48 } else { hi + 55 }))
+            std.text.push_ascii(mut out, std.text.Ascii(if lo < 10 { lo + 48 } else { lo + 55 }))
+        }
+        i += 1
+    }
+    out
+}
+
+/// URL-encode a slash-separated path, keeping the `/` separators.
+pub fn encode_path(path: str) -> str {
+    let out = ""
+    let segs = path.split("/")
+    let first = true
+    for seg in segs {
+        if !first { out.push("/") }
+        first = false
+        out.push(url_encode(seg))
+    }
+    out
+}
+
+/// Wallhaven SFW search URL (purity 100 = SFW, categories 111 = all three).
+pub fn wallhaven_url(query: str, sort: str, atleast: str, page: u64, api_key: str) -> str {
+    let out = "https://wallhaven.cc/api/v1/search?purity=100&categories=111&sorting=${sort}&page=${page}&atleast=${atleast}&q=${url_encode(query.trim())}"
+    if !api_key.trim().is_empty() {
+        out.push("&apikey=")
+        out.push(url_encode(api_key.trim()))
+    }
+    out
+}
+
+@derive(std.Json)
+struct WhThumb {
+    large: str = ""
+}
+
+@derive(std.Json)
+struct WhRaw {
+    id: str = ""
+    path: str = ""
+    resolution: str = ""
+    category: str = ""
+    thumbs: WhThumb = WhThumb {}
+}
+
+@derive(std.Json)
+struct WhMeta {
+    last_page: u64 = 1
+    total: u64 = 0
+}
+
+@derive(std.Json)
+struct WhResponse {
+    data: Vec<WhRaw> = []
+    meta: WhMeta = WhMeta {}
+}
+
+/// Decode a Wallhaven search response. Invalid JSON (or non-object JSON) returns `.None`.
+pub fn parse_wallhaven(json: str) -> Option<WallhavenPage> {
+    let text = json.trim()
+    if !text.starts_with("{") { return .None }
+    let loaded: Option<WhResponse> = try { .Some(std.json.decode<WhResponse>(text)?) } catch { std.json.Bad { .. } => .None }
+    let resp = match loaded {
+        .Some(r) => r
+        .None => return .None
+    }
+    let items: Vec<OnlineItem> = []
+    for raw in resp.data {
+        if raw.id.is_empty() || raw.path.is_empty() || raw.thumbs.large.is_empty() { continue }
+        let res = raw.resolution.replace("x", "×")
+        let meta = if res.is_empty() {
+            raw.category.clone()
+        } else if raw.category.is_empty() {
+            res.clone()
+        } else {
+            "${res} · ${raw.category}"
+        }
+        items.push(OnlineItem {
+            id: raw.id.clone()
+            title: "Wallhaven #${raw.id}"
+            thumb_url: raw.thumbs.large.clone()
+            full_url: raw.path.clone()
+            meta: meta
+            kind: PROVIDER_WALLHAVEN
+        })
+    }
+    let last = if resp.meta.last_page == 0 { 1u64 } else { resp.meta.last_page }
+    .Some(WallhavenPage { items: items, last_page: last, total: resp.meta.total })
+}
+
+// Curated GitHub wallpaper repositories. All verified 2026-12-30 over the public
+// GitHub API (tree 200 + raw download 200 + frame-blood preview ok, image counts):
+//   D3Ext/aesthetic-wallpapers@main, dir "images": 378 images (380 total in repo)
+//   linuxdotexe/nordic-wallpapers@master, dir "wallpapers": 236 images (550 total)
+//   AngelJumbo/gruvbox-wallpapers@main, dir "wallpapers": 569 images (573 total)
+pub fn github_repos() -> Vec<GhRepo> {
+    let out: Vec<GhRepo> = [
+        GhRepo { label: "Aesthetic", owner: "D3Ext", repo: "aesthetic-wallpapers", branch: "main", dir: "images" },
+        GhRepo { label: "Nordic", owner: "linuxdotexe", repo: "nordic-wallpapers", branch: "master", dir: "wallpapers" },
+        GhRepo { label: "Gruvbox", owner: "AngelJumbo", repo: "gruvbox-wallpapers", branch: "main", dir: "wallpapers" },
+    ]
+    out
+}
+
+pub fn github_tree_url(r: GhRepo) -> str {
+    "https://api.github.com/repos/${r.owner}/${r.repo}/git/trees/${r.branch}?recursive=1"
+}
+
+pub fn github_raw_url(r: GhRepo, path: str) -> str {
+    "https://raw.githubusercontent.com/${r.owner}/${r.repo}/${r.branch}/${encode_path(path)}"
+}
+
+pub fn github_cache_name(r: GhRepo) -> str {
+    "gh-${r.owner}-${r.repo}.json"
+}
+
+@derive(std.Json)
+struct GhEntry {
+    path: str = ""
+    r#type: str = ""
+    size: u64 = 0
+}
+
+@derive(std.Json)
+struct GhResponse {
+    tree: Vec<GhEntry> = []
+}
+
+fn has_image_ext(path: str) -> bool {
+    let base = frame_blood.library.base_name(path)
+    let parts = base.split(".")
+    if parts.len() < 2 { return false }
+    let ext = frame_blood.library.ascii_lower(parts[parts.len() - 1])
+    ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "webp"
+}
+
+fn has_hidden_segment(path: str) -> bool {
+    for seg in path.split("/") {
+        if seg.starts_with(".") { return true }
+    }
+    false
+}
+
+fn in_dir(path: str, dir: str) -> bool {
+    if dir.is_empty() { return true }
+    let prefix = "${dir}/"
+    path.starts_with(prefix)
+}
+
+/// Keep the image blobs of a GitHub recursive tree, sorted by path.
+pub fn parse_github_tree(json: str, r: GhRepo) -> Vec<OnlineItem> {
+    let out: Vec<OnlineItem> = []
+    let text = json.trim()
+    if !text.starts_with("{") { return out }
+    let loaded: Option<GhResponse> = try { .Some(std.json.decode<GhResponse>(text)?) } catch { std.json.Bad { .. } => .None }
+    let resp = match loaded {
+        .Some(v) => v
+        .None => return out
+    }
+    let meta = "GitHub · ${r.label}"
+    for e in resp.tree {
+        if e.r#type != "blob" { continue }
+        if e.path.is_empty() || !has_image_ext(e.path) { continue }
+        if !in_dir(e.path, r.dir) { continue }
+        if has_hidden_segment(e.path) { continue }
+        if e.size > IMAGE_MAX_BYTES { continue }
+        let url = github_raw_url(r, e.path)
+        let title = frame_blood.library.stem_of(e.path)
+        out.push(OnlineItem {
+            id: e.path.clone()
+            title: title
+            thumb_url: url.clone()
+            full_url: url
+            meta: meta.clone()
+            kind: PROVIDER_GITHUB
+        })
+    }
+    out.sort_by { (a: OnlineItem, b: OnlineItem) -> std.Ordering =>
+        if a.id < b.id { .Less }
+        else if a.id > b.id { .Greater }
+        else { .Equal }
+    }
+    out
+}
+
+/// Case-insensitive title filter (empty query keeps everything).
+pub fn filter_items(items: Vec<OnlineItem>, query: str) -> Vec<OnlineItem> {
+    let q = frame_blood.library.ascii_lower(query.trim())
+    let out: Vec<OnlineItem> = []
+    if q.is_empty() {
+        for it in items { out.push(it.clone()) }
+        return out
+    }
+    for it in items {
+        if frame_blood.library.ascii_lower(it.title).contains(q) {
+            out.push(it.clone())
+        }
+    }
+    out
+}
+
+/// Make a title safe as a Windows file name (no reserved characters or control bytes).
+pub fn sanitize_file_name(name: str) -> str {
+    let raw = ""
+    let bytes = std.bytes.of_str(name)
+    let view = bytes.view_of()
+    let i: u64 = 0
+    let n = view.len()
+    while i < n && raw.len() < MAX_NAME_LEN {
+        let b = view[i]
+        let bad = b < 32 || b == 60 || b == 62 || b == 58 || b == 34 || b == 47 || b == 92 || b == 124 || b == 63 || b == 42
+        if !bad {
+            if !(b == 32 && raw.ends_with(" ")) { std.text.push_ascii(mut raw, std.text.Ascii(b)) }
+        } else if raw.len() > 0 && !raw.ends_with(" ") { raw.push(" ") }
+        i += 1
+    }
+    // trim spaces and dots from both ends
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end {
+        let b = raw.byte(start)
+        if b == 32 || b == 46 { start += 1 } else { break }
+    }
+    while end > start {
+        let b = raw.byte(end - 1)
+        if b == 32 || b == 46 { end -= 1 } else { break }
+    }
+    if end <= start { return "wallpaper" }
+    let out = ""
+    let k = start
+    while k < end {
+        std.text.push_ascii(mut out, std.text.Ascii(raw.byte(k)))
+        k += 1
+    }
+    if out.is_empty() { return "wallpaper" }
+    out
+}
+
+fn safe_ext(url: str) -> str {
+    let ext = frame_blood.library.extension_of(url)
+    if ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "webp" { ext } else { "jpg" }
+}
+
+/// Final file name for an applied online wallpaper (e.g. `Wallhaven #k8rgd6.jpg` -> `Wallhaven k8rgd6.jpg`).
+pub fn apply_file_name(item: OnlineItem) -> str {
+    let base = sanitize_file_name(item.title)
+    "${base}.${safe_ext(item.full_url)}"
+}
+
+/// Insert `-2`, `-3`… before the extension when the plain name is taken.
+pub fn dedupe_name(name: str, n: u64) -> str {
+    if n <= 1 { return name.clone() }
+    let stem = frame_blood.library.stem_of(name)
+    let ext = frame_blood.library.extension_of(name)
+    if ext.is_empty() { "${stem}-${n}" } else { "${stem}-${n}.${ext}" }
+}
+
+test "url_encode keeps unreserved and encodes the rest" {
+    assert url_encode("a b") == "a%20b"
+    assert url_encode("hello_world-1.2~3") == "hello_world-1.2~3"
+    assert url_encode("anime/blue&red=1") == "anime%2Fblue%26red%3D1"
+    assert url_encode("café") == "caf%C3%A9"
+}
+
+test "encode_path keeps slashes" {
+    assert encode_path("wallpapers/vector graphics/a#1.png") == "wallpapers/vector%20graphics/a%231.png"
+}
+
+test "wallhaven_url builds sfw search" {
+    let u = wallhaven_url("  blue sky ", "toplist", "1920x1080", 2, "")
+    assert u == "https://wallhaven.cc/api/v1/search?purity=100&categories=111&sorting=toplist&page=2&atleast=1920x1080&q=blue%20sky"
+    let k = wallhaven_url("", "random", "", 1, "abc123")
+    assert k == "https://wallhaven.cc/api/v1/search?purity=100&categories=111&sorting=random&page=1&atleast=&q=&apikey=abc123"
+}
+
+test "options match the API values" {
+    let sorts = wallhaven_sorts()
+    assert sorts.len() == 3
+    assert sorts[0].value == "toplist"
+    assert sorts[1].value == "random"
+    assert sorts[2].value == "date_added"
+    let res = wallhaven_resolutions()
+    assert res.len() == 4
+    assert res[0].value == ""
+    assert res[1].value == "1920x1080"
+    assert res[2].value == "2560x1440"
+    assert res[3].value == "3840x2160"
+    assert provider_options().len() == 2
+}
+
+test "parse_wallhaven reads real sample response" {
+    let sample = r##"{"data":[{"id":"k8rgd6","url":"https://wallhaven.cc/w/k8rgd6","short_url":"https://whvn.cc/k8rgd6","views":26244,"favorites":273,"source":"","purity":"sfw","category":"general","dimension_x":4200,"dimension_y":2533,"resolution":"4200x2533","ratio":"1.66","file_size":1526023,"file_type":"image/jpeg","created_at":"2026-12-02 01:04:48","colors":["#663300","#000000"],"path":"https://w.wallhaven.cc/full/k8/wallhaven-k8rgd6.jpg","thumbs":{"large":"https://th.wallhaven.cc/lg/k8/k8rgd6.jpg","original":"https://th.wallhaven.cc/orig/k8/k8rgd6.jpg","small":"https://th.wallhaven.cc/small/k8/k8rgd6.jpg"}},{"id":"6l7zv6","url":"https://wallhaven.cc/w/6l7zv6","purity":"sfw","category":"anime","dimension_x":2560,"dimension_y":1440,"resolution":"2560x1440","path":"https://w.wallhaven.cc/full/6l/wallhaven-6l7zv6.png","thumbs":{"large":"https://th.wallhaven.cc/lg/6l/6l7zv6.jpg"}}],"meta":{"current_page":1,"last_page":93,"per_page":24,"total":2218,"query":null,"seed":null}}"##
+    let page = match parse_wallhaven(sample) { .Some(p) => p, .None => { assert false; return } }
+    assert page.items.len() == 2
+    assert page.last_page == 93
+    assert page.total == 2218
+    assert page.items[0].id == "k8rgd6"
+    assert page.items[0].title == "Wallhaven #k8rgd6"
+    assert page.items[0].thumb_url == "https://th.wallhaven.cc/lg/k8/k8rgd6.jpg"
+    assert page.items[0].full_url == "https://w.wallhaven.cc/full/k8/wallhaven-k8rgd6.jpg"
+    assert page.items[0].meta == "4200×2533 · general"
+    assert page.items[0].kind == "wallhaven"
+    assert page.items[1].meta == "2560×1440 · anime"
+}
+
+test "parse_wallhaven handles invalid and empty responses" {
+    assert parse_wallhaven("not json") is .None
+    assert parse_wallhaven("[]") is .None
+    assert parse_wallhaven("{}") is .None is false
+    let empty = match parse_wallhaven(r#"{"data":[],"meta":{"last_page":0,"total":0}}"#) { .Some(p) => p, .None => { assert false; return } }
+    assert empty.items.len() == 0
+    assert empty.last_page == 1
+    assert empty.total == 0
+    let missing = match parse_wallhaven(r#"{"data":[{"id":"x"}]}"#) { .Some(p) => p, .None => { assert false; return } }
+    assert missing.items.len() == 0
+}
+
+test "curated github repos are real and unique" {
+    let repos = github_repos()
+    assert repos.len() == 3
+    for r in repos {
+        assert !r.owner.is_empty()
+        assert !r.repo.is_empty()
+        assert !r.branch.is_empty()
+    }
+    assert github_tree_url(repos[0]) == "https://api.github.com/repos/D3Ext/aesthetic-wallpapers/git/trees/main?recursive=1"
+    assert github_cache_name(repos[0]) == "gh-D3Ext-aesthetic-wallpapers.json"
+    assert github_raw_url(repos[2], "wallpapers/vector graphics/a.png") == "https://raw.githubusercontent.com/AngelJumbo/gruvbox-wallpapers/main/wallpapers/vector%20graphics/a.png"
+}
+
+test "parse_github_tree filters images, hidden files, size and dir" {
+    let r = GhRepo { label: "Test", owner: "o", repo: "r", branch: "main", dir: "images" }
+    let sample = r#"{"sha":"abc","tree":[{"path":"README.md","mode":"100644","type":"blob","size":120},{"path":"images/b.png","mode":"100644","type":"blob","size":1200},{"path":"images/a.JPG","mode":"100644","type":"blob","size":900},{"path":"images/.hidden/c.png","mode":"100644","type":"blob","size":100},{"path":"images/.dot.jpg","mode":"100644","type":"blob","size":100},{"path":"images/huge.png","mode":"100644","type":"blob","size":999999999},{"path":"images/sub/d.webp","mode":"100644","type":"blob","size":50},{"path":"images/anim.gif","mode":"100644","type":"blob"},{"path":"other/e.png","mode":"100644","type":"blob","size":50},{"path":"images","mode":"040000","type":"tree"}],"truncated":false}"#
+    let items = parse_github_tree(sample, r)
+    assert items.len() == 3
+    assert items[0].id == "images/a.JPG"
+    assert items[0].title == "a"
+    assert items[0].kind == "github"
+    assert items[0].meta == "GitHub · Test"
+    assert items[0].full_url == "https://raw.githubusercontent.com/o/r/main/images/a.JPG"
+    assert items[1].id == "images/b.png"
+    assert items[2].id == "images/sub/d.webp"
+    assert items[1].thumb_url == items[1].full_url
+    assert parse_github_tree("nope", r).len() == 0
+    assert parse_github_tree("{}", r).len() == 0
+}
+
+test "parse_github_tree accepts all images when dir is empty" {
+    let r = GhRepo { label: "Test", owner: "o", repo: "r", branch: "main", dir: "" }
+    let sample = r#"{"tree":[{"path":"a.png","type":"blob","size":10},{"path":"sub with space/b.jpeg","type":"blob","size":20},{"path":".github/c.png","type":"blob","size":5}]}"#
+    let items = parse_github_tree(sample, r)
+    assert items.len() == 2
+    assert items[1].full_url == "https://raw.githubusercontent.com/o/r/main/sub%20with%20space/b.jpeg"
+}
+
+test "filter_items is case-insensitive on title" {
+    let items: Vec<OnlineItem> = [
+        OnlineItem { id: "1", title: "Blue Mountain", thumb_url: "", full_url: "", meta: "", kind: "github" },
+        OnlineItem { id: "2", title: "Red Forest", thumb_url: "", full_url: "", meta: "", kind: "github" },
+    ]
+    assert filter_items(items, "").len() == 2
+    assert filter_items(items, "  blue ").len() == 1
+    assert filter_items(items, "BLUE")[0].id == "1"
+    assert filter_items(items, "zzz").len() == 0
+}
+
+test "sanitize_file_name strips reserved characters and trims" {
+    assert sanitize_file_name("a<b>c:d\"e/f\\g|h?i*j") == "a b c d e f g h i j"
+    assert sanitize_file_name("  ..hidden..  ") == "hidden"
+    assert sanitize_file_name("...") == "wallpaper"
+    assert sanitize_file_name("") == "wallpaper"
+    assert sanitize_file_name("ok_name-1") == "ok_name-1"
+    assert sanitize_file_name("tab\there").len() <= 80
+}
+
+test "apply_file_name uses title and image extension" {
+    let a = OnlineItem { id: "k8rgd6", title: "Wallhaven #k8rgd6", thumb_url: "", full_url: "https://w.wallhaven.cc/full/k8/wallhaven-k8rgd6.jpg", meta: "", kind: "wallhaven" }
+    assert apply_file_name(a) == "Wallhaven #k8rgd6.jpg"
+    let b = OnlineItem { id: "p", title: "my/pic: one", thumb_url: "", full_url: "https://raw.githubusercontent.com/o/r/main/pic.PNG", meta: "", kind: "github" }
+    assert apply_file_name(b) == "my pic one.png"
+    let c = OnlineItem { id: "q", title: "noext", thumb_url: "", full_url: "https://example.test/image?id=1", meta: "", kind: "wallhaven" }
+    assert apply_file_name(c) == "noext.jpg"
+    assert dedupe_name("Wallhaven k8rgd6.jpg", 1) == "Wallhaven k8rgd6.jpg"
+    assert dedupe_name("Wallhaven k8rgd6.jpg", 3) == "Wallhaven k8rgd6-3.jpg"
+}

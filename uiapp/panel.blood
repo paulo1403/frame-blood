@@ -3,7 +3,7 @@
 namespace frame_blood_ui.panel
 
 @derive(Copy, Eq)
-priv enum Screen { Installed, Sources, Settings }
+priv enum Screen { Installed, Online, Sources, Settings }
 
 priv enum Msg {
     Nav { view: Screen }
@@ -48,6 +48,21 @@ priv enum Msg {
     Dismiss { key: str }
     LoadNextPreview
     SetMonitor { index: u64 }
+    OnlineProvider { id: str }
+    OnlineQuery { value: str }
+    OnlineSort { id: str }
+    OnlineRes { id: str }
+    OnlineSearch
+    OnlineGhFilter { value: str }
+    OnlineGhRepo { index: u64 }
+    OnlineGhLoad { force: bool }
+    OnlineSelect { index: u64 }
+    OnlinePagePrev
+    OnlinePageNext
+    OnlineApply
+    OnlineApplyRun
+    OnlineFetch
+    OnlineKeyInput { value: str }
 }
 
 priv struct Model {
@@ -100,6 +115,33 @@ priv struct Model {
     notices: Vec<hero.Toast> = []
     notice_seq: u64 = 1
     autostart: bool = false
+    // Online section state (M3.75)
+    online_provider: str = "wallhaven"
+    online_query: str = ""
+    online_sort: str = "toplist"
+    online_res: str = ""
+    online_wh_items: Vec<frame_blood_ui.online.OnlineItem> = []
+    online_wh_last_page: u64 = 1
+    online_wh_total: u64 = 0
+    online_wh_api_page: u64 = 0
+    online_wh_page: u64 = 0
+    online_wh_target_api: u64 = 0
+    online_wh_target_ui: u64 = 0
+    online_wh_started: bool = false
+    online_gh_items: Vec<frame_blood_ui.online.OnlineItem> = []
+    online_gh_filtered: Vec<frame_blood_ui.online.OnlineItem> = []
+    online_gh_query: str = ""
+    online_gh_repo: u64 = 0
+    online_gh_page: u64 = 0
+    online_gh_started: bool = false
+    online_gh_force: bool = false
+    online_items: Vec<frame_blood_ui.online.OnlineItem> = []
+    online_sel_id: str = ""
+    online_loading: bool = false
+    online_status: str = ""
+    online_error: str = ""
+    online_applying: bool = false
+    online_apply_id: str = ""
 }
 
 fn engine_path() -> str needs { std.sys.Process, std.sys.Fs } {
@@ -545,6 +587,342 @@ fn toggle_theme(mut s: Model) needs { std.sys.Fs, std.sys.Env } {
     s.theme = hero.theme.Theme.skin(if s.settings.dark { .Dark } else { .Light }, s.theme.preset)
 }
 
+// ---------------- Online helpers (M3.75) ----------------
+
+fn online_key(item: frame_blood_ui.online.OnlineItem) -> str {
+    "on:${frame_blood_ui.preview.cache_key(item.thumb_url, frame_blood_ui.preview.PREVIEW_W, frame_blood_ui.preview.PREVIEW_H)}"
+}
+
+fn selected_online(s: Model) -> Option<frame_blood_ui.online.OnlineItem> {
+    if s.online_sel_id.is_empty() { return .None }
+    for it in s.online_items {
+        if it.id == s.online_sel_id { return .Some(it.clone()) }
+    }
+    .None
+}
+
+fn auto_select_online(mut s: Model) {
+    if s.online_items.is_empty() { s.online_sel_id = ""; return }
+    let found = false
+    for it in s.online_items {
+        if it.id == s.online_sel_id { found = true }
+    }
+    if !found { s.online_sel_id = s.online_items[0].id.clone() }
+}
+
+fn online_slot_item(s: Model, slot: u64) -> Option<frame_blood_ui.online.OnlineItem> {
+    if slot == 13 { return selected_online(s) }
+    if slot >= 1 && slot <= 12 {
+        let idx = slot - 1
+        if idx < s.online_items.len() { return .Some(s.online_items[idx].clone()) }
+    }
+    .None
+}
+
+fn online_desired_key(s: Model, slot: u64) -> str {
+    match online_slot_item(s, slot) {
+        .Some(it) => online_key(it)
+        .None => ""
+    }
+}
+
+fn online_slot_ready(s: Model, slot: u64) -> bool {
+    let key = online_desired_key(s, slot)
+    if key.is_empty() { return false }
+    if slot < s.slot_keys.len() { s.slot_keys[slot] == key } else { false }
+}
+
+fn online_slot_failed(s: Model, slot: u64) -> bool {
+    if slot < s.slot_failed.len() { s.slot_failed[slot] } else { false }
+}
+
+fn enqueue_online_slot(s: Model, slot: u64, mut q: Vec<u64>) {
+    let key = online_desired_key(s, slot)
+    if key.is_empty() { return }
+    let cur = if slot < s.slot_keys.len() { s.slot_keys[slot].clone() } else { "" }
+    if cur == key { return }
+    if !q.contains(slot) { q.push(slot) }
+}
+
+fn build_online_queue(mut s: Model) {
+    let q: Vec<u64> = []
+    enqueue_online_slot(s, 13, mut q)
+    let sel_slot: u64 = 0
+    let i: u64 = 0
+    while i < s.online_items.len() {
+        if s.online_items[i].id == s.online_sel_id { sel_slot = i + 1 }
+        i += 1
+    }
+    if sel_slot >= 1 { enqueue_online_slot(s, sel_slot, mut q) }
+    let slot: u64 = 1
+    while slot <= 12 {
+        enqueue_online_slot(s, slot, mut q)
+        slot += 1
+    }
+    let pending = q.len() > 0
+    s.preview_queue = q
+    s.preview_pos = 0
+    s.preview_pending = pending
+    s.preview_needs_schedule = false
+}
+
+fn reset_online_queue(mut s: Model) {
+    let i: u64 = 0
+    while i < 15 {
+        if i < s.slot_keys.len() { s.slot_keys[i] = "" }
+        if i < s.slot_failed.len() { s.slot_failed[i] = false }
+        i += 1
+    }
+    s.pending_upload_slot = 0
+    s.pending_upload_bytes = .None
+    s.pending_upload_key = ""
+    build_online_queue(mut s)
+}
+
+fn schedule_online_queue(mut s: Model, mut cmds: ui.Cmds<Msg>) {
+    if s.preview_pending && s.engine_present {
+        cmds.after(std.time.millis(16), .LoadNextPreview)
+    }
+}
+
+fn rebuild_wh_view(mut s: Model) {
+    let offset = (s.online_wh_page % 2) * 12
+    if offset >= s.online_wh_items.len() {
+        s.online_items = []
+        return
+    }
+    let end0 = offset + 12
+    let end = if end0 < s.online_wh_items.len() { end0 } else { s.online_wh_items.len() }
+    s.online_items = s.online_wh_items.slice(offset, end)
+}
+
+fn refresh_gh_view(mut s: Model) {
+    s.online_gh_filtered = frame_blood_ui.online.filter_items(s.online_gh_items, s.online_gh_query)
+    let pc = frame_blood_ui.paging.page_count(s.online_gh_filtered.len(), 12)
+    if s.online_gh_page >= pc { s.online_gh_page = pc - 1 }
+    let start = s.online_gh_page * 12
+    if start >= s.online_gh_filtered.len() {
+        s.online_items = []
+        return
+    }
+    let end0 = start + 12
+    let end = if end0 < s.online_gh_filtered.len() { end0 } else { s.online_gh_filtered.len() }
+    s.online_items = s.online_gh_filtered.slice(start, end)
+}
+
+fn wh_ui_page_count(s: Model) -> u64 {
+    let lp = if s.online_wh_last_page == 0 { 1u64 } else { s.online_wh_last_page }
+    let last_api = lp - 1
+    if s.online_wh_api_page == last_api && s.online_wh_items.len() <= 12 {
+        return last_api * 2 + 1
+    }
+    lp * 2
+}
+
+fn online_ext(url: str) -> str {
+    let parts = url.split("?")
+    let clean = parts[0]
+    let ext = frame_blood.library.extension_of(clean)
+    if ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "webp" { ext } else { "jpg" }
+}
+
+fn read_bytes_opt(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => { return .None } }
+    .Some(bytes)
+}
+
+fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => { return .None }
+        std.Malformed { .. } => { return .None }
+    }
+    .Some(text)
+}
+
+fn online_thumb_bytes(s: Model, url: str, key: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process, std.sys.Env, frame_blood.win.Desktop } {
+    let w = frame_blood_ui.preview.PREVIEW_W
+    let h = frame_blood_ui.preview.PREVIEW_H
+    let expected = w * h * 4
+    let raw_path = frame_blood_ui.preview.raw_thumb_path(url, w, h)
+    if std.sys.Fs.exists(raw_path) ?? false {
+        match read_bytes_opt(raw_path) {
+            .Some(value) => {
+                if value.len() == expected { return .Some(value) }
+            }
+            .None => ()
+        }
+    }
+    let tmp_dir = frame_blood_ui.preview.online_tmp_dir()
+    let _ = try { std.sys.Fs.make_dir_all(tmp_dir)? } catch { std.sys.IoError { .. } => {} }
+    let src = std.path.join(tmp_dir, "${key}.${online_ext(url)}")
+    let rc = frame_blood.win.http_get(url, src)
+    if rc != 0 { return .None }
+    let bytes = match frame_blood_ui.preview.preview_file(s.engine_exe.clone(), src, w, h) {
+        .Some(b) => b
+        .None => {
+            let _ = frame_blood.win.file_delete(src)
+            return .None
+        }
+    }
+    let _ = frame_blood.win.file_delete(src)
+    let thumbs_dir = frame_blood_ui.preview.online_thumbs_dir()
+    let _ = try { std.sys.Fs.make_dir_all(thumbs_dir)? } catch { std.sys.IoError { .. } => {} }
+    let _ = try { std.sys.Fs.write(raw_path, bytes.clone())? } catch { std.sys.IoError { .. } => {} }
+    .Some(bytes)
+}
+
+fn refresh_library_entries(mut s: Model) needs { std.sys.Fs, std.sys.Env } {
+    s.specs = frame_blood_ui.sources.apply_settings(frame_blood_ui.sources.default_sources(), s.settings.disabled_sources, s.settings.custom_folders)
+    s.entries = frame_blood_ui.sources.scan(s.specs, s.settings.disabled_sources)
+    recompute_filter(mut s)
+}
+
+fn online_fetch_fail(mut s: Model, title: str, detail: str, line: str) {
+    s.online_loading = false
+    s.online_status = ""
+    s.online_error = line.clone()
+    notice(mut s, title, detail, .Danger)
+}
+
+fn online_fetch_github(mut s: Model, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, frame_blood.win.Desktop } {
+    let repos = frame_blood_ui.online.github_repos()
+    let idx = if s.online_gh_repo < repos.len() { s.online_gh_repo } else { 0 }
+    let repo = repos[idx].clone()
+    let dir = frame_blood_ui.preview.online_dir()
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => {} }
+    let cache_path = std.path.join(dir, frame_blood_ui.online.github_cache_name(repo.clone()))
+    let exists = std.sys.Fs.exists(cache_path) ?? false
+    let use_cache = exists && !s.online_gh_force
+    if !use_cache {
+        let rc = frame_blood.win.http_get(frame_blood_ui.online.github_tree_url(repo.clone()), cache_path)
+        if rc != 0 {
+            if exists {
+                notice(mut s, "Offline copy", "Couldn't reach GitHub — showing the saved collection.", .Warning)
+            } else {
+                online_fetch_fail(mut s, "Couldn't reach GitHub", "Check your connection and try again.", "Couldn't reach GitHub — check your connection.")
+                return
+            }
+        }
+    }
+    let text = match read_text_opt(cache_path) {
+        .Some(t) => t
+        .None => {
+            online_fetch_fail(mut s, "Couldn't reach GitHub", "Check your connection and try again.", "Couldn't reach GitHub — check your connection.")
+            return
+        }
+    }
+    let items = frame_blood_ui.online.parse_github_tree(text, repo)
+    s.online_gh_items = items
+    s.online_gh_page = 0
+    s.online_gh_started = true
+    s.online_loading = false
+    s.online_status = ""
+    s.online_error = ""
+    refresh_gh_view(mut s)
+    auto_select_online(mut s)
+    reset_online_queue(mut s)
+    schedule_online_queue(mut s, mut cmds)
+}
+
+fn online_fetch(mut s: Model, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, frame_blood.win.Desktop } {
+    if s.online_provider == "github" {
+        online_fetch_github(mut s, mut cmds)
+        return
+    }
+    let api = s.online_wh_target_api
+    let url = frame_blood_ui.online.wallhaven_url(s.online_query.clone(), s.online_sort.clone(), s.online_res.clone(), api + 1, s.settings.wallhaven_api_key.clone())
+    let tmp_dir = frame_blood_ui.preview.online_tmp_dir()
+    let _ = try { std.sys.Fs.make_dir_all(tmp_dir)? } catch { std.sys.IoError { .. } => {} }
+    let tmp_json = std.path.join(tmp_dir, "wallhaven-search.json")
+    let rc = frame_blood.win.http_get(url, tmp_json)
+    if rc != 0 {
+        let _ = frame_blood.win.file_delete(tmp_json)
+        online_fetch_fail(mut s, "Couldn't reach Wallhaven", "Check your connection and try again.", "Couldn't reach Wallhaven — check your connection.")
+        return
+    }
+    let text = match read_text_opt(tmp_json) {
+        .Some(t) => t
+        .None => {
+            let _ = frame_blood.win.file_delete(tmp_json)
+            online_fetch_fail(mut s, "Couldn't reach Wallhaven", "Check your connection and try again.", "Couldn't reach Wallhaven — check your connection.")
+            return
+        }
+    }
+    let _ = frame_blood.win.file_delete(tmp_json)
+    let page = match frame_blood_ui.online.parse_wallhaven(text) {
+        .Some(p) => p
+        .None => {
+            online_fetch_fail(mut s, "Unexpected Wallhaven response", "Try again in a moment.", "Wallhaven returned an unexpected response.")
+            return
+        }
+    }
+    s.online_wh_items = page.items
+    s.online_wh_last_page = page.last_page
+    s.online_wh_total = page.total
+    s.online_wh_api_page = api
+    s.online_wh_page = s.online_wh_target_ui
+    let pc = wh_ui_page_count(s)
+    if s.online_wh_page >= pc { s.online_wh_page = pc - 1 }
+    s.online_wh_started = true
+    s.online_loading = false
+    s.online_status = ""
+    s.online_error = ""
+    rebuild_wh_view(mut s)
+    auto_select_online(mut s)
+    reset_online_queue(mut s)
+    schedule_online_queue(mut s, mut cmds)
+}
+
+fn online_apply_run(mut s: Model) needs { std.sys.Fs, std.sys.Env, frame_blood.win.User32, frame_blood.win.Desktop } {
+    let item = match selected_online(s) {
+        .Some(it) => it
+        .None => {
+            s.online_applying = false
+            s.online_apply_id = ""
+            return
+        }
+    }
+    let home = std.sys.Env.var("USERPROFILE") ?? std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() {
+        s.online_applying = false
+        s.online_apply_id = ""
+        notice(mut s, "Couldn't save the wallpaper", "Pictures folder not found.", .Danger)
+        return
+    }
+    let dir = std.path.join(std.path.join(home, "Pictures"), "frame-blood")
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => {} }
+    let base = frame_blood_ui.online.apply_file_name(item.clone())
+    let final = std.path.join(dir, base.clone())
+    let n: u64 = 2
+    while (std.sys.Fs.exists(final) ?? false) && n < 1000 {
+        final = std.path.join(dir, frame_blood_ui.online.dedupe_name(base.clone(), n))
+        n += 1
+    }
+    final = final.replace("/", "\\")
+    let rc = frame_blood.win.http_get(item.full_url.clone(), final)
+    if rc != 0 {
+        s.online_applying = false
+        s.online_apply_id = ""
+        notice(mut s, "Couldn't download the wallpaper", "Check your connection and try again.", .Danger)
+        return
+    }
+    if frame_blood.win.apply_static(final) {
+        s.settings.last_image_path = final.clone()
+        let _ = frame_blood_ui.settings.save(s.settings)
+        s.static_applied_path = final.clone()
+        s.static_applied_label = frame_blood.library.stem_of(final)
+        s.static_dock_key = frame_blood_ui.preview.cache_key(final, frame_blood_ui.preview.PREVIEW_W, frame_blood_ui.preview.PREVIEW_H)
+        s.static_dock_uploaded_key = ""
+        s.static_need_upload = true
+        refresh_library_entries(mut s)
+        notice(mut s, "Applied to your desktop", "Saved in Pictures\\frame-blood", .Success)
+    } else {
+        notice(mut s, "Could not set the wallpaper", final, .Danger)
+    }
+    s.online_applying = false
+    s.online_apply_id = ""
+}
+
 // ---------------- Views ----------------
 
 fn sidebar_view(s: Model, mut v: ui.View<Msg>) {
@@ -555,16 +933,18 @@ fn sidebar_view(s: Model, mut v: ui.View<Msg>) {
             hero.heading(mut v, "appname", "frame-blood", t, .H3)
         }
         let active_installed = s.screen == .Installed
+        let active_online = s.screen == .Online
         let active_sources = s.screen == .Sources
         let active_settings = s.screen == .Settings
         hero.button(mut v, "nav_installed", "Installed", t, hero.Button { variant: if active_installed { .Primary } else { .Ghost }, size: .Sm, icon: .Some(.LayoutGrid), full_width: true }, .Nav { view: .Installed })
+        hero.button(mut v, "nav_online", "Online", t, hero.Button { variant: if active_online { .Primary } else { .Ghost }, size: .Sm, icon: .Some(.Globe), full_width: true }, .Nav { view: .Online })
         hero.button(mut v, "nav_sources", "Sources", t, hero.Button { variant: if active_sources { .Primary } else { .Ghost }, size: .Sm, icon: .Some(.Folder), full_width: true }, .Nav { view: .Sources })
         hero.button(mut v, "nav_settings", "Settings", t, hero.Button { variant: if active_settings { .Primary } else { .Ghost }, size: .Sm, icon: .Some(.Settings), full_width: true }, .Nav { view: .Settings })
         v.spacer("sp", .Fill, .Hug)
         if !s.engine_present {
             hero.chip(mut v, "eng", "Engine not found", t, hero.Chip { color: .Warning })
         }
-        hero.description(mut v, "ver", "v0.136.0", t)
+        hero.description(mut v, "ver", "v0.137.0", t)
     }
 }
 
@@ -814,6 +1194,194 @@ fn detail_pane(s: Model, mut v: ui.View<Msg>) needs { std.sys.Fs } {
     }
 }
 
+fn online_empty_text(s: Model) -> str {
+    if s.online_loading { return s.online_status.clone() }
+    if !s.online_error.is_empty() { return s.online_error.clone() }
+    if s.online_provider == "github" {
+        if !s.online_gh_started { return "Search Wallhaven or load a GitHub collection." }
+        if s.online_gh_items.is_empty() { return "No wallpapers found in this collection." }
+        return "No wallpapers found for this search."
+    }
+    if !s.online_wh_started { return "Search Wallhaven or load a GitHub collection." }
+    "No wallpapers found for this search."
+}
+
+fn online_view(s: Model, mut v: ui.View<Msg>) needs { std.sys.Fs } {
+    let t = s.theme
+    let is_gh = s.online_provider == "github"
+    v.col("online_top", ui.Box { gap: 8.0 }) { mut v =>
+        v.row("row1", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            for p in frame_blood_ui.online.provider_options() {
+                let active = s.online_provider == p.value
+                hero.button(mut v, "prov_${p.id}", p.label.clone(), t, hero.Button { variant: if active { .Primary } else { .Ghost }, size: .Sm }, .OnlineProvider { id: p.value.clone() })
+            }
+            v.col("online_search", ui.Box { w: .Fixed(300.0), h: .Hug }) { mut v =>
+                if is_gh {
+                    hero.search_field(mut v, "on_filter", "Filter by name", s.online_gh_query, t, hero.Input { width: .Fill }) { move query => .OnlineGhFilter { value: move query } }
+                } else {
+                    hero.search_field(mut v, "on_query", "Search wallpapers", s.online_query, t, hero.Input { width: .Fill }) { move query => .OnlineQuery { value: move query } }
+                }
+            }
+            if is_gh {
+                hero.button(mut v, "on_load", if s.online_loading { "Loading…" } else { "Load" }, t, hero.Button { variant: .Primary, size: .Sm, icon: .Some(.Search), disabled: s.online_loading }, .OnlineGhLoad { force: false })
+                hero.button(mut v, "on_refresh", "Refresh", t, hero.Button { variant: .Ghost, size: .Sm, icon: .Some(.RefreshCw), disabled: s.online_loading }, .OnlineGhLoad { force: true })
+            } else {
+                hero.button(mut v, "on_search", if s.online_loading { "Searching…" } else { "Search" }, t, hero.Button { variant: .Primary, size: .Sm, icon: .Some(.Search), disabled: s.online_loading }, .OnlineSearch)
+            }
+            v.spacer("space", .Fill, .Hug)
+            if !is_gh && s.online_wh_started && s.online_wh_total > 0 {
+                hero.description(mut v, "on_total", "${s.online_wh_total} wallpapers", t)
+            }
+        }
+        v.row("row2", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            if is_gh {
+                hero.description(mut v, "repo_lbl", "Collection", t)
+                let repos = frame_blood_ui.online.github_repos()
+                let ri: u64 = 0
+                while ri < repos.len() {
+                    let repo = repos[ri].clone()
+                    let active = s.online_gh_repo == ri
+                    hero.button(mut v, "repo_${ri}", repo.label.clone(), t, hero.Button { variant: if active { .Primary } else { .Ghost }, size: .Sm }, .OnlineGhRepo { index: ri })
+                    ri += 1
+                }
+            } else {
+                hero.description(mut v, "sort_lbl", "Sort", t)
+                for opt in frame_blood_ui.online.wallhaven_sorts() {
+                    let active = s.online_sort == opt.value
+                    hero.button(mut v, "sort_${opt.id}", opt.label.clone(), t, hero.Button { variant: if active { .Primary } else { .Ghost }, size: .Sm }, .OnlineSort { id: opt.value.clone() })
+                }
+                hero.description(mut v, "res_lbl", "Size", t)
+                for opt in frame_blood_ui.online.wallhaven_resolutions() {
+                    let active = s.online_res == opt.value
+                    hero.button(mut v, "res_${opt.id}", opt.label.clone(), t, hero.Button { variant: if active { .Primary } else { .Ghost }, size: .Sm }, .OnlineRes { id: opt.value.clone() })
+                }
+            }
+        }
+        if s.online_loading {
+            hero.chip(mut v, "on_status", s.online_status.clone(), t, hero.Chip { color: .Accent, variant: .Soft })
+        } else if !s.online_error.is_empty() {
+            hero.chip(mut v, "on_error", s.online_error.clone(), t, hero.Chip { color: .Danger, variant: .Soft })
+        }
+    }
+    v.row("split", ui.Box { gap: 14.0, align: .Start, h: .Fill }) { mut v =>
+        v.col("gridcol", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+            if s.online_items.is_empty() {
+                v.col("on_empty", ui.Box { w: .Fill, h: .Fixed(360.0), align: .Center, justify: .Center }) { mut v =>
+                    hero.description(mut v, "on_empty_txt", online_empty_text(s), t)
+                }
+            } else {
+                let tile_w = std.f32.max(120.0, (v.width() - 720.0) / 4.0)
+                let tile_h = tile_w * 9.0 / 16.0
+                let row: u64 = 0
+                while row < 3 {
+                    v.row("gridrow_${row}", ui.Box { gap: 12.0, align: .Start }) { mut v =>
+                        let col: u64 = 0
+                        while col < 4 {
+                            let idx = row * 4 + col
+                            let slot = idx + 1
+                            v.col("tile_${slot}", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+                                let has = idx < s.online_items.len()
+                                let selected = has && s.online_items[idx].id == s.online_sel_id
+                                let border_color = if selected { t.accent } else { t.border }
+                                let border_w = if selected { 2.0 } else { 1.0 }
+                                v.row("plate_${slot}", ui.Box { w: .Fixed(tile_w), h: .Fixed(tile_h), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(hero.ink(t.surface_secondary)), border: .Some(hero.ink(border_color)), border_w: border_w, radius: 10.0 }) }) { mut v =>
+                                    if has {
+                                        if online_slot_ready(s, slot) {
+                                            v.image("pic_${slot}", ui.Size { w: tile_w, h: tile_h }, ui.ImageId.external(ui.ExternalSlot { raw: slot.to_u32() }))
+                                        } else if online_slot_failed(s, slot) {
+                                            hero.description(mut v, "ph_${slot}", "Preview unavailable", t)
+                                        } else {
+                                            hero.description(mut v, "ph_${slot}", frame_blood_ui.paging.truncate_label(s.online_items[idx].title.clone(), 24), t)
+                                        }
+                                    } else {
+                                        hero.description(mut v, "ph_${slot}", "", t)
+                                    }
+                                }
+                                if idx < s.online_items.len() {
+                                    let item = s.online_items[idx].clone()
+                                    let name = frame_blood_ui.paging.truncate_label(item.title.clone(), 30)
+                                    hero.button(mut v, "name_${slot}", name, t, hero.Button { variant: .Ghost, size: .Sm, full_width: true }, .OnlineSelect { index: idx })
+                                    hero.description(mut v, "meta_${slot}", item.meta.clone(), t)
+                                }
+                            }
+                            col += 1
+                        }
+                    }
+                    row += 1
+                }
+            }
+            if s.online_wh_started || s.online_gh_started || !s.online_items.is_empty() {
+                v.row("pager", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                    if is_gh {
+                        let total = s.online_gh_filtered.len()
+                        let pc = frame_blood_ui.paging.page_count(total, 12)
+                        let prev_disabled = s.online_gh_page == 0 || s.online_loading
+                        hero.button(mut v, "prev", "Prev", t, hero.Button { variant: .Ghost, size: .Sm, icon: .Some(.ChevronLeft), disabled: prev_disabled }, .OnlinePagePrev)
+                        hero.description(mut v, "pages", "Page ${s.online_gh_page + 1} of ${pc}", t)
+                        let next_disabled = s.online_gh_page + 1 >= pc || s.online_loading
+                        hero.button(mut v, "next", "Next", t, hero.Button { variant: .Ghost, size: .Sm, icon: .Some(.ChevronRight), trailing: true, disabled: next_disabled }, .OnlinePageNext)
+                        v.spacer("space", .Fill, .Hug)
+                        if s.online_gh_started {
+                            let count_text = if s.online_gh_query.trim().is_empty() { "${total} wallpapers" } else { "${total} of ${s.online_gh_items.len()} wallpapers" }
+                            hero.description(mut v, "on_count", count_text, t)
+                        }
+                    } else {
+                        let pc = wh_ui_page_count(s)
+                        let prev_disabled = s.online_wh_page == 0 || s.online_loading
+                        hero.button(mut v, "prev", "Prev", t, hero.Button { variant: .Ghost, size: .Sm, icon: .Some(.ChevronLeft), disabled: prev_disabled }, .OnlinePagePrev)
+                        hero.description(mut v, "pages", "Page ${s.online_wh_page + 1} of ${pc}", t)
+                        let next_disabled = s.online_wh_page + 1 >= pc || s.online_loading
+                        hero.button(mut v, "next", "Next", t, hero.Button { variant: .Ghost, size: .Sm, icon: .Some(.ChevronRight), trailing: true, disabled: next_disabled }, .OnlinePageNext)
+                    }
+                }
+            }
+        }
+        online_detail(s, mut v)
+    }
+}
+
+fn online_detail(s: Model, mut v: ui.View<Msg>) needs { std.sys.Fs } {
+    let t = s.theme
+    v.col("detail", ui.Box { w: .Fixed(380.0), h: .Fill, gap: 10.0, pad: ui.Insets.all(14.0), style: v.style(ui.Style { bg: .Some(hero.ink(t.surface)), border: .Some(hero.ink(t.border)), border_w: 1.0, radius: 12.0 }) }) { mut v =>
+        let pw = 340.0
+        let ph = pw * 9.0 / 16.0
+        let sel = selected_online(s)
+        v.row("dpreview", ui.Box { w: .Fixed(pw), h: .Fixed(ph), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(hero.ink(t.surface_secondary)), border: .Some(hero.ink(t.border)), border_w: 1.0, radius: 10.0 }) }) { mut v =>
+            match sel {
+                .Some(item) => {
+                    if online_slot_ready(s, 13) {
+                        v.image("detailimg", ui.Size { w: pw, h: ph }, ui.ImageId.external(ui.ExternalSlot { raw: 13u32 }))
+                    } else if online_slot_failed(s, 13) {
+                        hero.description(mut v, "dph", "Preview unavailable", t)
+                    } else {
+                        hero.description(mut v, "dph", frame_blood_ui.paging.truncate_label(item.title.clone(), 28), t)
+                    }
+                }
+                .None => {
+                    hero.description(mut v, "dph", "Select a wallpaper", t)
+                }
+            }
+        }
+        match selected_online(s) {
+            .Some(item) => {
+                hero.heading(mut v, "dtitle", item.title.clone(), t, .H3)
+                hero.description(mut v, "dmeta", item.meta.clone(), t)
+                hero.description(mut v, "dnote", "Saves to Pictures\\frame-blood and sets it as your desktop image.", t)
+                let is_this = s.online_applying && s.online_apply_id == item.id
+                let apply_label = if is_this { "Applying…" } else { "Apply" }
+                hero.button(mut v, "on_apply", apply_label, t, hero.Button { variant: .Primary, size: .Md, icon: .Some(.Monitor), disabled: s.online_applying }, .OnlineApply)
+            }
+            .None => {
+                hero.heading(mut v, "dtitle", "Select a wallpaper", t, .H3)
+                hero.description(mut v, "dmeta", "Pick a tile to see details", t)
+            }
+        }
+        if !s.engine_present {
+            hero.chip(mut v, "eng", "Engine not found", t, hero.Chip { color: .Warning })
+        }
+    }
+}
+
 fn sources_view(s: Model, mut v: ui.View<Msg>) {
     let t = s.theme
     hero.heading(mut v, "title", "Sources", t, .H2)
@@ -888,13 +1456,20 @@ fn settings_view(s: Model, mut v: ui.View<Msg>) {
         hero.slider(mut v, "rot_volume", "Volume", s.settings.volume.to_f32(), t, hero.Slider { min: 0.0, max: 100.0, step: 1.0, width: 300.0 }, { value => .RotationVolume { value: value } })
         hero.button(mut v, "start", "Start rotation", t, hero.Button { icon: .Some(.Play) }, .StartRotation)
     }
+    hero.card(mut v, "online", t, hero.Card {}) { mut v =>
+        hero.card_title(mut v, "Online", t)
+        v.col("whkey", ui.Box { w: .Fixed(420.0), h: .Hug, gap: 4.0 }) { mut v =>
+            hero.input(mut v, "wh_key", "Wallhaven API key (optional)", s.settings.wallhaven_api_key, t, hero.Input { secondary: true, clearable: true }) { move raw => .OnlineKeyInput { value: move raw } }
+        }
+        hero.card_description(mut v, "Optional — raises Wallhaven rate limits.", t)
+    }
     hero.card(mut v, "about", t, hero.Card {}) { mut v =>
         hero.card_title(mut v, "About", t)
         hero.description(mut v, "about_text", "Native live wallpaper engine for Windows: images, videos and Wallpaper Engine scenes rendered by frame-blood.", t)
         v.row("badges", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             hero.chip(mut v, "ui", "BloodHeroUI 0.1.4", t, hero.Chip { color: .Accent, icon: .Some(.Sparkles) })
             hero.chip(mut v, "engine", "Blood 0.0.23", t, hero.Chip { icon: .Some(.Layers) })
-            hero.chip(mut v, "ver", "v0.136.0", t, hero.Chip {})
+            hero.chip(mut v, "ver", "v0.137.0", t, hero.Chip {})
         }
     }
 }
@@ -908,6 +1483,7 @@ fn draw_view(s: Model, mut v: ui.View<Msg>) needs { std.sys.Fs } {
             v.col("main", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets.all(20.0) }) { mut v =>
                 match s.screen {
                     .Installed => installed_view(s, mut v)
+                    .Online => online_view(s, mut v)
                     .Sources => sources_view(s, mut v)
                     .Settings => settings_view(s, mut v)
                 }
@@ -919,7 +1495,31 @@ fn draw_view(s: Model, mut v: ui.View<Msg>) needs { std.sys.Fs } {
 
 fn handle(mut s: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, frame_blood.win.User32, frame_blood.win.Desktop, ui.WindowHost } {
     match move msg {
-        .Nav { view } => s.screen = view
+        .Nav { view } => {
+            if view != s.screen {
+                let left_online = s.screen == .Online
+                s.screen = view
+                if left_online && view != .Online {
+                    // The pending preview queue belonged to the Online grid; drop it.
+                    s.preview_queue = []
+                    s.preview_pos = 0
+                    s.preview_pending = false
+                    s.pending_upload_slot = 0
+                    s.pending_upload_bytes = .None
+                    s.pending_upload_key = ""
+                }
+                if view == .Online {
+                    if !s.online_items.is_empty() {
+                        reset_online_queue(mut s)
+                        schedule_online_queue(mut s, mut cmds)
+                    }
+                } else if view == .Installed {
+                    reset_preview_queue(mut s)
+                    s.preview_needs_schedule = false
+                    if s.preview_pending && s.engine_present { cmds.after(std.time.millis(16), .LoadNextPreview) }
+                }
+            }
+        }
         .OpenSettings => s.screen = .Settings
         .BackToGallery => s.screen = .Installed
         .Search { query } => { s.search_query = query; apply_filter_change(mut s) }
@@ -1174,6 +1774,143 @@ fn handle(mut s: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             let _ = frame_blood_ui.settings.save(s.settings)
             refresh_hosts(mut s)
         }
+        .OnlineProvider { id } => {
+            if id != s.online_provider {
+                s.online_provider = id.clone()
+                s.online_error = ""
+                if s.online_provider == "github" { refresh_gh_view(mut s) } else { rebuild_wh_view(mut s) }
+                auto_select_online(mut s)
+                reset_online_queue(mut s)
+                schedule_online_queue(mut s, mut cmds)
+            }
+        }
+        .OnlineQuery { value } => s.online_query = value
+        .OnlineSort { id } => s.online_sort = id
+        .OnlineRes { id } => s.online_res = id
+        .OnlineSearch => {
+            if !s.online_loading {
+                s.online_loading = true
+                s.online_status = "Searching Wallhaven…"
+                s.online_error = ""
+                s.online_wh_target_api = 0
+                s.online_wh_target_ui = 0
+                cmds.after(std.time.millis(16), .OnlineFetch)
+            }
+        }
+        .OnlineGhFilter { value } => {
+            s.online_gh_query = value
+            if s.online_provider == "github" {
+                refresh_gh_view(mut s)
+                auto_select_online(mut s)
+                reset_online_queue(mut s)
+                schedule_online_queue(mut s, mut cmds)
+            }
+        }
+        .OnlineGhRepo { index } => {
+            let repos = frame_blood_ui.online.github_repos()
+            if index < repos.len() && !s.online_loading {
+                s.online_gh_repo = index
+                s.online_gh_force = false
+                s.online_loading = true
+                s.online_status = "Loading GitHub collection…"
+                s.online_error = ""
+                cmds.after(std.time.millis(16), .OnlineFetch)
+            }
+        }
+        .OnlineGhLoad { force } => {
+            if s.online_provider == "github" && !s.online_loading {
+                s.online_gh_force = force
+                s.online_loading = true
+                s.online_status = "Loading GitHub collection…"
+                s.online_error = ""
+                cmds.after(std.time.millis(16), .OnlineFetch)
+            }
+        }
+        .OnlineSelect { index } => {
+            if index < s.online_items.len() {
+                s.online_sel_id = s.online_items[index].id.clone()
+                build_online_queue(mut s)
+                schedule_online_queue(mut s, mut cmds)
+            }
+        }
+        .OnlinePagePrev => {
+            if s.online_provider == "github" {
+                if s.online_gh_page > 0 && !s.online_loading {
+                    s.online_gh_page -= 1
+                    refresh_gh_view(mut s)
+                    auto_select_online(mut s)
+                    reset_online_queue(mut s)
+                    schedule_online_queue(mut s, mut cmds)
+                }
+            } else if !s.online_loading && s.online_wh_page > 0 {
+                let target = s.online_wh_page - 1
+                let need_api = target / 2
+                if need_api == s.online_wh_api_page && !s.online_wh_items.is_empty() {
+                    s.online_wh_page = target
+                    rebuild_wh_view(mut s)
+                    auto_select_online(mut s)
+                    reset_online_queue(mut s)
+                    schedule_online_queue(mut s, mut cmds)
+                } else {
+                    s.online_wh_target_api = need_api
+                    s.online_wh_target_ui = target
+                    s.online_loading = true
+                    s.online_status = "Searching Wallhaven…"
+                    s.online_error = ""
+                    cmds.after(std.time.millis(16), .OnlineFetch)
+                }
+            }
+        }
+        .OnlinePageNext => {
+            if s.online_provider == "github" {
+                let pc = frame_blood_ui.paging.page_count(s.online_gh_filtered.len(), 12)
+                if s.online_gh_page + 1 < pc && !s.online_loading {
+                    s.online_gh_page += 1
+                    refresh_gh_view(mut s)
+                    auto_select_online(mut s)
+                    reset_online_queue(mut s)
+                    schedule_online_queue(mut s, mut cmds)
+                }
+            } else if !s.online_loading {
+                let pc = wh_ui_page_count(s)
+                if s.online_wh_page + 1 < pc {
+                    let target = s.online_wh_page + 1
+                    let need_api = target / 2
+                    if need_api == s.online_wh_api_page && !s.online_wh_items.is_empty() {
+                        s.online_wh_page = target
+                        rebuild_wh_view(mut s)
+                        auto_select_online(mut s)
+                        reset_online_queue(mut s)
+                        schedule_online_queue(mut s, mut cmds)
+                    } else {
+                        s.online_wh_target_api = need_api
+                        s.online_wh_target_ui = target
+                        s.online_loading = true
+                        s.online_status = "Searching Wallhaven…"
+                        s.online_error = ""
+                        cmds.after(std.time.millis(16), .OnlineFetch)
+                    }
+                }
+            }
+        }
+        .OnlineFetch => online_fetch(mut s, mut cmds)
+        .OnlineApply => {
+            if !s.online_applying {
+                match selected_online(s) {
+                    .Some(item) => {
+                        s.online_applying = true
+                        s.online_apply_id = item.id.clone()
+                        cmds.after(std.time.millis(16), .OnlineApplyRun)
+                    }
+                    .None => ()
+                }
+            }
+        }
+        .OnlineApplyRun => online_apply_run(mut s)
+        .OnlineKeyInput { value } => {
+            s.settings.wallhaven_api_key = value
+            let _ = frame_blood_ui.settings.save(s.settings)
+        }
         .LoadNextPreview => {
             if !s.engine_present { s.preview_pending = false; return }
             if s.pending_upload_slot != 0 {
@@ -1186,6 +1923,34 @@ fn handle(mut s: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             }
             let slot = s.preview_queue[s.preview_pos]
             s.preview_pos += 1
+            if s.screen == .Online {
+                match online_slot_item(s, slot) {
+                    .Some(it) => {
+                        let ck = frame_blood_ui.preview.cache_key(it.thumb_url, frame_blood_ui.preview.PREVIEW_W, frame_blood_ui.preview.PREVIEW_H)
+                        let key = "on:${ck}"
+                        let already = if slot < s.slot_keys.len() { s.slot_keys[slot].clone() } else { "" }
+                        if already != key {
+                            match online_thumb_bytes(s, it.thumb_url.clone(), ck) {
+                                .Some(bytes) => {
+                                    s.pending_upload_slot = slot
+                                    s.pending_upload_key = key.clone()
+                                    s.pending_upload_bytes = .Some(bytes)
+                                }
+                                .None => {
+                                    if slot < s.slot_failed.len() { s.slot_failed[slot] = true }
+                                }
+                            }
+                        }
+                    }
+                    .None => ()
+                }
+                if s.preview_pos < s.preview_queue.len() {
+                    cmds.after(std.time.millis(20), .LoadNextPreview)
+                } else {
+                    s.preview_pending = false
+                }
+                return
+            }
             let path = if slot == 13 {
                 if s.has_selection { s.selected_path.clone() } else { "".clone() }
             } else {

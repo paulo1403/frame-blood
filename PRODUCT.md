@@ -22,12 +22,13 @@ A lightweight native engine that renders the Wallpaper Engine scene format itsel
 
 ## Operating Context
 
-Windows 11 desktop with Steam Workshop content (`steamapps\workshop\content\431960`), Wallpaper Engine projects folders, `Pictures\frame-blood`, user Pictures/Videos and custom folders. The engine runs wallpaper hosts detached behind desktop icons (tray icon) and persists state in `%APPDATA%\frame-blood\` (`host.json`/`host.cmd` for an all-displays host, `host-<N>.json`/`host-<N>.cmd` per display N, `ui.json`); the panel renders previews through `frame-blood preview` and caches them in `%LOCALAPPDATA%\frame-blood\thumbs`. UI text is English.
+Windows 11 desktop with Steam Workshop content (`steamapps\workshop\content\431960`), Wallpaper Engine projects folders, `Pictures\frame-blood`, user Pictures/Videos and custom folders. The engine runs wallpaper hosts detached behind desktop icons (tray icon) and persists state in `%APPDATA%\frame-blood\` (`host.json`/`host.cmd` for an all-displays host, `host-<N>.json`/`host-<N>.cmd` per display N, `ui.json`); the panel renders previews through `frame-blood preview` and caches them in `%LOCALAPPDATA%\frame-blood\thumbs`; online data (GitHub tree JSON, raw 512×288 thumbnails, temp downloads) is cached in `%LOCALAPPDATA%\frame-blood\online`. UI text is English.
 
 ## Capabilities and Constraints
 
 - Library sources: Steam Workshop, Wallpaper Engine projects, `Pictures\frame-blood`, `Pictures`, `Videos`, custom folders (native Windows Explorer picker dialogs); type filtering (scenes / videos / images), source filter, search.
 - Real rendered previews (320×180 BGRA from `frame-blood preview`: CPU scene compose, Media Foundation video frame, WIC image).
+- Online wallpapers: Wallhaven SFW search (query, sort, size, server paging, optional API key in Settings) and curated GitHub wallpaper repositories (verified repos, tree cached on disk, name filter, client paging); progressive 512×288 thumbnails; Apply downloads into `Pictures\frame-blood` and sets the desktop image.
 - Wallpaper control: apply static image; play scene/video/live rotation; monitor host state (kind, path, paused); pause/resume, next, stop, volume; rotation folder + interval + shuffle + volume.
 - Settings: dark/light theme, autostart, source toggles, custom folders, playback defaults; persisted in `ui.json`.
 - Technical constraints: BloodHeroUI v0.1.4 components + pkg/ui `View.image`/`Window.upload_external` (max 64 external slots), no new dependencies, English copy, no window automation during development while the user is at the PC.

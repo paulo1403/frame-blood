@@ -18,6 +18,7 @@
 #define STBI_ONLY_GIF
 #include <windows.h>
 #include <shellapi.h>
+#include <winhttp.h>
 #include <d3d11.h>
 #include <dxgi1_3.h>
 #include <dcomp.h>
@@ -1635,4 +1636,115 @@ extern "C" int32_t fb_win_set_window_icon(const char *ico_path_utf8) {
     }, (LPARAM)&ctx);
     if (ctx.count > 0) return 1;
     return 0;
+}
+
+/* M3.75: blocking HTTP GET to a file (WinHTTP). Downloads to <out>.part, then renames. */
+extern "C" int32_t fb_win_http_get(const char *url_utf8, const char *out_path_utf8) {
+    if (!url_utf8 || !url_utf8[0] || !out_path_utf8 || !out_path_utf8[0]) return -1;
+    std::wstring wurl = fb_utf8_to_wide(url_utf8);
+    std::wstring wout = fb_utf8_to_wide(out_path_utf8);
+    if (wurl.empty() || wout.empty()) return -1;
+    wchar_t host[1024];
+    wchar_t path[8192];
+    wchar_t extra[4096];
+    URL_COMPONENTS uc;
+    ZeroMemory(&uc, sizeof(uc));
+    uc.dwStructSize = sizeof(uc);
+    uc.lpszHostName = host;
+    uc.dwHostNameLength = 1024;
+    uc.lpszUrlPath = path;
+    uc.dwUrlPathLength = 8192;
+    uc.lpszExtraInfo = extra;
+    uc.dwExtraInfoLength = 4096;
+    if (!WinHttpCrackUrl(wurl.c_str(), 0, 0, &uc)) return -2;
+    if (uc.nScheme != INTERNET_SCHEME_HTTP && uc.nScheme != INTERNET_SCHEME_HTTPS) return -2;
+    std::wstring whost(uc.lpszHostName, uc.dwHostNameLength);
+    std::wstring wpath(uc.lpszUrlPath, uc.dwUrlPathLength);
+    wpath.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
+    if (whost.empty()) return -2;
+
+    std::wstring wpart = wout + L".part";
+    HINTERNET session = NULL;
+    HINTERNET connect = NULL;
+    HINTERNET request = NULL;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    int rc = 0;
+    const unsigned long long max_bytes = 200ull * 1024ull * 1024ull;
+
+    session = WinHttpOpen(L"frame-blood/0.137", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session) {
+        session = WinHttpOpen(L"frame-blood/0.137", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    }
+    if (!session) { rc = -3; goto done; }
+    WinHttpSetTimeouts(session, 10000, 10000, 15000, 30000);
+
+    connect = WinHttpConnect(session, whost.c_str(), uc.nPort, 0);
+    if (!connect) { rc = -4; goto done; }
+
+    {
+        DWORD flags = WINHTTP_FLAG_REFRESH;
+        if (uc.nScheme == INTERNET_SCHEME_HTTPS) flags |= WINHTTP_FLAG_SECURE;
+        request = WinHttpOpenRequest(connect, L"GET", wpath.c_str(), NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    }
+    if (!request) { rc = -5; goto done; }
+
+    {
+        DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy));
+    }
+    if (!WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) { rc = -6; goto done; }
+    if (!WinHttpReceiveResponse(request, NULL)) { rc = -7; goto done; }
+
+    {
+        DWORD status = 0;
+        DWORD status_size = sizeof(status);
+        if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size, WINHTTP_NO_HEADER_INDEX)) {
+            rc = -8; goto done;
+        }
+        if (status != 200) { rc = -100 - (int)status; goto done; }
+    }
+
+    file = CreateFileW(wpart.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) { rc = -9; goto done; }
+
+    {
+        std::vector<char> buf(65536);
+        unsigned long long total = 0;
+        for (;;) {
+            DWORD avail = 0;
+            if (!WinHttpQueryDataAvailable(request, &avail)) { rc = -11; goto done; }
+            if (avail == 0) break;
+            while (avail > 0) {
+                DWORD want = avail > 65536 ? 65536 : avail;
+                DWORD got = 0;
+                if (!WinHttpReadData(request, buf.data(), want, &got)) { rc = -11; goto done; }
+                if (got == 0) { avail = 0; break; }
+                if (total + got > max_bytes) { rc = -13; goto done; }
+                DWORD written = 0;
+                if (!WriteFile(file, buf.data(), got, &written, NULL) || written != got) { rc = -10; goto done; }
+                total += got;
+                avail -= got;
+            }
+        }
+    }
+
+    CloseHandle(file);
+    file = INVALID_HANDLE_VALUE;
+    if (!MoveFileExW(wpart.c_str(), wout.c_str(), MOVEFILE_REPLACE_EXISTING)) { rc = -12; goto done; }
+
+done:
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    if (request) WinHttpCloseHandle(request);
+    if (connect) WinHttpCloseHandle(connect);
+    if (session) WinHttpCloseHandle(session);
+    if (rc != 0) DeleteFileW(wpart.c_str());
+    return rc;
+}
+
+/* Small file helper for the UI temp thumbnails (no delete in Blood std Fs). */
+extern "C" int32_t fb_win_file_delete(const char *path_utf8) {
+    if (!path_utf8 || !path_utf8[0]) return -1;
+    std::wstring wpath = fb_utf8_to_wide(path_utf8);
+    if (wpath.empty()) return -1;
+    return DeleteFileW(wpath.c_str()) ? 0 : -1;
 }

@@ -11,10 +11,11 @@ pub struct Settings {
     shuffle: bool = false
     monitor: u64 = 0
     last_image_path: str = ""
+    wallhaven_api_key: str = ""
 }
 
 pub fn default_settings() -> Settings {
-    Settings { dark: true, disabled_sources: [], custom_folders: [], volume: 0, every_secs: 30, shuffle: false, monitor: 0, last_image_path: "" }
+    Settings { dark: true, disabled_sources: [], custom_folders: [], volume: 0, every_secs: 30, shuffle: false, monitor: 0, last_image_path: "", wallhaven_api_key: "" }
 }
 
 pub fn path() -> str needs { std.sys.Env } {
@@ -49,7 +50,7 @@ pub fn save(s: Settings) -> bool needs { std.sys.Fs, std.sys.Env } {
 }
 
 test "settings round-trip" {
-    let s = Settings { dark: false, disabled_sources: ["pictures"], custom_folders: ["C:\\x"], volume: 40, every_secs: 15, shuffle: true, monitor: 2, last_image_path: "C:\\img.png" }
+    let s = Settings { dark: false, disabled_sources: ["pictures"], custom_folders: ["C:\\x"], volume: 40, every_secs: 15, shuffle: true, monitor: 2, last_image_path: "C:\\img.png", wallhaven_api_key: "key123" }
     let text = std.json.encode(s)
     let back = std.json.decode<Settings>(text) ?? default_settings()
     assert !back.dark
@@ -60,6 +61,7 @@ test "settings round-trip" {
     assert back.shuffle
     assert back.monitor == 2
     assert back.last_image_path == "C:\\img.png"
+    assert back.wallhaven_api_key == "key123"
 }
 
 test "settings decode accepts missing fields" {
@@ -70,6 +72,7 @@ test "settings decode accepts missing fields" {
     assert old.disabled_sources.len() == 0
     assert old.monitor == 0
     assert old.last_image_path == ""
+    assert old.wallhaven_api_key == ""
 }
 
 test "settings decode rejects invalid json to defaults" {

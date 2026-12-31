@@ -51,6 +51,10 @@ pub extern service Desktop {
     fn fb_win_pick_file(@ptr initial: [u8], @ptr title: [u8], @ptr filter_name: [u8], @ptr filter_spec: [u8], mut out: [u8]) -> i32 = "fb_win_pick_file";
     @target(os: "windows")
     fn fb_win_set_window_icon(@ptr path: [u8]) -> i32 = "fb_win_set_window_icon";
+    @target(os: "windows")
+    fn fb_win_http_get(@ptr url: [u8], @ptr out_path: [u8]) -> i32 = "fb_win_http_get";
+    @target(os: "windows")
+    fn fb_win_file_delete(@ptr path: [u8]) -> i32 = "fb_win_file_delete";
 }
 
 /// Sets the desktop wallpaper to `path` (absolute). Returns false on failure or non-Windows.
@@ -200,6 +204,28 @@ pub fn pick_file(initial: str, title: str, filter_name: str, filter_spec: str) -
     .Some(std.text.from_utf8_lossy(v[0..len]))
 }
 
+
+/// Blocking HTTP GET into `out_path` (creates `<out>.part` then renames; replaces existing).
+/// Returns 0 on HTTP 200, negative on any failure. Non-Windows returns -1.
+pub fn http_get(url: str, out_path: str) -> i32 needs { frame_blood.win.Desktop } {
+    if !(std.os.target() is .Windows) { return -1 }
+    let ub = std.bytes.Bytes.new()
+    ub.push_str(url)
+    ub.push_byte(0)
+    let ob = std.bytes.Bytes.new()
+    ob.push_str(out_path)
+    ob.push_byte(0)
+    Desktop.fb_win_http_get(ub.view_of(), ob.view_of())
+}
+
+/// Deletes a file (ignores missing). Returns 0 on success.
+pub fn file_delete(path: str) -> i32 needs { frame_blood.win.Desktop } {
+    if !(std.os.target() is .Windows) { return -1 }
+    let pb = std.bytes.Bytes.new()
+    pb.push_str(path)
+    pb.push_byte(0)
+    Desktop.fb_win_file_delete(pb.view_of())
+}
 
 /// Sets the application/window icon from an .ico file. Returns 1 if at least one window got the icon, 0 if no window found, negative on failure.
 pub fn set_window_icon(path: str) -> i32 needs { frame_blood.win.Desktop } {

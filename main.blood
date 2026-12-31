@@ -767,6 +767,25 @@ fn run_preview(raw_path: str, out_path: str, width: u64, height: u64, time_sec: 
     }
 }
 
+fn run_fetch(url: str, raw_out: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, frame_blood.win.Desktop } {
+    if !(std.os.target() is .Windows) {
+        std.sys.Stdio.eprintln("frame-blood: fetch is Windows-only for now")
+        return 1
+    }
+    let out = std.path.resolve(raw_out) ?? raw_out
+    // std.path.parent only splits on '/', so normalize raw Windows separators first.
+    let parent = std.path.parent(out.replace("\\", "/")) ?? "."
+    if !parent.is_empty() && parent != "." {
+        let _ = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let rc = frame_blood.win.http_get(url, out)
+    if rc != 0 {
+        std.sys.Stdio.eprintln("frame-blood: fetch failed ($rc) for $url")
+        return 1
+    }
+    0
+}
+
 fn autostart(action: str) -> u8 needs { std.sys.Stdio, frame_blood.win.Desktop } {
     if !(std.os.target() is .Windows) {
         std.sys.Stdio.eprintln("frame-blood: autostart is Windows-only for now")
@@ -847,6 +866,7 @@ fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs
         .ResumeVideo => run_video_resume()
         .Scene { path, monitor } => run_scene(path, monitor)
         .Preview { path, out, width, height, time_sec } => run_preview(path, out, width, height, time_sec)
+        .Fetch { url, out } => run_fetch(url, out)
         .Status => run_status()
         .Stop => run_stop()
         .Autostart { action } => autostart(action)
