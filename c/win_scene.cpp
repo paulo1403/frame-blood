@@ -826,6 +826,9 @@ struct Texture {
     int w = 0;
     int h = 0;
     bool nearest = false;
+    /* M3.77: TEXI format of the raw pixel decode (8 = RG88, stored raw as (R,G,0,255) so normal
+     * map readers keep the file layout; embedded/image-decoded textures record 0). */
+    uint32_t src_format = 0;
     std::vector<uint8_t> rgba;    /* image 0 (kept as the primary still image) */
     std::vector<TexImage> extra;  /* images 1..n-1 (animated textures) */
     std::vector<TexFrame> frames; /* TEXS frame table; empty for still textures */
@@ -893,6 +896,8 @@ static bool fb_decode_mip_rgba(uint32_t format, const uint8_t *src, size_t src_l
             memcpy(dst + (size_t)y * ow * 4, src + (size_t)y * w * 4, (size_t)ow * 4);
         }
     } else if (format == 8) {
+        /* M3.77: RG88 is stored raw (R, G, 0, 1). WE shaders that treat it as albedo apply
+         * ConvertTextureFormat() -> _sample.rrrg; albedo consumers get that via fb_texture_albedo(). */
         for (int y = 0; y < oh; y++) {
             for (int x = 0; x < ow; x++) {
                 const uint8_t *s = src + ((size_t)y * w + x) * 2;
@@ -1084,6 +1089,7 @@ static bool fb_decode_tex(const uint8_t *d, size_t n, Texture &out, std::string 
     out.w = 0;
     out.h = 0;
     out.nearest = (flags & 0x01) != 0;
+    out.src_format = embedded ? 0 : format; /* embedded FreeImage payloads decode as RGBA */
     out.rgba.clear();
     out.extra.clear();
     out.frames.clear();
@@ -4116,6 +4122,8 @@ struct TexCache {
     const Vfs *vfs = nullptr;
     std::map<std::string, std::shared_ptr<Texture>> ok;
     std::map<std::string, std::string> bad;
+    /* M3.77: RG88 raw texture -> cached albedo copy converted to (r, r, r, g). */
+    std::map<const Texture *, std::shared_ptr<Texture>> albedo;
 };
 
 } // namespace
@@ -9344,6 +9352,37 @@ static std::shared_ptr<Texture> fb_load_texture(TexCache &cache, const std::stri
     return nullptr;
 }
 
+/* M3.77: WE RG88 albedo textures are RGBA=(luminance, alpha) packed in two channels; stock
+ * shaders convert them with ConvertTextureFormat() -> _sample.rrrg (RGB = R, A = G). Convert the
+ * raw (R,G,0,255) decode in place to straight (R,R,R,G). Normal-map readers (sys.normal_tex) keep
+ * the raw texture untouched. */
+static void fb_rg88_to_albedo(std::vector<uint8_t> &px) {
+    for (size_t i = 0; i + 3 < px.size(); i += 4) {
+        const uint8_t r = px[i], g = px[i + 1];
+        px[i + 1] = r;
+        px[i + 2] = r;
+        px[i + 3] = g;
+    }
+}
+
+/* Returns the albedo view of a texture: the same shared_ptr for non-RG88 textures, or a cached
+ * converted copy for RG88 ones (raw texture stays in cache.ok for normal-map consumers). */
+static std::shared_ptr<Texture> fb_texture_albedo(TexCache &cache, const std::shared_ptr<Texture> &t) {
+    if (!t || t->src_format != 8) return t;
+    auto it = cache.albedo.find(t.get());
+    if (it != cache.albedo.end()) return it->second;
+    auto c = std::make_shared<Texture>(*t);
+    fb_rg88_to_albedo(c->rgba);
+    for (TexImage &im : c->extra) fb_rg88_to_albedo(im.rgba);
+    cache.albedo[t.get()] = c;
+    return c;
+}
+
+static std::shared_ptr<Texture> fb_load_texture_albedo(TexCache &cache, const std::string &raw,
+                                                       const std::string &material_path, std::string &err) {
+    return fb_texture_albedo(cache, fb_load_texture(cache, raw, material_path, err));
+}
+
 static void fb_parse_color(const Json *v, double color[3]) {
     double c[3] = {1, 1, 1};
     double t[3] = {0, 0, 0};
@@ -9812,7 +9851,7 @@ static bool fb_load_model3d_binary(const Vfs &vfs, const std::vector<uint8_t> &b
                 }
                 if (!tex_rel.empty()) {
                     std::string terr;
-                    part.tex = fb_load_texture(cache, tex_rel, mat_path.empty() ? mpath : mat_path, terr);
+                    part.tex = fb_load_texture_albedo(cache, tex_rel, mat_path.empty() ? mpath : mat_path, terr);
                 }
             }
         }
@@ -9921,7 +9960,7 @@ static bool fb_load_model3d(const Vfs &vfs, const std::vector<uint8_t> &bytes, c
         }
         if (!tex_rel.empty()) {
             std::string terr;
-            part.tex = fb_load_texture(cache, tex_rel, mat_path.empty() ? mpath : mat_path, terr);
+            part.tex = fb_load_texture_albedo(cache, tex_rel, mat_path.empty() ? mpath : mat_path, terr);
             if (!part.tex || !part.tex->valid_image(0)) {
                 perr = "model texture '" + tex_rel + "' missing";
                 return false;
@@ -17466,7 +17505,7 @@ static bool fb_p_parse(const Vfs &vfs, TexCache &cache, const Json *obj, const s
     }
     if (tex_raw.empty() || tex_raw.rfind("_rt_", 0) == 0) return refuse("particle material needs one texture");
     std::string terr;
-    ps->tex = fb_load_texture(cache, tex_raw, matfile, terr);
+    ps->tex = fb_load_texture_albedo(cache, tex_raw, matfile, terr);
     if (!ps->tex) return refuse(terr);
     if (!normal_raw.empty() && normal_raw.rfind("_rt_", 0) != 0) {
         std::string nterr;
@@ -18668,7 +18707,7 @@ static std::shared_ptr<Texture> fb_load_material_first_texture(const Vfs &vfs, T
         return nullptr;
     }
     std::string terr;
-    std::shared_ptr<Texture> tex = fb_load_texture(cache, tex_raw, mat_path, terr);
+    std::shared_ptr<Texture> tex = fb_load_texture_albedo(cache, tex_raw, mat_path, terr);
     if (!tex) {
         diag.add("%s: %s", label.c_str(), terr.c_str());
         return nullptr;
@@ -19143,7 +19182,7 @@ static int32_t fb_open_scene(const std::string &dir, FbScene &sc, Diag &diag) {
                     std::string terr;
                     std::shared_ptr<Texture> tex;
                     if (!rt_snapshot) {
-                        tex = fb_load_texture(cache, tex_raw, mat_path, terr);
+                        tex = fb_load_texture_albedo(cache, tex_raw, mat_path, terr);
                         if (!tex) {
                             diag.add("%s: %s; layer skipped", label.c_str(), terr.c_str());
                             continue;
@@ -32475,6 +32514,53 @@ extern "C" int32_t fb_win_scene_selftest(void) {
             fb_win_scene_close(fx);
         }
 
+        /* M3.77 RG88 particle albedo: format 8 texture R=luminance, G=alpha must use WE's
+         * ConvertTextureFormat -> (r, r, r, g), additive over clear 0.1 0.2 0.3. */
+        {
+            FbScene *fx = nullptr;
+            const char *dir = "tests/fixtures/we-rg88";
+            char diag[1024];
+            diag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)dir, strlen(dir), &fx, diag, sizeof(diag)) != 0 || !fx) {
+                return -561;
+            }
+            if (strstr(diag, "unsupported") != nullptr || strstr(diag, "ignored") != nullptr ||
+                strstr(diag, "missing") != nullptr) {
+                fb_win_scene_close(fx);
+                return -561;
+            }
+            const int W = 64, H = 36;
+            std::vector<uint8_t> img((size_t)W * H * 4);
+            auto at = [&](int x, int y, int ch) { return (int)img[((size_t)y * W + x) * 4 + ch]; };
+            auto near3 = [&](int x, int y, int R, int G, int B, int tol) {
+                return std::abs(at(x, y, 2) - R) <= tol && std::abs(at(x, y, 1) - G) <= tol &&
+                       std::abs(at(x, y, 0) - B) <= tol;
+            };
+            /* rate 22 / maxcount 1: one live sprite at (32,18) size 16 once t>0 (we-pflags style). */
+            fb_win_scene_set_time(fx, 0.5);
+            if (fb_win_scene_compose(fx, 0.0, 0.0, img.data(), W, H) != 0) {
+                fb_win_scene_close(fx);
+                return -561;
+            }
+            /* oracle tools/calc_rg88.js: left texel (200,128) premult = 200/255*128/255 = 0.393718
+             * added to clear -> 126,151,177 (old raw decode (200,128,0,255) gave 226,179,77). */
+            if (!near3(28, 18, 126, 151, 177, 5)) {
+                fb_win_scene_close(fx);
+                return -562;
+            }
+            /* right texel (100,64) premult = 100/255*64/255 = 0.098424 -> 51,76,102
+             * (old raw decode gave 126,115,77). */
+            if (!near3(36, 18, 51, 76, 102, 5)) {
+                fb_win_scene_close(fx);
+                return -563;
+            }
+            if (!near3(2, 2, 26, 51, 77, 4)) {
+                fb_win_scene_close(fx);
+                return -564;
+            }
+            fb_win_scene_close(fx);
+        }
+
         return 0;
     }
     return 0;
@@ -42437,6 +42523,67 @@ extern "C" int32_t fb_win_scene_gpu_selftest(const uint8_t *project_dir, size_t 
                 }
                 fb_win_scene_gpu_release(pua);
                 fb_win_scene_close(pua);
+            }
+        }
+        /* M3.77 RG88 particle albedo (WE rrrg conversion) GPU vs CPU at 256x144. */
+        if (result == 0) {
+            const char *rgdir = "tests/fixtures/we-rg88";
+            FbScene *rga = nullptr;
+            char rgdiag[1024];
+            rgdiag[0] = '\0';
+            if (fb_win_scene_open((const uint8_t *)rgdir, strlen(rgdir), &rga, rgdiag, sizeof(rgdiag)) != 0 || !rga) {
+                result = -381;
+            } else if (fb_win_scene_gpu_prepare(rga, dev, ctx, nullptr, 0) != 0) {
+                fb_win_scene_close(rga);
+                result = -381;
+            } else {
+                const int Wr = 256, Hr = 144;
+                std::vector<uint8_t> cpur((size_t)Wr * Hr * 4, 0);
+                fb_win_scene_set_time(rga, 0.5);
+                int rc = 0;
+                if (fb_win_scene_gpu_draw(rga, ctx, rtv, Wr, Hr, 0.0, 0.0) != 0) rc = -382;
+                if (rc == 0) {
+                    ctx->CopyResource(staging, target);
+                    D3D11_MAPPED_SUBRESOURCE pm = {};
+                    if (FAILED(ctx->Map(staging, 0, D3D11_MAP_READ, 0, &pm)) || !pm.pData) {
+                        rc = -382;
+                    } else {
+                        if (fb_win_scene_compose(rga, 0.0, 0.0, cpur.data(), Wr, Hr) != 0) rc = -382;
+                        size_t bad = 0;
+                        int md = 0;
+                        if (rc == 0 && !fb_gpu_compare(reinterpret_cast<const uint8_t *>(pm.pData), pm.RowPitch,
+                                                       cpur.data(), Wr, Hr, &bad, &md)) {
+                            fprintf(stderr,
+                                    "fb_win_scene_gpu_selftest: we-rg88: %zu/%d pixels exceed tolerance "
+                                    "(max diff %d)\n",
+                                    bad, Wr * Hr, md);
+                            rc = -383;
+                        }
+                        if (rc == 0) {
+                            /* 256x144 (4x): quad world 24..40 x 10..26 -> px 96..160 x 40..104;
+                             * left x=112, right x=144 on row 72, background (8,8).
+                             * Converted expected: left 126,151,177 right 51,76,102 bg 26,51,77. */
+                            /* target is R8G8B8A8_UNORM (R,G,B order); CPU compose is raw BGRA. */
+                            const uint8_t *grow = reinterpret_cast<const uint8_t *>(pm.pData) + (size_t)72 * pm.RowPitch;
+                            auto gpx = [&](int x, int ch) { return (int)grow[(size_t)x * 4 + ch]; };
+                            auto cpx = [&](int x, int y, int ch) { return (int)cpur[((size_t)y * Wr + x) * 4 + ch]; };
+                            auto near_rgb = [](int B, int G, int R, int eR, int eG, int eB, int tol) {
+                                return std::abs(R - eR) <= tol && std::abs(G - eG) <= tol && std::abs(B - eB) <= tol;
+                            };
+                            if (!near_rgb(gpx(112, 2), gpx(112, 1), gpx(112, 0), 126, 151, 177, 9) ||
+                                !near_rgb(gpx(144, 2), gpx(144, 1), gpx(144, 0), 51, 76, 102, 9) ||
+                                !near_rgb(cpx(112, 72, 0), cpx(112, 72, 1), cpx(112, 72, 2), 126, 151, 177, 5) ||
+                                !near_rgb(cpx(144, 72, 0), cpx(144, 72, 1), cpx(144, 72, 2), 51, 76, 102, 5) ||
+                                !near_rgb(gpx(8, 2), gpx(8, 1), gpx(8, 0), 26, 51, 77, 9) ||
+                                !near_rgb(cpx(8, 8, 0), cpx(8, 8, 1), cpx(8, 8, 2), 26, 51, 77, 5))
+                                rc = -384;
+                        }
+                        ctx->Unmap(staging, 0);
+                    }
+                }
+                result = rc;
+                fb_win_scene_gpu_release(rga);
+                fb_win_scene_close(rga);
             }
         }
 

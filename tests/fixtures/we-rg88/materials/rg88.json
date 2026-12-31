@@ -1,0 +1,1 @@
+{ "passes": [ { "blending": "additive", "shader": "genericparticle", "textures": ["materials/rg88.tex"] } ] }

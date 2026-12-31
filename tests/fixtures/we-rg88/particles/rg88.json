@@ -1,0 +1,16 @@
+{
+  "material": "materials/rg88.json",
+  "maxcount": 1,
+  "starttime": 0.0,
+  "flags": 0,
+  "emitter": [ { "name": "boxrandom", "rate": 22, "origin": "32 18 0", "distancemin": "0 0 0", "distancemax": "0 0 0", "directions": "1 1 0" } ],
+  "initializer": [
+    { "name": "lifetimerandom", "min": 5.0, "max": 5.0 },
+    { "name": "sizerandom", "min": 16.0, "max": 16.0 },
+    { "name": "colorrandom", "min": "255 255 255", "max": "255 255 255" },
+    { "name": "rotationrandom", "min": "0 0 0", "max": "0 0 0" },
+    { "name": "velocityrandom", "min": "0 0 0", "max": "0 0 0" }
+  ],
+  "operator": [ { "name": "movement", "gravity": "0 0 0", "drag": 0.0 } ],
+  "renderer": [ { "name": "sprite" } ]
+}
