@@ -22,7 +22,7 @@ A lightweight native engine that renders the Wallpaper Engine scene format itsel
 
 ## Operating Context
 
-Windows 11 desktop with Steam Workshop content (`steamapps\workshop\content\431960`), Wallpaper Engine projects folders, `Pictures\frame-blood`, user Pictures/Videos and custom folders. The engine runs wallpaper hosts detached behind desktop icons (tray icon) and persists state in `%APPDATA%\frame-blood\` (`host.json`, `host.cmd`, `ui.json`); the panel renders previews through `frame-blood preview` and caches them in `%LOCALAPPDATA%\frame-blood\thumbs`. UI text is English.
+Windows 11 desktop with Steam Workshop content (`steamapps\workshop\content\431960`), Wallpaper Engine projects folders, `Pictures\frame-blood`, user Pictures/Videos and custom folders. The engine runs wallpaper hosts detached behind desktop icons (tray icon) and persists state in `%APPDATA%\frame-blood\` (`host.json`/`host.cmd` for an all-displays host, `host-<N>.json`/`host-<N>.cmd` per display N, `ui.json`); the panel renders previews through `frame-blood preview` and caches them in `%LOCALAPPDATA%\frame-blood\thumbs`. UI text is English.
 
 ## Capabilities and Constraints
 

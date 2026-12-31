@@ -91,8 +91,6 @@ typedef struct FbDesktop {
     int tray_added;
     int pending_action; /* 0 none, 1 toggle-pause, 2 next, 3 quit */
     int user_paused;
-    /* single-instance guard (named mutex held for the life of the host) */
-    HANDLE instance_mutex;
 } FbDesktop;
 
 static const wchar_t *FB_CLASS = L"FrameBloodHost";
@@ -688,30 +686,11 @@ static void fb_tray_destroy(FbDesktop *d) {
 
 /* ---------------- public C entry points ---------------- */
 
-/* One frame-blood host per session. Returns the owned mutex or NULL (message printed). */
-static HANDLE fb_acquire_instance_mutex(void) {
-    HANDLE m = CreateMutexW(NULL, TRUE, L"Local\\FrameBloodInstance");
-    if (!m) {
-        fprintf(stderr, "frame-blood: could not create the single-instance mutex\n");
-        return NULL;
-    }
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        CloseHandle(m);
-        fprintf(stderr, "frame-blood: another frame-blood instance is already running\n");
-        return NULL;
-    }
-    return m;
-}
-
+/* M3.74: one host process per display; multiple hosts coexist (each owns its hidden
+ * per-monitor windows and only shows the monitors it targets). No single-instance mutex. */
 extern "C" uint64_t fb_win_desktop_create(void) {
-    HANDLE instance = fb_acquire_instance_mutex();
-    if (!instance) return 0;
-
     HWND progman = FindWindowW(L"Progman", NULL);
-    if (!progman) {
-        CloseHandle(instance);
-        return 0;
-    }
+    if (!progman) return 0;
 
     /* Ask Explorer to (re)build the wallpaper layer (both known parameter forms). */
     DWORD_PTR ignored = 0;
@@ -731,18 +710,13 @@ extern "C" uint64_t fb_win_desktop_create(void) {
         wc.lpszClassName = FB_CLASS;
         wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
         if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
-            CloseHandle(instance);
             return 0;
         }
         fb_registered = 1;
     }
 
     FbDesktop *d = (FbDesktop *)calloc(1, sizeof(FbDesktop));
-    if (!d) {
-        CloseHandle(instance);
-        return 0;
-    }
-    d->instance_mutex = instance;
+    if (!d) return 0;
     d->raised = raised;
     d->parent = raised ? progman : fb_find_classic_parent(progman);
     d->insert_after = defview;
@@ -759,7 +733,6 @@ extern "C" uint64_t fb_win_desktop_create(void) {
         FbMonitor *m = fb_create_monitor(d, &ml.rect[i]);
         if (!m) {
             for (int j = 0; j < d->count; j++) fb_free_monitor(d->mon[j]);
-            CloseHandle(d->instance_mutex);
             free(d);
             return 0;
         }
@@ -1255,10 +1228,6 @@ extern "C" void fb_win_desktop_destroy(uint64_t handle) {
     if (!d) return;
     fb_tray_destroy(d);
     for (int i = 0; i < d->count; i++) fb_free_monitor(d->mon[i]);
-    if (d->instance_mutex) {
-        ReleaseMutex(d->instance_mutex);
-        CloseHandle(d->instance_mutex);
-    }
     free(d);
 }
 

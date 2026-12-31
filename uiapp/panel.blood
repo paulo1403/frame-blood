@@ -77,15 +77,15 @@ priv struct Model {
     dock_target_key: str = ""
     dock_uploaded_key: str = ""
     dock_need_upload: bool = false
-    host: Option<frame_blood.hostctl.HostState> = .None
-    host_fresh: bool = false
+    states: Vec<frame_blood.hostctl.HostState> = []
     monitor_count: u64 = 1
-    play_pending_path: str = ""
-    play_pending_label: str = ""
-    play_pending_since_tick: u64 = 0
-    play_pending_dock_key: str = ""
-    play_pending_dock_uploaded_key: str = ""
-    play_pending_dock_need_upload: bool = false
+    pending_monitor: u64 = u64.MAX
+    pending_path: str = ""
+    pending_label: str = ""
+    pending_since_tick: u64 = 0
+    pending_dock_key: str = ""
+    pending_dock_uploaded_key: str = ""
+    pending_dock_need_upload: bool = false
     static_applied_path: str = ""
     static_applied_label: str = ""
     static_dock_key: str = ""
@@ -200,12 +200,7 @@ fn create_model() -> Model needs { std.sys.Fs, std.sys.Env, std.sys.Process, fra
     auto_select_page(mut model)
     reset_preview_queue(mut model)
     model.preview_needs_schedule = model.preview_pending
-    refresh_host(mut model)
-    if model.host_fresh && model.host is .Some(_) {
-        model.dock_need_upload = true
-        let key = match model.host { .Some(st) => frame_blood_ui.preview.cache_key(st.path, frame_blood_ui.preview.PREVIEW_W, frame_blood_ui.preview.PREVIEW_H), .None => "" }
-        model.dock_target_key = key
-    }
+    refresh_hosts(mut model)
     try_set_icon(mut model)
     model
 }
@@ -221,27 +216,32 @@ fn recompute_filter(mut s: Model) {
     s.filtered = frame_blood_ui.sources.filter(s.entries, kf, sf, s.search_query)
 }
 
-fn refresh_host(mut s: Model) needs { std.sys.Fs, std.sys.Env } {
-    match frame_blood.hostctl.read_state() {
+fn refresh_hosts(mut s: Model) needs { std.sys.Fs, std.sys.Env } {
+    let all = frame_blood.hostctl.read_states()
+    let now = frame_blood.hostctl.now_ms()
+    let fresh: Vec<frame_blood.hostctl.HostState> = []
+    for st in all {
+        if frame_blood.hostctl.is_fresh(st, now) {
+            fresh.push(st.clone())
+        }
+    }
+    s.states = fresh
+    match frame_blood_ui.hosts.state_for_target(s.monitor_count, s.states, s.settings.monitor) {
         .Some(st) => {
-            let now = frame_blood.hostctl.now_ms()
-            if frame_blood.hostctl.is_fresh(st, now) {
-                let key = frame_blood_ui.preview.cache_key(st.path, frame_blood_ui.preview.PREVIEW_W, frame_blood_ui.preview.PREVIEW_H)
-                if key != s.dock_target_key {
-                    s.dock_target_key = key.clone()
-                    s.dock_need_upload = true
-                }
-                s.host = .Some(st)
-                s.host_fresh = true
-            } else {
-                s.host = .None
-                s.host_fresh = false
+            let key = frame_blood_ui.preview.cache_key(st.path, frame_blood_ui.preview.PREVIEW_W, frame_blood_ui.preview.PREVIEW_H)
+            if key != s.dock_target_key {
+                s.dock_target_key = key.clone()
+                s.dock_need_upload = true
             }
         }
-        .None => {
-            s.host = .None
-            s.host_fresh = false
-        }
+        .None => ()
+    }
+}
+
+fn stop_overlapping_hosts(mut s: Model) needs { std.sys.Fs, std.sys.Env } {
+    let targets = frame_blood_ui.hosts.overlapping_monitors(s.states, s.settings.monitor)
+    for m in targets {
+        let _ = frame_blood.hostctl.send_to(m, "stop")
     }
 }
 
@@ -369,33 +369,31 @@ fn do_uploads(mut s: Model, mut sh: ui.Window) needs { std.sys.Fs, std.sys.Env, 
     }
     if s.dock_need_upload {
         s.dock_need_upload = false
-        if s.host_fresh {
-            match s.host {
-                .Some(st) => {
-                    let path = st.path.clone()
-                    match frame_blood_ui.preview.ensure_preview(s.engine_exe.clone(), path, frame_blood_ui.preview.PREVIEW_W, frame_blood_ui.preview.PREVIEW_H) {
-                        .Some(bytes) => {
-                            let ok = sh.upload_external(ui.ExternalSlot { raw: 14u32 }, bytes.view_of(), frame_blood_ui.preview.PREVIEW_W, frame_blood_ui.preview.PREVIEW_H, ui.PixelOrder.Bgra8)
-                            if ok { s.dock_uploaded_key = s.dock_target_key.clone() }
-                            else { s.dock_uploaded_key = "" }
-                        }
-                        .None => { s.dock_uploaded_key = "" }
+        match frame_blood_ui.hosts.state_for_target(s.monitor_count, s.states, s.settings.monitor) {
+            .Some(st) => {
+                let path = st.path.clone()
+                match frame_blood_ui.preview.ensure_preview(s.engine_exe.clone(), path, frame_blood_ui.preview.PREVIEW_W, frame_blood_ui.preview.PREVIEW_H) {
+                    .Some(bytes) => {
+                        let ok = sh.upload_external(ui.ExternalSlot { raw: 14u32 }, bytes.view_of(), frame_blood_ui.preview.PREVIEW_W, frame_blood_ui.preview.PREVIEW_H, ui.PixelOrder.Bgra8)
+                        if ok { s.dock_uploaded_key = s.dock_target_key.clone() }
+                        else { s.dock_uploaded_key = "" }
                     }
+                    .None => { s.dock_uploaded_key = "" }
                 }
-                .None => ()
             }
+            .None => ()
         }
-    } else if s.play_pending_dock_need_upload && !s.play_pending_path.is_empty() {
-        s.play_pending_dock_need_upload = false
-        let path = s.play_pending_path.clone()
-        let key = s.play_pending_dock_key.clone()
+    } else if s.pending_dock_need_upload && !s.pending_path.is_empty() {
+        s.pending_dock_need_upload = false
+        let path = s.pending_path.clone()
+        let key = s.pending_dock_key.clone()
         match frame_blood_ui.preview.ensure_preview(s.engine_exe.clone(), path, frame_blood_ui.preview.PREVIEW_W, frame_blood_ui.preview.PREVIEW_H) {
             .Some(bytes) => {
                 let ok = sh.upload_external(ui.ExternalSlot { raw: 14u32 }, bytes.view_of(), frame_blood_ui.preview.PREVIEW_W, frame_blood_ui.preview.PREVIEW_H, ui.PixelOrder.Bgra8)
-                if ok { s.play_pending_dock_uploaded_key = key.clone() }
-                else { s.play_pending_dock_uploaded_key = "" }
+                if ok { s.pending_dock_uploaded_key = key.clone() }
+                else { s.pending_dock_uploaded_key = "" }
             }
-            .None => { s.play_pending_dock_uploaded_key = "" }
+            .None => { s.pending_dock_uploaded_key = "" }
         }
     } else if s.static_need_upload && !s.static_applied_path.is_empty() {
         s.static_need_upload = false
@@ -462,7 +460,7 @@ fn start_media_kind(s: Model, kind: frame_blood.library.MediaKind, path: str) ->
     spawn_engine(move args)
 }
 
-fn do_play(mut s: Model) needs { std.sys.Process, std.sys.Fs } {
+fn do_play(mut s: Model) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     if !s.has_selection || s.selected_path.is_empty() {
         notice(mut s, "Nothing selected", "Pick a wallpaper from the gallery first.", .Warning)
         return
@@ -471,17 +469,21 @@ fn do_play(mut s: Model) needs { std.sys.Process, std.sys.Fs } {
         .Some(e) => e
         .None => { notice(mut s, "Nothing selected", "Pick a wallpaper.", .Warning); return }
     }
-    s.play_pending_path = entry.path.clone()
-    s.play_pending_label = entry.label.clone()
-    s.play_pending_since_tick = s.tick_count
-    s.play_pending_dock_key = frame_blood_ui.preview.cache_key(entry.path, frame_blood_ui.preview.PREVIEW_W, frame_blood_ui.preview.PREVIEW_H)
-    s.play_pending_dock_uploaded_key = ""
-    s.play_pending_dock_need_upload = true
+    let target = s.settings.monitor
+    stop_overlapping_hosts(mut s)
+    s.pending_monitor = target
+    s.pending_path = entry.path.clone()
+    s.pending_label = entry.label.clone()
+    s.pending_since_tick = s.tick_count
+    s.pending_dock_key = frame_blood_ui.preview.cache_key(entry.path, frame_blood_ui.preview.PREVIEW_W, frame_blood_ui.preview.PREVIEW_H)
+    s.pending_dock_uploaded_key = ""
+    s.pending_dock_need_upload = true
     if start_media_kind(s, entry.kind, entry.path) {
     } else {
-        s.play_pending_path = ""
-        s.play_pending_label = ""
-        s.play_pending_dock_need_upload = false
+        s.pending_monitor = u64.MAX
+        s.pending_path = ""
+        s.pending_label = ""
+        s.pending_dock_need_upload = false
         notice(mut s, "Could not start the host", entry.path, .Danger)
     }
 }
@@ -562,7 +564,7 @@ fn sidebar_view(s: Model, mut v: ui.View<Msg>) {
         if !s.engine_present {
             hero.chip(mut v, "eng", "Engine not found", t, hero.Chip { color: .Warning })
         }
-        hero.description(mut v, "ver", "v0.135.0", t)
+        hero.description(mut v, "ver", "v0.136.0", t)
     }
 }
 
@@ -687,85 +689,124 @@ fn detail_pane(s: Model, mut v: ui.View<Msg>) needs { std.sys.Fs } {
             hero.heading(mut v, "dtitle", "Select a wallpaper", t, .H3)
             hero.description(mut v, "dmeta", "Pick a tile to see details", t)
         }
-        // display chips
+        // display chips (select the target display; persisted in settings.monitor)
         v.row("displays", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-            let active_monitor = if s.host_fresh {
-                match s.host { .Some(st) => st.monitor, .None => s.settings.monitor }
-            } else { s.settings.monitor }
-            let all_active = active_monitor == 0
-            hero.button(mut v, "disp_all", "All displays", t, hero.Button { variant: if all_active { .Primary } else { .Ghost }, size: .Sm, disabled: s.host_fresh }, .SetMonitor { index: 0 })
+            let sel = s.settings.monitor
+            let all_active = sel == 0
+            hero.button(mut v, "disp_all", "All displays", t, hero.Button { variant: if all_active { .Primary } else { .Ghost }, size: .Sm }, .SetMonitor { index: 0 })
             let mc = if s.monitor_count == 0 { 1 } else { s.monitor_count }
             let i: u64 = 1
             while i <= mc {
-                let active = active_monitor == i
-                hero.button(mut v, "disp_${i}", "Display ${i}", t, hero.Button { variant: if active { .Primary } else { .Ghost }, size: .Sm, disabled: s.host_fresh }, .SetMonitor { index: i })
+                let active = sel == i
+                hero.button(mut v, "disp_${i}", "Display ${i}", t, hero.Button { variant: if active { .Primary } else { .Ghost }, size: .Sm }, .SetMonitor { index: i })
                 i += 1
+            }
+        }
+        // per-display status list: what plays on each display (click a row to select that display)
+        let mc_list = if s.monitor_count == 0 { 1 } else { s.monitor_count }
+        let has_all = frame_blood_ui.hosts.host_at(s.states, 0) is .Some(_)
+        if mc_list >= 2 || has_all {
+            v.col("displist", ui.Box { gap: 2.0 }) { mut v =>
+                if has_all {
+                    let row_text = match frame_blood_ui.hosts.host_at(s.states, 0) {
+                        .Some(st) => {
+                            let state_word = if st.paused { "Paused" } else { "Playing" }
+                            let short = frame_blood_ui.paging.truncate_label(st.title.clone(), 24)
+                            "All displays - ${short} - ${state_word}"
+                        }
+                        .None => "All displays - empty"
+                    }
+                    hero.button(mut v, "disprow_all", row_text, t, hero.Button { variant: if s.settings.monitor == 0 { .Outline } else { .Ghost }, size: .Sm, full_width: true }, .SetMonitor { index: 0 })
+                }
+                if mc_list >= 2 {
+                    let di: u64 = 1
+                    while di <= mc_list {
+                        let row_text = match frame_blood_ui.hosts.state_for_target(s.monitor_count, s.states, di) {
+                            .Some(st) => {
+                                let state_word = if st.paused { "Paused" } else { "Playing" }
+                                let short = frame_blood_ui.paging.truncate_label(st.title.clone(), 24)
+                                "Display ${di} - ${short} - ${state_word}"
+                            }
+                            .None => "Display ${di} - empty"
+                        }
+                        hero.button(mut v, "disprow_${di}", row_text, t, hero.Button { variant: if s.settings.monitor == di { .Outline } else { .Ghost }, size: .Sm, full_width: true }, .SetMonitor { index: di })
+                        di += 1
+                    }
+                }
             }
         }
         // Play + Apply
         v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            let tile_pending = !s.play_pending_path.is_empty() && s.has_selection && s.play_pending_path == s.selected_path
+            let pending_here = s.pending_monitor == s.settings.monitor && !s.pending_path.is_empty()
+            let tile_pending = pending_here && s.has_selection && s.pending_path == s.selected_path
             let play_label = if tile_pending { "Starting…" } else { "Play" }
             let play_disabled = !s.engine_present || tile_pending || !s.has_selection
             hero.button(mut v, "play", play_label, t, hero.Button { variant: .Primary, size: .Md, icon: .Some(.Play), disabled: play_disabled, full_width: true }, .Play)
             let apply_disabled = !s.has_selection || !s.engine_present || (match selected_entry(s) { .Some(e) => e.kind != frame_blood.library.MediaKind.Image, .None => true })
             hero.button(mut v, "apply", "Apply", t, hero.Button { variant: .Outline, size: .Md, icon: .Some(.Monitor), disabled: apply_disabled }, .Apply)
         }
-        // status area
-        let host_active = s.host_fresh
-        let pending_starting = !host_active && !s.play_pending_path.is_empty()
-        let static_applied = !host_active && !pending_starting && !s.static_applied_path.is_empty() && (std.sys.Fs.exists(s.static_applied_path) ?? false)
-        if host_active {
-            v.col("status", ui.Box { gap: 6.0, pad: ui.Insets.all(10.0), style: v.style(ui.Style { bg: .Some(hero.ink(t.surface_secondary)), border: .Some(hero.ink(t.border)), border_w: 1.0, radius: 10.0 }) }) { mut v =>
-                match s.host {
-                    .Some(st) => {
-                        let label = if st.paused { "Paused" } else { "Playing" }
-                        hero.chip(mut v, "status", label, t, hero.Chip { color: if st.paused { .Warning } else { .Success }, variant: .Primary })
-                        let am = st.monitor
-                        let target_text = if am > 0 { "On: Display ${am}" } else { "On: All displays" }
-                        hero.description(mut v, "target", target_text, t)
-                        if st.count > 1 {
-                            hero.description(mut v, "count", "${st.index + 1} of ${st.count}", t)
-                        }
-                        // now-playing thumb
-                        let show_img = s.dock_uploaded_key == s.dock_target_key && !s.dock_target_key.is_empty()
-                        if show_img {
-                            v.image("npthumb", ui.Size { w: 120.0, h: 67.5 }, ui.ImageId.external(ui.ExternalSlot { raw: 14u32 }))
-                        }
-                        let paused = st.paused
-                        let pause_icon = if paused { hero.theme.IconName.Play } else { hero.theme.IconName.Pause }
-                        let pause_label = if paused { "Resume" } else { "Pause" }
-                        hero.button(mut v, "pause", pause_label, t, hero.Button { variant: .Outline, size: .Sm, icon: .Some(pause_icon) }, .DockPause)
-                        let next_disabled = !(st.kind == "live" && st.count > 1)
-                        hero.button(mut v, "next", "Next", t, hero.Button { variant: .Outline, size: .Sm, icon: .Some(.SkipForward), disabled: next_disabled }, .DockNext)
-                        hero.button(mut v, "stop", "Stop", t, hero.Button { variant: .Danger, size: .Sm, icon: .Some(.Square) }, .DockStop)
-                        let vol = st.volume
-                        hero.button(mut v, "voldown", "-", t, hero.Button { variant: .Ghost, size: .Sm }, .DockVolume { value: if vol >= 10 { (vol - 10).to_f32() } else { 0.0 } })
-                        hero.description(mut v, "vol", "Vol ${vol}", t)
-                        hero.button(mut v, "volup", "+", t, hero.Button { variant: .Ghost, size: .Sm }, .DockVolume { value: if vol <= 90 { (vol + 10).to_f32() } else { 100.0 } })
+        // status area: Now Playing for the selected display target
+        let eff = frame_blood_ui.hosts.state_for_target(s.monitor_count, s.states, s.settings.monitor)
+        let pending_here = s.pending_monitor == s.settings.monitor && !s.pending_path.is_empty()
+        let other_hosts = s.states.len() > 0
+        let static_applied = !s.static_applied_path.is_empty() && (std.sys.Fs.exists(s.static_applied_path) ?? false)
+        match eff {
+            .Some(st) => {
+                v.col("status", ui.Box { gap: 6.0, pad: ui.Insets.all(10.0), style: v.style(ui.Style { bg: .Some(hero.ink(t.surface_secondary)), border: .Some(hero.ink(t.border)), border_w: 1.0, radius: 10.0 }) }) { mut v =>
+                    let label = if st.paused { "Paused" } else { "Playing" }
+                    hero.chip(mut v, "status", label, t, hero.Chip { color: if st.paused { .Warning } else { .Success }, variant: .Primary })
+                    hero.description(mut v, "nptitle", st.title.clone(), t)
+                    let am = st.monitor
+                    let target_text = if am > 0 { "On: Display ${am}" } else { "On: All displays" }
+                    hero.description(mut v, "target", target_text, t)
+                    if st.count > 1 {
+                        hero.description(mut v, "count", "${st.index + 1} of ${st.count}", t)
                     }
-                    .None => ()
+                    // now-playing thumb
+                    let show_img = s.dock_uploaded_key == s.dock_target_key && !s.dock_target_key.is_empty()
+                    if show_img {
+                        v.image("npthumb", ui.Size { w: 120.0, h: 67.5 }, ui.ImageId.external(ui.ExternalSlot { raw: 14u32 }))
+                    }
+                    let paused = st.paused
+                    let pause_icon = if paused { hero.theme.IconName.Play } else { hero.theme.IconName.Pause }
+                    let pause_label = if paused { "Resume" } else { "Pause" }
+                    hero.button(mut v, "pause", pause_label, t, hero.Button { variant: .Outline, size: .Sm, icon: .Some(pause_icon) }, .DockPause)
+                    let next_disabled = !(st.kind == "live" && st.count > 1)
+                    hero.button(mut v, "next", "Next", t, hero.Button { variant: .Outline, size: .Sm, icon: .Some(.SkipForward), disabled: next_disabled }, .DockNext)
+                    hero.button(mut v, "stop", "Stop", t, hero.Button { variant: .Danger, size: .Sm, icon: .Some(.Square) }, .DockStop)
+                    let vol = st.volume
+                    hero.button(mut v, "voldown", "-", t, hero.Button { variant: .Ghost, size: .Sm }, .DockVolume { value: if vol >= 10 { (vol - 10).to_f32() } else { 0.0 } })
+                    hero.description(mut v, "vol", "Vol ${vol}", t)
+                    hero.button(mut v, "volup", "+", t, hero.Button { variant: .Ghost, size: .Sm }, .DockVolume { value: if vol <= 90 { (vol + 10).to_f32() } else { 100.0 } })
                 }
             }
-        } else if pending_starting {
-            v.col("status", ui.Box { gap: 6.0, pad: ui.Insets.all(10.0), style: v.style(ui.Style { bg: .Some(hero.ink(t.surface_secondary)), border: .Some(hero.ink(t.border)), border_w: 1.0, radius: 10.0 }) }) { mut v =>
-                hero.chip(mut v, "status", "Starting…", t, hero.Chip { color: .Warning })
-                hero.description(mut v, "stitle", s.play_pending_label.clone(), t)
-                let am = s.settings.monitor
-                let target_text = if am > 0 { "On: Display ${am}" } else { "On: All displays" }
-                hero.description(mut v, "starget", target_text, t)
-            }
-        } else if static_applied {
-            v.col("status", ui.Box { gap: 6.0, pad: ui.Insets.all(10.0), style: v.style(ui.Style { bg: .Some(hero.ink(t.surface_secondary)), border: .Some(hero.ink(t.border)), border_w: 1.0, radius: 10.0 }) }) { mut v =>
-                hero.chip(mut v, "status", "Applied", t, hero.Chip { color: .Success, variant: .Primary })
-                hero.description(mut v, "stitle", "Desktop image · ${s.static_applied_label}", t)
-                let show_img = s.static_dock_uploaded_key == s.static_dock_key && !s.static_dock_key.is_empty()
-                if show_img {
-                    v.image("npthumb", ui.Size { w: 120.0, h: 67.5 }, ui.ImageId.external(ui.ExternalSlot { raw: 14u32 }))
+            .None => {
+                if pending_here {
+                    v.col("status", ui.Box { gap: 6.0, pad: ui.Insets.all(10.0), style: v.style(ui.Style { bg: .Some(hero.ink(t.surface_secondary)), border: .Some(hero.ink(t.border)), border_w: 1.0, radius: 10.0 }) }) { mut v =>
+                        hero.chip(mut v, "status", "Starting…", t, hero.Chip { color: .Warning })
+                        hero.description(mut v, "stitle", s.pending_label.clone(), t)
+                        let am = s.settings.monitor
+                        let target_text = if am > 0 { "On: Display ${am}" } else { "On: All displays" }
+                        hero.description(mut v, "starget", target_text, t)
+                    }
+                } else {
+                    if other_hosts {
+                        hero.description(mut v, "idle", "Nothing on this display", t)
+                    }
+                    if static_applied {
+                        v.col("status", ui.Box { gap: 6.0, pad: ui.Insets.all(10.0), style: v.style(ui.Style { bg: .Some(hero.ink(t.surface_secondary)), border: .Some(hero.ink(t.border)), border_w: 1.0, radius: 10.0 }) }) { mut v =>
+                            hero.chip(mut v, "status", "Applied", t, hero.Chip { color: .Success, variant: .Primary })
+                            hero.description(mut v, "stitle", "Desktop image · ${s.static_applied_label}", t)
+                            let show_img = s.static_dock_uploaded_key == s.static_dock_key && !s.static_dock_key.is_empty()
+                            if show_img {
+                                v.image("npthumb", ui.Size { w: 120.0, h: 67.5 }, ui.ImageId.external(ui.ExternalSlot { raw: 14u32 }))
+                            }
+                        }
+                    } else if !other_hosts {
+                        hero.description(mut v, "idle", "Not running", t)
+                    }
                 }
             }
-        } else {
-            hero.description(mut v, "idle", "Not running", t)
         }
         if !s.engine_present {
             hero.chip(mut v, "eng", "Engine not found", t, hero.Chip { color: .Warning })
@@ -853,7 +894,7 @@ fn settings_view(s: Model, mut v: ui.View<Msg>) {
         v.row("badges", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             hero.chip(mut v, "ui", "BloodHeroUI 0.1.4", t, hero.Chip { color: .Accent, icon: .Some(.Sparkles) })
             hero.chip(mut v, "engine", "Blood 0.0.23", t, hero.Chip { icon: .Some(.Layers) })
-            hero.chip(mut v, "ver", "v0.135.0", t, hero.Chip {})
+            hero.chip(mut v, "ver", "v0.136.0", t, hero.Chip {})
         }
     }
 }
@@ -885,27 +926,28 @@ fn handle(mut s: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         .SetSourceFilter { source } => { s.source_filter = source; apply_filter_change(mut s) }
         .Tick => {
             s.tick_count += 1
-            refresh_host(mut s)
+            refresh_hosts(mut s)
             try_set_icon(mut s)
-            if s.host_fresh && s.host is .Some(_) {
-                let key = match s.host { .Some(st) => frame_blood_ui.preview.cache_key(st.path, frame_blood_ui.preview.PREVIEW_W, frame_blood_ui.preview.PREVIEW_H), .None => "" }
-                if !key.is_empty() && key != s.dock_target_key {
-                    s.dock_target_key = key
-                    s.dock_need_upload = true
-                }
-                if !s.play_pending_path.is_empty() {
-                    s.play_pending_path = ""
-                    s.play_pending_label = ""
-                    s.play_pending_dock_need_upload = false
-                    notice(mut s, "Wallpaper started", match s.host { .Some(st) => st.title.clone(), .None => "" }, .Success)
-                }
-            } else if !s.play_pending_path.is_empty() {
-                if s.tick_count - s.play_pending_since_tick >= 5 {
-                    let label = s.play_pending_label.clone()
-                    s.play_pending_path = ""
-                    s.play_pending_label = ""
-                    s.play_pending_dock_need_upload = false
-                    notice(mut s, "Could not start ${label}", "Check the tray or Settings.", .Danger)
+            if s.pending_monitor != u64.MAX {
+                let target = s.pending_monitor
+                match frame_blood_ui.hosts.host_at(s.states, target) {
+                    .Some(st) => {
+                        s.pending_monitor = u64.MAX
+                        s.pending_path = ""
+                        s.pending_label = ""
+                        s.pending_dock_need_upload = false
+                        notice(mut s, "Wallpaper started", st.title.clone(), .Success)
+                    }
+                    .None => {
+                        if s.tick_count - s.pending_since_tick >= 5 {
+                            let label = s.pending_label.clone()
+                            s.pending_monitor = u64.MAX
+                            s.pending_path = ""
+                            s.pending_label = ""
+                            s.pending_dock_need_upload = false
+                            notice(mut s, "Could not start ${label}", "Check the tray or Settings.", .Danger)
+                        }
+                    }
                 }
             }
             if s.preview_needs_schedule && s.preview_pending {
@@ -916,25 +958,37 @@ fn handle(mut s: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         .ToggleMode => toggle_theme(mut s)
         .ToggleAutostart => do_toggle_autostart(mut s)
         .DockPause => {
-            let _ = frame_blood.hostctl.send("toggle_pause")
-            refresh_host(mut s)
+            match frame_blood_ui.hosts.state_for_target(s.monitor_count, s.states, s.settings.monitor) {
+                .Some(st) => { let _ = frame_blood.hostctl.send_to(st.monitor, "toggle_pause") }
+                .None => ()
+            }
+            refresh_hosts(mut s)
         }
         .DockNext => {
-            let _ = frame_blood.hostctl.send("next")
-            refresh_host(mut s)
+            match frame_blood_ui.hosts.state_for_target(s.monitor_count, s.states, s.settings.monitor) {
+                .Some(st) => { let _ = frame_blood.hostctl.send_to(st.monitor, "next") }
+                .None => ()
+            }
+            refresh_hosts(mut s)
         }
         .DockStop => {
-            let _ = frame_blood.hostctl.send("stop")
-            refresh_host(mut s)
+            match frame_blood_ui.hosts.state_for_target(s.monitor_count, s.states, s.settings.monitor) {
+                .Some(st) => { let _ = frame_blood.hostctl.send_to(st.monitor, "stop") }
+                .None => ()
+            }
+            refresh_hosts(mut s)
         }
         .DockVolume { value } => {
             let vol = value.to_u64()
             let v = vol
             if v > 100 { v = 100 }
-            let _ = frame_blood.hostctl.send("volume ${v}")
+            match frame_blood_ui.hosts.state_for_target(s.monitor_count, s.states, s.settings.monitor) {
+                .Some(st) => { let _ = frame_blood.hostctl.send_to(st.monitor, "volume ${v}") }
+                .None => ()
+            }
             s.settings.volume = v
             let _ = frame_blood_ui.settings.save(s.settings)
-            refresh_host(mut s)
+            refresh_hosts(mut s)
         }
         .RotationPathInput { value } => s.rotation_path = value
         .RotationEveryInput { value } => s.rotation_every = value
@@ -989,12 +1043,13 @@ fn handle(mut s: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
                 if s.settings.monitor > 0 { a.push("--monitor"); a.push("${s.settings.monitor}") }
                 a
             }
+            stop_overlapping_hosts(mut s)
             if spawn_engine(move args) {
                 notice(mut s, "Rotation started", path, .Success)
             } else {
                 notice(mut s, "Could not start the host", path, .Danger)
             }
-            refresh_host(mut s)
+            refresh_hosts(mut s)
         }
         .BrowseRotationFolder => {
             match frame_blood.win.pick_folder(s.rotation_path, "Choose a rotation folder") {
@@ -1117,6 +1172,7 @@ fn handle(mut s: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             let idx = if index > mc { mc } else { index }
             s.settings.monitor = idx
             let _ = frame_blood_ui.settings.save(s.settings)
+            refresh_hosts(mut s)
         }
         .LoadNextPreview => {
             if !s.engine_present { s.preview_pending = false; return }
@@ -1178,7 +1234,7 @@ pub fn open() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, frame_bloo
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     let model = create_model()
-    refresh_host(mut model)
+    refresh_hosts(mut model)
     let opened = false
     let clean = true
     defer { if !clean { r.abort_turn() } }

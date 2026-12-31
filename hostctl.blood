@@ -1,4 +1,6 @@
 /// Host state + command file helpers shared by live/video/scene hosts.
+/// One host per target display: monitor 0 (all displays) uses host.json/host.cmd,
+/// monitor N (1-based) uses host-<N>.json/host-<N>.cmd.
 namespace frame_blood.hostctl
 
 @derive(std.Json)
@@ -16,6 +18,7 @@ pub struct HostState {
     monitors: u64 = 0
     monitor: u64 = 0
     heartbeat_ms: u64 = 0
+    token: u64 = 0
 }
 
 pub fn encode(s: HostState) -> str {
@@ -46,32 +49,84 @@ pub fn split_commands(text: str) -> Vec<str> {
     out
 }
 
+pub fn state_file_name(monitor: u64) -> str {
+    if monitor == 0 { "host.json".clone() } else { "host-${monitor}.json" }
+}
+
+pub fn cmd_file_name(monitor: u64) -> str {
+    if monitor == 0 { "host.cmd".clone() } else { "host-${monitor}.cmd" }
+}
+
+/// Monitor index encoded by a host state file name, or `.None` for any other name.
+pub fn state_file_monitor(name: str) -> Option<u64> {
+    if name == state_file_name(0) { return .Some(0) }
+    if !name.starts_with("host-") || !name.ends_with(".json") { return .None }
+    if name.len() < 11 { return .None }
+    let mid = name[5..name.len() - 5]
+    let n = try { std.num.parse_u64(mid)? } catch {
+        std.Overflow { .. } => { return .None }
+        std.Malformed { .. } => { return .None }
+    }
+    if n == 0 { return .None }
+    if state_file_name(n) != name { return .None }
+    .Some(n)
+}
+
 pub fn state_path() -> str needs { std.sys.Env } {
-    frame_blood.config.config_file("host.json")
+    state_path_for(0)
 }
 
 pub fn cmd_path() -> str needs { std.sys.Env } {
-    frame_blood.config.config_file("host.cmd")
+    cmd_path_for(0)
 }
 
-pub fn write_state(s: HostState) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
-    let path = state_path()
+pub fn state_path_for(monitor: u64) -> str needs { std.sys.Env } {
+    frame_blood.config.config_file(state_file_name(monitor))
+}
+
+pub fn cmd_path_for(monitor: u64) -> str needs { std.sys.Env } {
+    frame_blood.config.config_file(cmd_file_name(monitor))
+}
+
+pub fn write_state_for(s: HostState) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let path = state_path_for(s.monitor)
     let dir = std.path.parent(path) ?? "."
     std.sys.Fs.make_dir_all(dir)?
     let text = std.json.encode(s)
     std.sys.write_text(path, text)?
 }
 
-pub fn clear_state() needs { std.sys.Fs, std.sys.Env } {
-    let path = state_path()
-    let exists = std.sys.Fs.exists(path) ?? false
-    if exists {
-        let _ = try { std.sys.write_text(path, "")? } catch { std.sys.IoError { .. } => {} }
-    }
+pub fn write_state(s: HostState) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    write_state_for(s)?
 }
 
-pub fn read_state() -> Option<HostState> needs { std.sys.Fs, std.sys.Env } {
-    let path = state_path()
+/// A host may clear a state file only when it owns it: legacy token 0 clears
+/// unconditionally, otherwise the file's token must match the host's own token.
+pub fn token_allows_clear(current_token: u64, token: u64) -> bool {
+    token == 0 || current_token == token
+}
+
+pub fn clear_state_for(monitor: u64, token: u64) needs { std.sys.Fs, std.sys.Env } {
+    let path = state_path_for(monitor)
+    let exists = std.sys.Fs.exists(path) ?? false
+    if !exists { return }
+    if token != 0 {
+        match read_state_for(monitor) {
+            .Some(cur) => {
+                if !token_allows_clear(cur.token, token) { return }
+            }
+            .None => { return }
+        }
+    }
+    let _ = try { std.sys.write_text(path, "")? } catch { std.sys.IoError { .. } => {} }
+}
+
+pub fn clear_state() needs { std.sys.Fs, std.sys.Env } {
+    clear_state_for(0, 0)
+}
+
+pub fn read_state_for(monitor: u64) -> Option<HostState> needs { std.sys.Fs, std.sys.Env } {
+    let path = state_path_for(monitor)
     let exists = std.sys.Fs.exists(path) ?? false
     if !exists { return .None }
     let text = try { std.sys.Fs.read_text(path)? } catch {
@@ -81,8 +136,38 @@ pub fn read_state() -> Option<HostState> needs { std.sys.Fs, std.sys.Env } {
     decode(text)
 }
 
-pub fn send(cmd: str) -> bool needs { std.sys.Fs, std.sys.Env } {
-    let path = cmd_path()
+pub fn read_state() -> Option<HostState> needs { std.sys.Fs, std.sys.Env } {
+    read_state_for(0)
+}
+
+/// Every decodable host state file in the config dir: monitor 0 first, then ascending N.
+pub fn read_states() -> Vec<HostState> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<HostState> = Vec.new()
+    let dir = std.path.parent(state_path()) ?? "."
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => { return out } }
+    let monitors: Vec<u64> = Vec.new()
+    let has_zero = false
+    for e in entries {
+        match state_file_monitor(e.name) {
+            .Some(0) => { has_zero = true }
+            .Some(n) => {
+                if !monitors.contains(n) { monitors.push(n) }
+            }
+            .None => ()
+        }
+    }
+    monitors.sort()
+    if has_zero {
+        match read_state_for(0) { .Some(s) => out.push(s), .None => () }
+    }
+    for n in monitors {
+        match read_state_for(n) { .Some(s) => out.push(s), .None => () }
+    }
+    out
+}
+
+pub fn send_to(monitor: u64, cmd: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let path = cmd_path_for(monitor)
     let dir = std.path.parent(path) ?? "."
     let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => {} }
     let existing = try { std.sys.Fs.read_text(path)? } catch {
@@ -101,8 +186,12 @@ pub fn send(cmd: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     ok
 }
 
-pub fn take_commands() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
-    let path = cmd_path()
+pub fn send(cmd: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    send_to(0, cmd)
+}
+
+pub fn take_commands_for(monitor: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let path = cmd_path_for(monitor)
     let exists = std.sys.Fs.exists(path) ?? false
     if !exists { return Vec.new() }
     let text = try { std.sys.Fs.read_text(path)? } catch {
@@ -113,12 +202,16 @@ pub fn take_commands() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
     split_commands(text)
 }
 
+pub fn take_commands() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    take_commands_for(0)
+}
+
 pub fn now_ms() -> u64 {
     std.perf.now_ns() / 1_000_000
 }
 
 test "host state json round-trip" {
-    let s = HostState { pid: 42, kind: "scene", path: "C:/x", title: "t", paused: true, shuffle: false, every_secs: 5, volume: 30, index: 2, count: 4, monitors: 2, monitor: 2, heartbeat_ms: 1000 }
+    let s = HostState { pid: 42, kind: "scene", path: "C:/x", title: "t", paused: true, shuffle: false, every_secs: 5, volume: 30, index: 2, count: 4, monitors: 2, monitor: 2, heartbeat_ms: 1000, token: 777 }
     let text = encode(s)
     let back = decode(text) ?? HostState { kind: "", path: "", title: "" }
     assert back.pid == 42
@@ -127,6 +220,7 @@ test "host state json round-trip" {
     assert back.volume == 30
     assert back.monitor == 2
     assert back.heartbeat_ms == 1000
+    assert back.token == 777
 }
 
 test "host state decode rejects invalid text" {
@@ -139,6 +233,46 @@ test "host state decode accepts missing fields" {
     assert old.kind == "live"
     assert old.paused == false
     assert old.volume == 0
+    assert old.token == 0
+}
+
+test "state filename without token defaults token to 0" {
+    let s = HostState { kind: "scene", path: "C:/x", title: "t" }
+    let back = decode(encode(s)) ?? HostState { kind: "", path: "", title: "" }
+    assert back.token == 0
+    assert back.monitor == 0
+}
+
+test "per-monitor state and command file names" {
+    assert state_file_name(0) == "host.json"
+    assert state_file_name(1) == "host-1.json"
+    assert state_file_name(2) == "host-2.json"
+    assert state_file_name(12) == "host-12.json"
+    assert cmd_file_name(0) == "host.cmd"
+    assert cmd_file_name(1) == "host-1.cmd"
+    assert cmd_file_name(2) == "host-2.cmd"
+}
+
+test "state file names map back to monitors" {
+    assert state_file_monitor("host.json") is .Some { value: 0 }
+    assert state_file_monitor("host-1.json") is .Some { value: 1 }
+    assert state_file_monitor("host-12.json") is .Some { value: 12 }
+    assert state_file_monitor("host-0.json") is .None
+    assert state_file_monitor("host-01.json") is .None
+    assert state_file_monitor("host-.json") is .None
+    assert state_file_monitor("host-a.json") is .None
+    assert state_file_monitor("host-1.cmd") is .None
+    assert state_file_monitor("host-1.json.bak") is .None
+    assert state_file_monitor("ui.json") is .None
+    assert state_file_monitor("host.jsonx") is .None
+}
+
+test "token check protects newer host state" {
+    assert token_allows_clear(0, 0)
+    assert token_allows_clear(123, 0)
+    assert token_allows_clear(123, 123)
+    assert !token_allows_clear(123, 456)
+    assert !token_allows_clear(0, 456)
 }
 
 test "is_fresh boundaries" {

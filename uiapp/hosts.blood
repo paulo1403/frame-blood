@@ -1,0 +1,88 @@
+/// Per-display host lookup helpers for the frame-blood control panel (pure, VM-testable).
+namespace frame_blood_ui.hosts
+
+/// Host whose state targets exactly `monitor`.
+pub fn host_at(states: Vec<frame_blood.hostctl.HostState>, monitor: u64) -> Option<frame_blood.hostctl.HostState> {
+    for st in states {
+        if st.monitor == monitor { return .Some(st.clone()) }
+    }
+    .None
+}
+
+/// Host that renders on display `k` (1-based) at interface level `monitor_count`:
+/// an explicit host for that display wins; otherwise an all-displays host (monitor 0)
+/// covers it. Target 0 only accepts the all-displays host.
+pub fn state_for_target(monitor_count: u64, states: Vec<frame_blood.hostctl.HostState>, k: u64) -> Option<frame_blood.hostctl.HostState> {
+    match host_at(states, k) {
+        .Some(st) => .Some(st)
+        .None => {
+            if k == 0 || k > monitor_count { return .None }
+            host_at(states, 0)
+        }
+    }
+}
+
+/// Monitors whose running hosts overlap a new host targeting `k`:
+/// target 0 overlaps every host; target k overlaps all-displays hosts and hosts on k.
+pub fn overlapping_monitors(states: Vec<frame_blood.hostctl.HostState>, k: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for st in states {
+        let hit = if k == 0 { true } else { st.monitor == 0 || st.monitor == k }
+        if hit && !out.contains(st.monitor) { out.push(st.monitor) }
+    }
+    out
+}
+
+test "state_for_target prefers the display host then all-displays" {
+    let none: Vec<frame_blood.hostctl.HostState> = []
+    assert state_for_target(2, none, 0) is .None
+    assert state_for_target(2, none, 1) is .None
+    let all: Vec<frame_blood.hostctl.HostState> = [frame_blood.hostctl.HostState { kind: "scene", path: "all", title: "All", monitor: 0 }]
+    match state_for_target(2, all, 0) { .Some(st) => assert st.monitor == 0, .None => assert false }
+    match state_for_target(2, all, 1) { .Some(st) => assert st.monitor == 0, .None => assert false }
+    match state_for_target(2, all, 2) { .Some(st) => assert st.monitor == 0, .None => assert false }
+    assert state_for_target(2, all, 3) is .None
+    let both: Vec<frame_blood.hostctl.HostState> = [
+        frame_blood.hostctl.HostState { kind: "scene", path: "all", title: "All", monitor: 0 }
+        frame_blood.hostctl.HostState { kind: "video", path: "two", title: "Two", monitor: 2 }
+    ]
+    match state_for_target(2, both, 2) { .Some(st) => assert st.monitor == 2, .None => assert false }
+    match state_for_target(2, both, 1) { .Some(st) => assert st.monitor == 0, .None => assert false }
+    match state_for_target(2, both, 0) { .Some(st) => assert st.monitor == 0, .None => assert false }
+}
+
+test "overlapping_monitors stops only conflicts" {
+    let states: Vec<frame_blood.hostctl.HostState> = [
+        frame_blood.hostctl.HostState { kind: "scene", path: "one", title: "One", monitor: 1 }
+        frame_blood.hostctl.HostState { kind: "scene", path: "two", title: "Two", monitor: 2 }
+    ]
+    let forOne = overlapping_monitors(states, 1)
+    assert forOne.len() == 1
+    assert forOne[0] == 1
+    let forTwo = overlapping_monitors(states, 2)
+    assert forTwo.len() == 1
+    assert forTwo[0] == 2
+    let forThree = overlapping_monitors(states, 3)
+    assert forThree.len() == 0
+    let forAll = overlapping_monitors(states, 0)
+    assert forAll.len() == 2
+    let withAll: Vec<frame_blood.hostctl.HostState> = [
+        frame_blood.hostctl.HostState { kind: "scene", path: "all", title: "All", monitor: 0 }
+        frame_blood.hostctl.HostState { kind: "scene", path: "two", title: "Two", monitor: 2 }
+    ]
+    let stopTwo = overlapping_monitors(withAll, 2)
+    assert stopTwo.len() == 2
+    assert stopTwo[0] == 0
+    assert stopTwo[1] == 2
+    let stopOne = overlapping_monitors(withAll, 1)
+    assert stopOne.len() == 1
+    assert stopOne[0] == 0
+}
+
+test "host_at matches exact monitor only" {
+    let states: Vec<frame_blood.hostctl.HostState> = [
+        frame_blood.hostctl.HostState { kind: "scene", path: "all", title: "All", monitor: 0 }
+    ]
+    match host_at(states, 0) { .Some(st) => assert st.path == "all", .None => assert false }
+    assert host_at(states, 1) is .None
+}
